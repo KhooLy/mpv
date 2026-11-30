@@ -51,6 +51,9 @@
 #define ASYNC_ENABLE_SEC 0.020
 #define LATE_AUTO_SYNC_SEC 0.060
 #define LATE_AUTO_SEC 0.25
+#define MAX_PENDING 4096
+#define PENDING_URGENT_MS 100
+#define PENDING_DUE_MS 600
 
 struct render_entry {
     double pts;
@@ -78,6 +81,12 @@ struct sub_worker {
     struct sub_bitmap_copy_cache *cache;
     struct async_cfg cfg;
     bool cfg_valid;
+};
+
+struct pending_chunk {
+    char *data;
+    int len;
+    long long start, duration;
 };
 
 struct sd_ass_priv {
@@ -110,6 +119,10 @@ struct sd_ass_priv {
     bool stop;
     int busy;
     int paused;
+    bool draining;
+    struct pending_chunk *pending;
+    int num_pending;
+    long long pending_start;
     int64_t resume_at;
     unsigned epoch;
     struct async_cfg cfg;
@@ -172,6 +185,7 @@ const struct m_sub_options mp_sub_filter_opts = {
 static void mangle_colors(struct sd *sd, struct sub_bitmaps *parts);
 static void async_pause(struct sd *sd);
 static void async_resume(struct sd *sd);
+static void sync_events(struct sd *sd, long long until);
 static void workers_stop(struct sd *sd);
 static void fill_plaintext(struct sd *sd, double pts);
 
@@ -528,6 +542,49 @@ static bool is_animated(const char *str)
     return false;
 }
 
+static bool can_defer(struct sd *sd)
+{
+    struct sd_ass_priv *ctx = sd->priv;
+    return ctx->num_workers && !ctx->converter && !ctx->check_animated;
+}
+
+static void defer_chunk(struct sd *sd, struct demux_packet *pkt)
+{
+    struct sd_ass_priv *ctx = sd->priv;
+    struct pending_chunk chunk = {
+        .data = talloc_memdup(ctx, pkt->buffer, pkt->len),
+        .len = pkt->len,
+        .start = floor(pkt->pts * 1000 + 1e-6),
+        .duration = floor(pkt->duration * 1000 + 1e-6),
+    };
+    if (!ctx->num_pending || chunk.start < ctx->pending_start)
+        ctx->pending_start = chunk.start;
+    MP_TARRAY_APPEND(ctx, ctx->pending, ctx->num_pending, chunk);
+}
+
+static void apply_pending(struct sd *sd)
+{
+    struct sd_ass_priv *ctx = sd->priv;
+    for (int n = 0; n < ctx->num_pending; n++) {
+        struct pending_chunk *c = &ctx->pending[n];
+        ass_process_chunk(ctx->ass_track, c->data, c->len, c->start, c->duration);
+        talloc_free(c->data);
+    }
+    ctx->num_pending = 0;
+    ctx->draining = false;
+}
+
+static bool has_effect(bstr chunk)
+{
+    for (int n = 0; n < 7; n++) {
+        int comma = bstrchr(chunk, ',');
+        if (comma < 0)
+            return false;
+        chunk = bstr_cut(chunk, comma + 1);
+    }
+    return chunk.len && chunk.start[0] != ',';
+}
+
 // Note: pkt is not necessarily a fully valid refcounted packet.
 static void filter_and_add(struct sd *sd, struct demux_packet *pkt)
 {
@@ -546,9 +603,16 @@ static void filter_and_add(struct sd *sd, struct demux_packet *pkt)
             return;
     }
 
-    ass_process_chunk(ctx->ass_track, pkt->buffer, pkt->len,
-                      floor(pkt->pts * 1000 + 1e-6),
-                      floor(pkt->duration * 1000 + 1e-6));
+    bool deferred = can_defer(sd);
+    bool effect = false;
+    if (deferred) {
+        effect = has_effect((bstr){pkt->buffer, pkt->len});
+        defer_chunk(sd, pkt);
+    } else {
+        ass_process_chunk(ctx->ass_track, pkt->buffer, pkt->len,
+                          floor(pkt->pts * 1000 + 1e-6),
+                          floor(pkt->duration * 1000 + 1e-6));
+    }
     if (pkt != orig_pkt)
         talloc_free(pkt);
     // the seen and animated state is kept on the original packet
@@ -556,7 +620,14 @@ static void filter_and_add(struct sd *sd, struct demux_packet *pkt)
 
     // This bookkeeping only has any practical use for ASS subs
     // over a VO with no video.
-    if (!ctx->is_converted) {
+    if (deferred) {
+        if (!pkt->seen) {
+            pkt->animated = effect ? 1 : -1;
+            ctx->seen_packets[pkt->seen_pos].animated = pkt->animated;
+        } else {
+            pkt->animated = ctx->seen_packets[pkt->seen_pos].animated;
+        }
+    } else if (!ctx->is_converted) {
         if (!pkt->seen) {
             for (int n = track->n_events - 1; n >= 0; n--) {
                 if (n + 1 == old_n_events || pkt->animated == 1)
@@ -703,6 +774,13 @@ static void decode_inner(struct sd *sd, struct demux_packet *packet)
 
 static void decode(struct sd *sd, struct demux_packet *packet)
 {
+    struct sd_ass_priv *ctx = sd->priv;
+    if (can_defer(sd)) {
+        decode_inner(sd, packet);
+        if (ctx->num_pending >= MAX_PENDING)
+            sync_events(sd, LLONG_MAX);
+        return;
+    }
     async_pause(sd);
     decode_inner(sd, packet);
     async_resume(sd);
@@ -994,7 +1072,7 @@ static MP_THREAD_VOID worker_main(void *arg)
     mp_mutex_lock(&ctx->mu);
     while (!ctx->stop) {
         int64_t now = mp_time_ns();
-        if (!ctx->cfg_valid || ctx->paused || now < ctx->resume_at ||
+        if (!ctx->cfg_valid || ctx->paused || ctx->draining || now < ctx->resume_at ||
             now - ctx->req_time > 1500000000LL || ctx->num_queue >= MAX_QUEUE - 2)
         {
             mp_cond_timedwait(&ctx->cv, &ctx->mu, 20000000LL);
@@ -1078,6 +1156,7 @@ static void workers_stop(struct sd *sd)
     ctx->num_workers = 0;
     ctx->stop = false;
     ctx->paused = 0;
+    apply_pending(sd);
     queue_clear(ctx);
     ctx->async_ema = 0;
     ctx->cfg_valid = false;
@@ -1120,6 +1199,7 @@ static void async_pause(struct sd *sd)
     queue_clear(ctx);
     while (ctx->busy)
         mp_cond_wait(&ctx->cv, &ctx->mu);
+    apply_pending(sd);
     mp_mutex_unlock(&ctx->mu);
 }
 
@@ -1134,6 +1214,44 @@ static void async_resume(struct sd *sd)
     ctx->cfg.gen++;
     mp_cond_broadcast(&ctx->cv);
     mp_mutex_unlock(&ctx->mu);
+}
+
+static void merge_pending(struct sd *sd, bool wait)
+{
+    struct sd_ass_priv *ctx = sd->priv;
+    mp_mutex_lock(&ctx->mu);
+    ctx->draining = true;
+    while (wait && ctx->busy)
+        mp_cond_wait(&ctx->cv, &ctx->mu);
+    if (!ctx->busy) {
+        long long from = ctx->pending_start - sd->opts->sub_fix_timing_threshold;
+        for (int n = ctx->num_queue - 1; n >= 0; n--) {
+            if (ctx->queue[n].ts >= from)
+                queue_drop(ctx, n);
+        }
+        apply_pending(sd);
+        mp_cond_broadcast(&ctx->cv);
+    }
+    mp_mutex_unlock(&ctx->mu);
+}
+
+static void sync_events(struct sd *sd, long long until)
+{
+    struct sd_ass_priv *ctx = sd->priv;
+    if (ctx->num_pending && ctx->pending_start <= until)
+        merge_pending(sd, true);
+}
+
+static void drain_events(struct sd *sd, double pts)
+{
+    struct sd_ass_priv *ctx = sd->priv;
+    if (!ctx->num_pending)
+        return;
+    long long ahead = ctx->pending_start - llrint(pts * 1000);
+    if (ahead <= PENDING_URGENT_MS)
+        merge_pending(sd, true);
+    else if (ahead <= PENDING_DUE_MS || ctx->draining)
+        merge_pending(sd, false);
 }
 
 static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *cfg,
@@ -1245,6 +1363,8 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
     // If we ever see a format that makes this distinction, we can add support here.
     if (opts->sub_forced_events_only)
         goto done;
+
+    drain_events(sd, pts);
 
     double scale = dim.display_par;
     if (!converted && (!shared_opts->ass_style_override[sd->order] ||
@@ -1419,6 +1539,7 @@ static bstr get_text_buf(struct sd *sd, double pts, enum sd_text_type type)
 
     if (pts == MP_NOPTS_VALUE)
         return (bstr){0};
+    sync_events(sd, llrint(pts * 1000));
     long long ipts = find_timestamp(sd, pts);
 
     bstr *b = &ctx->last_text;
@@ -1488,6 +1609,7 @@ static struct sd_times get_times(struct sd *sd, double pts)
     if (pts == MP_NOPTS_VALUE)
         return res;
 
+    sync_events(sd, llrint(pts * 1000));
     long long ipts = find_timestamp(sd, pts);
 
     for (int i = 0; i < track->n_events; ++i) {
@@ -1592,6 +1714,7 @@ static struct sub_lines *get_lines(struct sd *sd)
     ASS_Track *track = ctx->ass_track;
     struct sub_lines *res = talloc_zero(NULL, struct sub_lines);
 
+    sync_events(sd, LLONG_MAX);
     for (int i = 0; i < track->n_events; i++) {
         ASS_Event *event = &track->events[i];
         if (!event->Text)
@@ -1631,6 +1754,7 @@ static int control(struct sd *sd, enum sd_ctrl cmd, void *arg)
     case SD_CTRL_SUB_STEP: {
         double *a = arg;
         long long ts = floor(a[0] * 1000.0 + 1e-6);
+        sync_events(sd, LLONG_MAX);
         long long res = ass_step_sub(ctx->ass_track, ts, a[1]);
         if (!res)
             return false;
