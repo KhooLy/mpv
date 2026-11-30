@@ -1,7 +1,33 @@
 diff --git a/libass/ass.c b/libass/ass.c
-index b9ce811..915dbd4 100644
+index b9ce811..4f0eeee 100644
 --- a/libass/ass.c
 +++ b/libass/ass.c
+@@ -71,12 +71,6 @@ void ass_free_track(ASS_Track *track)
+     if (!track)
+         return;
+ 
+-    if (track->parser_priv) {
+-        free(track->parser_priv->read_order_bitmap);
+-        free(track->parser_priv->fontname);
+-        free(track->parser_priv->fontdata);
+-        free(track->parser_priv);
+-    }
+     free(track->style_format);
+     free(track->event_format);
+     free(track->Language);
+@@ -90,6 +84,12 @@ void ass_free_track(ASS_Track *track)
+             ass_free_event(track, i);
+     }
+     free(track->events);
++    if (track->parser_priv) {
++        free(track->parser_priv->read_order_bitmap);
++        free(track->parser_priv->fontname);
++        free(track->parser_priv->fontdata);
++        free(track->parser_priv);
++    }
+     free(track->name);
+     free(track);
+ }
 @@ -126,6 +126,8 @@ int ass_alloc_event(ASS_Track *track)
  
      assert(track->n_events <= track->max_events);
