@@ -2,6 +2,7 @@ package org.mpv.androidtest;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.graphics.Color;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
@@ -12,7 +13,10 @@ import android.os.Bundle;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -34,6 +38,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private SurfaceView surfaceView;
     private TextView status;
+    private ScrollView panel;
     private boolean surfaceReady;
     private long mpv;
     private String pendingFile;
@@ -72,8 +77,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 nativeCommand(mpv, cmd);
             return;
         }
+        if (intent.getBooleanExtra("full", false))
+            goFullscreen();
         String opts = intent.getStringExtra("opts");
-        if (opts != null && !opts.equals(extraOpts) && mpv != 0) {
+        if (opts != null &&!opts.equals(extraOpts) && mpv != 0) {
             nativeDestroy(mpv);
             mpv = 0;
         }
@@ -88,6 +95,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             startOrLoad(path, toneMap);
     }
 
+    private void goFullscreen() {
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        panel.setVisibility(View.GONE);
+        getWindow().getAttributes().layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        getWindow().setDecorFitsSystemWindows(false);
+        WindowInsetsController bars = getWindow().getInsetsController();
+        if (bars != null)
+            bars.hide(WindowInsets.Type.systemBars());
+    }
+
     private void buildUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -98,7 +116,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         root.addView(surfaceView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
-        ScrollView panel = new ScrollView(this);
+        panel = new ScrollView(this);
         LinearLayout controls = new LinearLayout(this);
         controls.setOrientation(LinearLayout.VERTICAL);
         controls.setPadding(18, 10, 18, 12);
