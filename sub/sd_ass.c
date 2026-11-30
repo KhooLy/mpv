@@ -1254,6 +1254,22 @@ static void drain_events(struct sd *sd, double pts)
         merge_pending(sd, false);
 }
 
+static void prune_queue(struct sd_ass_priv *ctx, double pts, double late)
+{
+    double behind = pts - ctx->step / 2;
+    double fallback = pts - late;
+    for (int n = 0; n < ctx->num_queue; n++) {
+        double at = ctx->queue[n].pts;
+        if (at < behind && at > fallback)
+            fallback = at;
+    }
+    for (int n = ctx->num_queue - 1; n >= 0; n--) {
+        double at = ctx->queue[n].pts;
+        if ((at < behind && at < fallback) || at - pts > 4.0)
+            queue_drop(ctx, n);
+    }
+}
+
 static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *cfg,
                                         double pts, long long req_ts, bool *hit)
 {
@@ -1266,7 +1282,7 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
     if (ctx->cfg_valid && ctx->req_time && pts > ctx->req_pts && pts - ctx->req_pts < 0.1) {
         double d = pts - ctx->req_pts;
         if (d > 0.005 && d < ctx->step * 1.3)
-            ctx->step = d;
+            ctx->step += (d - ctx->step) / 16;
     }
     if (!ctx->cfg_valid || ctx->cfg.format != cfg->format ||
         !osd_res_equals(ctx->cfg.dim, cfg->dim) || ctx->cfg.scale != cfg->scale ||
@@ -1285,13 +1301,10 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
     ctx->req_time = now;
 
     double tol = 1.5 * ctx->step;
+    double late = MPMAX(late_window(sd), 3 * ctx->step);
     int best = -1;
     double best_score = 0;
-    for (int n = ctx->num_queue - 1; n >= 0; n--) {
-        double d = ctx->queue[n].pts - pts;
-        if (d < -1.0 || d > 4.0)
-            queue_drop(ctx, n);
-    }
+    prune_queue(ctx, pts, late);
     for (int n = 0; n < ctx->num_queue; n++) {
         double score = ctx->queue[n].ts == req_ts ? -1 : fabs(ctx->queue[n].pts - pts);
         if (score <= tol && (best < 0 || score < best_score)) {
@@ -1301,7 +1314,6 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
     }
     if (best < 0) {
         double newest = 0;
-        double late = MPMAX(late_window(sd), 3 * ctx->step);
         for (int n = 0; n < ctx->num_queue; n++) {
             double lag = pts - ctx->queue[n].pts;
             if (lag > 0 && lag <= late &&
