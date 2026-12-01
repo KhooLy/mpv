@@ -227,22 +227,22 @@ jobs:
 
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
             git
-            mingw-w64-x86_64-toolchain
-            mingw-w64-x86_64-meson
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-ffmpeg
-            mingw-w64-x86_64-libass
-            mingw-w64-x86_64-libplacebo
-            mingw-w64-x86_64-lua51
-            mingw-w64-x86_64-angleproject
-            mingw-w64-x86_64-vulkan-headers
-            mingw-w64-x86_64-vulkan-loader
-            mingw-w64-x86_64-nasm
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-ffmpeg
+            mingw-w64-ucrt-x86_64-libass
+            mingw-w64-ucrt-x86_64-libplacebo
+            mingw-w64-ucrt-x86_64-luajit
+            mingw-w64-ucrt-x86_64-angleproject
+            mingw-w64-ucrt-x86_64-vulkan-headers
+            mingw-w64-ucrt-x86_64-vulkan-loader
+            mingw-w64-ucrt-x86_64-nasm
 
       - name: Build mpv
         run: |
@@ -270,7 +270,7 @@ jobs:
           while [ "$added" -ne 0 ]; do
             added=0
             for f in out/*.dll; do
-              for dep in $(ldd "$f" | grep -i '/mingw64/bin/' | awk '{print $3}'); do
+              for dep in $(ldd "$f" | grep -i '/ucrt64/bin/' | awk '{print $3}'); do
                 base="$(basename "$dep")"
                 if [ ! -f "out/$base" ]; then
                   cp "$dep" "out/$base"
