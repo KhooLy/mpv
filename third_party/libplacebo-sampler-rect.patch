@@ -1,8 +1,8 @@
 diff --git a/src/dispatch.c b/src/dispatch.c
-index 4bae988a..3cfcc9f4 100644
+index dfa48f6d..ee899313 100644
 --- a/src/dispatch.c
 +++ b/src/dispatch.c
-@@ -498,6 +498,15 @@ static void generate_shaders(pl_dispatch dp,
+@@ -505,6 +505,15 @@ static void generate_shaders(pl_dispatch dp,
              } else {
                  ADD(pre, "uniform %c%s "$";\n", prefix, type, id);
              }
@@ -19,7 +19,7 @@ index 4bae988a..3cfcc9f4 100644
          }
  
 diff --git a/src/gpu/utils.c b/src/gpu/utils.c
-index b81f70e9..e58c3138 100644
+index 5c36e48f..39c91249 100644
 --- a/src/gpu/utils.c
 +++ b/src/gpu/utils.c
 @@ -979,7 +979,7 @@ bool pl_tex_blit_compute(pl_gpu gpu, const struct pl_tex_blit_params *params)
@@ -41,10 +41,10 @@ index b81f70e9..e58c3138 100644
      pl_dispatch_finish(dp, pl_dispatch_params(
          .shader = &sh,
 diff --git a/src/renderer.c b/src/renderer.c
-index d9bc5e09..68ba38df 100644
+index a98f94dd..a689dd06 100644
 --- a/src/renderer.c
 +++ b/src/renderer.c
-@@ -1001,7 +1001,7 @@ static void draw_overlays(struct pass_state *pass, pl_tex fbo,
+@@ -1010,7 +1010,7 @@ static void draw_overlays(struct pass_state *pass, pl_tex fbo,
  
          switch (ol.mode) {
          case PL_OVERLAY_NORMAL:
@@ -53,7 +53,7 @@ index d9bc5e09..68ba38df 100644
              break;
          case PL_OVERLAY_MONOCHROME:
              GLSL("vec4 color = osd_color; \n");
-@@ -1047,7 +1047,7 @@ static void draw_overlays(struct pass_state *pass, pl_tex fbo,
+@@ -1056,7 +1056,7 @@ static void draw_overlays(struct pass_state *pass, pl_tex fbo,
          if (encode_xyz)
              pl_shader_delinearize(sh, &fbo_color);
          if (ol.mode == PL_OVERLAY_MONOCHROME) {
@@ -62,7 +62,7 @@ index d9bc5e09..68ba38df 100644
                   premul ? "rgba" : "a", tex);
          }
  
-@@ -2615,11 +2615,11 @@ static pl_tex pass_blur(struct pass_state *pass, pl_tex src_tex, int comps,
+@@ -2627,11 +2627,11 @@ static pl_tex pass_blur(struct pass_state *pass, pl_tex src_tex, int comps,
          vec4 color;                                                             \
          {                                                                       \
              vec2 step = vec2(${float: offset / w}, ${float: offset / h});       \
@@ -79,7 +79,7 @@ index d9bc5e09..68ba38df 100644
              color /= 8.0;                                                       \
          }
  
-@@ -2653,14 +2653,14 @@ static pl_tex pass_blur(struct pass_state *pass, pl_tex src_tex, int comps,
+@@ -2665,14 +2665,14 @@ static pl_tex pass_blur(struct pass_state *pass, pl_tex src_tex, int comps,
          {                                                                       \
              vec2 step = vec2(${float: offset / w}, ${float: offset / h});       \
              vec2 step2 = step + step;                                           \
@@ -102,7 +102,7 @@ index d9bc5e09..68ba38df 100644
              color /= 12.0;                                                      \
          }
  
-@@ -4305,7 +4305,7 @@ inter_pass_error:
+@@ -4490,7 +4490,7 @@ inter_pass_error:
          ident_t pos, tex = sh_bind(sh, frames[i].tex, PL_TEX_ADDRESS_CLAMP,
                                     sample_mode, "frame", NULL, &pos, NULL);
  
@@ -111,11 +111,40 @@ index d9bc5e09..68ba38df 100644
  
          // Usually a no-op. Handles mixed-colorspace frames when
          // preserve_mixing_cache spans target changes. ICC diffs ignored
+diff --git a/src/shaders.c b/src/shaders.c
+index 824c5179..1f9dc5aa 100644
+--- a/src/shaders.c
++++ b/src/shaders.c
+@@ -1235,7 +1235,7 @@ ident_t sh_bicubic(pl_shader sh, ident_t tex, ident_t pt, float B)
+     const float k1 = ${const float: 1 - B / 3};     \
+     const float k2 = ${const float: 2 * B - 3};     \
+     const float k3 = ${const float: 2 - 1.5f * B};  \
+-    vec2 size = vec2(textureSize($tex, 0));         \
++    vec2 size = vec2(${tex}_textureSize(0));         \
+     vec2 f  = fract(pos * size + vec2(0.5));        \
+     vec2 f2 = f * f;                                \
+     vec2 f3 = f2 * f;                               \
+@@ -1252,11 +1252,11 @@ ident_t sh_bicubic(pl_shader sh, ident_t tex, ident_t pt, float B)
+     o.xy -= vec2(2.0);                              \
+     /* sample four corners, then interpolate */     \
+     vec4 p = pos.xyxy + $pt.xyxy * o;               \
+-    vec4 c00 = textureLod($tex, p.xy, 0.0);         \
+-    vec4 c01 = textureLod($tex, p.xw, 0.0);         \
++    vec4 c00 = ${tex}_textureLod(p.xy, 0.0);         \
++    vec4 c01 = ${tex}_textureLod(p.xw, 0.0);         \
+     vec4 c0 = mix(c01, c00, s.y);                   \
+-    vec4 c10 = textureLod($tex, p.zy, 0.0);         \
+-    vec4 c11 = textureLod($tex, p.zw, 0.0);         \
++    vec4 c10 = ${tex}_textureLod(p.zy, 0.0);         \
++    vec4 c11 = ${tex}_textureLod(p.zw, 0.0);         \
+     vec4 c1 = mix(c11, c10, s.y);                   \
+     return mix(c1, c0, s.x);                        \
+     }
 diff --git a/src/shaders/colorspace.c b/src/shaders/colorspace.c
-index f9e8120b..1f8ef7f6 100644
+index 1bdab575..19308d83 100644
 --- a/src/shaders/colorspace.c
 +++ b/src/shaders/colorspace.c
-@@ -1829,7 +1829,7 @@ static void sample_feature_map(pl_shader sh, pl_tex feature_map)
+@@ -1892,7 +1892,7 @@ static void sample_feature_map(pl_shader sh, pl_tex feature_map)
                               NULL, &pos, &pt);
      GLSL("vec2 lpos  = "$";                                 \n"
           "vec2 lpt   = "$";                                 \n"
@@ -124,7 +153,7 @@ index f9e8120b..1f8ef7f6 100644
           "vec2 frac  = fract(lpos * lsize + vec2(0.5));     \n"
           "vec2 frac2 = frac * frac;                         \n"
           "vec2 inv   = vec2(1.0) - frac;                    \n"
-@@ -1842,11 +1842,11 @@ static void sample_feature_map(pl_shader sh, pl_tex feature_map)
+@@ -1905,11 +1905,11 @@ static void sample_feature_map(pl_shader sh, pl_tex feature_map)
           "vec4 h = vec4(w1, w3) / g + inv.xyxy;             \n"
           "h.xy -= vec2(2.0);                                \n"
           "vec4 p = lpos.xyxy + lpt.xyxy * h;                \n"
@@ -205,7 +234,7 @@ index f6bbfd23..c624a0dc 100644
  
              for (int i = 0; i < texdim; i++) {
 diff --git a/src/shaders/sampling.c b/src/shaders/sampling.c
-index d761c566..13ffc7fe 100644
+index 4886b461..56000bd8 100644
 --- a/src/shaders/sampling.c
 +++ b/src/shaders/sampling.c
 @@ -195,7 +195,7 @@ void pl_shader_deband(pl_shader sh, const struct pl_sample_src *src,
@@ -253,32 +282,7 @@ index d761c566..13ffc7fe 100644
           SH_FLOAT(scale), tex, pos);
      return true;
  }
-@@ -336,7 +336,7 @@ bool pl_shader_sample_bicubic(pl_shader sh, const struct pl_sample_src *src)
-     vec4 color;                                     \
-     {                                               \
-     vec2 pos = $pos;                                \
--    vec2 size = vec2(textureSize($tex, 0));         \
-+    vec2 size = vec2(${tex}_textureSize(0));         \
-     vec2 frac  = fract(pos * size + vec2(0.5));     \
-     vec2 frac2 = frac * frac;                       \
-     vec2 inv   = vec2(1.0) - frac;                  \
-@@ -351,11 +351,11 @@ bool pl_shader_sample_bicubic(pl_shader sh, const struct pl_sample_src *src)
-     h.xy -= vec2(2.0);                              \
-     /* sample four corners, then interpolate */     \
-     vec4 p = pos.xyxy + $pt.xyxy * h;               \
--    vec4 c00 = textureLod($tex, p.xy, 0.0);         \
--    vec4 c01 = textureLod($tex, p.xw, 0.0);         \
-+    vec4 c00 = ${tex}_textureLod( p.xy, 0.0);         \
-+    vec4 c01 = ${tex}_textureLod( p.xw, 0.0);         \
-     vec4 c0 = mix(c01, c00, g.y);                   \
--    vec4 c10 = textureLod($tex, p.zy, 0.0);         \
--    vec4 c11 = textureLod($tex, p.zw, 0.0);         \
-+    vec4 c10 = ${tex}_textureLod( p.zy, 0.0);         \
-+    vec4 c11 = ${tex}_textureLod( p.zw, 0.0);         \
-     vec4 c1 = mix(c11, c10, g.y);                   \
-     color = ${float:scale} * mix(c1, c0, g.x);      \
-     }
-@@ -380,10 +380,10 @@ bool pl_shader_sample_hermite(pl_shader sh, const struct pl_sample_src *src)
+@@ -351,10 +351,10 @@ bool pl_shader_sample_hermite(pl_shader sh, const struct pl_sample_src *src)
      vec4 color;                                          \
      {                                                    \
      vec2 pos  = $pos;                                    \
@@ -291,7 +295,7 @@ index d761c566..13ffc7fe 100644
      }
  
      return true;
-@@ -406,7 +406,7 @@ bool pl_shader_sample_gaussian(pl_shader sh, const struct pl_sample_src *src)
+@@ -377,7 +377,7 @@ bool pl_shader_sample_gaussian(pl_shader sh, const struct pl_sample_src *src)
      vec4 color;                                     \
      {                                               \
      vec2 pos  = $pos;                               \
@@ -300,7 +304,7 @@ index d761c566..13ffc7fe 100644
      vec2 off  = -fract(pos * size + vec2(0.5));     \
      vec2 off2 = -2.0 * off * off;                   \
      /* compute gaussian weights */                  \
-@@ -421,11 +421,11 @@ bool pl_shader_sample_gaussian(pl_shader sh, const struct pl_sample_src *src)
+@@ -392,11 +392,11 @@ bool pl_shader_sample_gaussian(pl_shader sh, const struct pl_sample_src *src)
      g.xy /= g.xy + g.zw; /* explicitly normalize */ \
      /* sample four corners, then interpolate */     \
      vec4 p = pos.xyxy + $pt.xyxy * (h + off.xyxy);  \
@@ -316,7 +320,7 @@ index d761c566..13ffc7fe 100644
      vec4 c1 = mix(c11, c10, g.y);                   \
      color = ${float:scale} * mix(c1, c0, g.x);      \
      }
-@@ -447,7 +447,7 @@ bool pl_shader_sample_oversample(pl_shader sh, const struct pl_sample_src *src,
+@@ -418,7 +418,7 @@ bool pl_shader_sample_oversample(pl_shader sh, const struct pl_sample_src *src,
      vec4 color;                                          \
      {                                                    \
      vec2 pos = $pos;                                     \
@@ -325,7 +329,7 @@ index d761c566..13ffc7fe 100644
      /* Round the position to the nearest pixel */        \
      vec2 fcoord = fract(pos * size - vec2(0.5));         \
      float rx = ${dynamic float:rx};                      \
-@@ -464,7 +464,7 @@ bool pl_shader_sample_oversample(pl_shader sh, const struct pl_sample_src *src,
+@@ -435,7 +435,7 @@ bool pl_shader_sample_oversample(pl_shader sh, const struct pl_sample_src *src,
                                                           \
      /* Compute the right output blend of colors */       \
      pos += (coeff - fcoord) * $pt;                       \
@@ -334,7 +338,7 @@ index d761c566..13ffc7fe 100644
      }
  
      return true;
-@@ -532,7 +532,7 @@ static void polar_sample(pl_shader sh, pl_filter filter,
+@@ -503,7 +503,7 @@ static void polar_sample(pl_shader sh, pl_filter filter,
          @for (c : comp_mask)                                    \
              c[@c] = ${in}_@c[idx];                              \
      @} else {                                                   \
@@ -343,7 +347,7 @@ index d761c566..13ffc7fe 100644
      @}                                                          \
      @for (c : comp_mask)                                        \
          color[@c] += w * c[@c];                                 \
-@@ -635,7 +635,7 @@ bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
+@@ -606,7 +606,7 @@ bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
           "vec4 color = vec4(0.0);                       \n"
           "{                                             \n"
           "vec2 pos = "$", pt = "$";                     \n"
@@ -352,7 +356,7 @@ index d761c566..13ffc7fe 100644
           "vec2 fcoord = fract(pos * size - vec2(0.5));  \n"
           "vec2 base = pos - pt * fcoord;                \n"
           "vec2 center = base + pt * vec2(0.5);          \n"
-@@ -759,7 +759,7 @@ bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
+@@ -730,7 +730,7 @@ bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
          // Load all relevant texels into shmem
          GLSL("for (int y = int(gl_LocalInvocationID.y); y < "$"; y += %d) {     \n"
               "for (int x = int(gl_LocalInvocationID.x); x < "$"; x += %d) {     \n"
@@ -361,7 +365,7 @@ index d761c566..13ffc7fe 100644
               ih_c, bh, iw_c, bw, src_tex, in, offset, offset);
  
          for (uint8_t comps = cmask; comps;) {
-@@ -823,6 +823,9 @@ bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
+@@ -794,6 +794,9 @@ bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
                  use_gather &= PL_MAX(x, y) <= sh_glsl(sh).max_gather_offset;
                  use_gather &= PL_MIN(x, y) >= sh_glsl(sh).min_gather_offset;
                  use_gather &= !src->tex || src->tex->params.format->gatherable;
@@ -371,7 +375,7 @@ index d761c566..13ffc7fe 100644
  
                  // Gathering from components other than the R channel requires
                  // support for GLSL 400, which introduces the overload of
-@@ -1066,7 +1069,7 @@ bool pl_shader_sample_ortho2(pl_shader sh, const struct pl_sample_src *src,
+@@ -1037,7 +1040,7 @@ bool pl_shader_sample_ortho2(pl_shader sh, const struct pl_sample_src *src,
      vec4 color = vec4(0.0, 0.0, 0.0, 1.0);                                      \
      {                                                                           \
      vec2 pos = $pos, pt = $pt;                                                  \
@@ -380,7 +384,7 @@ index d761c566..13ffc7fe 100644
      vec2 dir = vec2(${const float:dir[pass][0]}, ${const float: dir[pass][1]}); \
      pt *= dir;                                                                  \
      vec2 fcoord2 = fract(pos * size - vec2(0.5));                               \
-@@ -1089,7 +1092,7 @@ bool pl_shader_sample_ortho2(pl_shader sh, const struct pl_sample_src *src,
+@@ -1060,7 +1063,7 @@ bool pl_shader_sample_ortho2(pl_shader sh, const struct pl_sample_src *src,
          off = float(n);                                                         \
          @if (use_linear)                                                        \
              off += ws[n % 4u + 1u];                                             \
@@ -389,31 +393,6 @@ index d761c566..13ffc7fe 100644
          @if (use_ar) {                                                          \
              if (n == ${uint: N} / 2u - 1u || n == ${uint: N} / 2u) {            \
                  lo = min(lo, c);                                                \
-@@ -1188,7 +1191,7 @@ void pl_shader_distort(pl_shader sh, pl_tex src_tex, int out_w, int out_h,
-     vec2 pos = $tf * $pos + $tf_c;                          \
-     vec2 pt = $pt;                                          \
-     @if (params->bicubic) {                                 \
--        vec2 size = vec2(textureSize($tex, 0));             \
-+        vec2 size = vec2(${tex}_textureSize(0));             \
-         vec2 frac  = fract(pos * size + vec2(0.5));         \
-         vec2 frac2 = frac * frac;                           \
-         vec2 inv   = vec2(1.0) - frac;                      \
-@@ -1201,11 +1204,11 @@ void pl_shader_distort(pl_shader sh, pl_tex src_tex, int out_w, int out_h,
-         vec4 h = vec4(w1, w3) / g + inv.xyxy;               \
-         h.xy -= vec2(2.0);                                  \
-         vec4 p = pos.xyxy + pt.xyxy * h;                    \
--        vec4 c00 = textureLod($tex, p.xy, 0.0);             \
--        vec4 c01 = textureLod($tex, p.xw, 0.0);             \
-+        vec4 c00 = ${tex}_textureLod( p.xy, 0.0);             \
-+        vec4 c01 = ${tex}_textureLod( p.xw, 0.0);             \
-         vec4 c0 = mix(c01, c00, g.y);                       \
--        vec4 c10 = textureLod($tex, p.zy, 0.0);             \
--        vec4 c11 = textureLod($tex, p.zw, 0.0);             \
-+        vec4 c10 = ${tex}_textureLod( p.zy, 0.0);             \
-+        vec4 c11 = ${tex}_textureLod( p.zw, 0.0);             \
-         vec4 c1 = mix(c11, c10, g.y);                       \
-         color = mix(c1, c0, g.x);                           \
-     @} else {                                               \
 diff --git a/src/tests/meson.build b/src/tests/meson.build
 index d5a7ed6c..c0754d71 100644
 --- a/src/tests/meson.build
