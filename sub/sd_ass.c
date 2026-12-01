@@ -1417,7 +1417,7 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
 
     bool async_ok = !no_ass && opts->ass_prune_delay < 0 && opts->ass_render_threads != 0 &&
                     (ctx->num_workers || opts->ass_render_threads > 0 ||
-                     ctx->sync_ema > ASYNC_ENABLE_SEC);
+                     !converted || ctx->sync_ema > ASYNC_ENABLE_SEC);
     if (async_ok && !ctx->num_workers)
         workers_start(sd);
     if (async_ok && ctx->num_workers) {

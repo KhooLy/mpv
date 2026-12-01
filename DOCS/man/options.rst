@@ -2811,8 +2811,9 @@ Subtitles
     time with their own libass renderers. Meant for heavy typesetting on slow
     CPUs.
 
-    :-1:    start up to 3 threads once rendering a frame takes longer than 20 ms
-            (default).
+    :-1:    start up to 3 threads (default). ASS tracks get them with the first
+            frame, so that a sudden heavy section is already covered; converted
+            text subtitles only once rendering a frame takes longer than 20 ms.
     :0:     always render on the calling thread.
     :1-4:   start this many threads right away.
 
