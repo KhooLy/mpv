@@ -87,7 +87,7 @@ index 47069c1..3fc9f3f 100644
      while (item) {
          if (desc->compare_func(key, (char *) item + key_offs)) {
 diff --git a/libass/ass_parse.c b/libass/ass_parse.c
-index e85fc5e..b7b4bee 100644
+index e85fc5e..a89c5dc 100644
 --- a/libass/ass_parse.c
 +++ b/libass/ass_parse.c
 @@ -65,9 +65,17 @@ static inline void push_arg(struct arg *args, int *nargs, char *start, char *end
@@ -109,6 +109,54 @@ index e85fc5e..b7b4bee 100644
      for (p2 = *p; *sample != 0 && *p2 == *sample; p2++, sample++)
          ;
      if (*sample == 0) {
+@@ -1179,3 +1187,35 @@ int ass_event_has_hard_overrides(char *str)
+     }
+     return 0;
+ }
++
++static bool positioning_tag(char *p)
++{
++    bool move = mystrcmp(&p, "move");
++    if (!move && !mystrcmp(&p, "pos") && !mystrcmp(&p, "org"))
++        return false;
++    while (*p == ' ' || *p == '\t')
++        p++;
++    if (*p++ != '(')
++        return false;
++    int args = 1;
++    for (; *p && *p != ')' && *p != '}' && *p != '\\'; p++)
++        args += *p == ',';
++    return move ? args == 4 || args == 6 : args == 2;
++}
++
++bool ass_event_is_positioned(char *str)
++{
++    while (*str) {
++        if (str[0] == '\\' && (str[1] == '{' || str[1] == '}')) {
++            str += 2;
++        } else if (str[0] == '{' && strchr(str, '}')) {
++            for (str++; *str != '}'; str++) {
++                if (*str == '\\' && positioning_tag(str + 1))
++                    return true;
++            }
++        } else {
++            str++;
++        }
++    }
++    return false;
++}
+diff --git a/libass/ass_parse.h b/libass/ass_parse.h
+index 6c96eb1..7bf9bfa 100644
+--- a/libass/ass_parse.h
++++ b/libass/ass_parse.h
+@@ -35,6 +35,7 @@ unsigned ass_get_next_char(RenderContext *state, char **str);
+ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
+                      bool nested);
+ int ass_event_has_hard_overrides(char *str);
++bool ass_event_is_positioned(char *str);
+ void ass_apply_fade(uint32_t *clr, int fade);
+ 
+ 
 diff --git a/libass/ass_priv.h b/libass/ass_priv.h
 index ac6ec50..e0c3b50 100644
 --- a/libass/ass_priv.h
@@ -122,7 +170,7 @@ index ac6ec50..e0c3b50 100644
      // tracks [Script Info] headers set by the script
      uint32_t header_flags;
 diff --git a/libass/ass_render.c b/libass/ass_render.c
-index 18f856a..50b9f8e 100644
+index 18f856a..54a4365 100644
 --- a/libass/ass_render.c
 +++ b/libass/ass_render.c
 @@ -23,6 +23,7 @@
@@ -178,15 +226,33 @@ index 18f856a..50b9f8e 100644
      if (!event->render_priv) {
          event->render_priv = calloc(1, sizeof(ASS_RenderPriv));
          if (!event->render_priv)
-@@ -3215,6 +3240,7 @@ fix_collisions(ASS_Renderer *render_priv, EventImages *imgs, int cnt)
+@@ -3198,6 +3223,15 @@ static int fit_rect(Rect *s, Rect *fixed, int *cnt, int dir)
+     return shift;
+ }
+ 
++static bool shared_screen(ASS_Event *event, ASS_Event *other, long long now)
++{
++    return other != event && other->Layer == event->Layer &&
++           other->Start <= now && other->Start + other->Duration > event->Start &&
++           !ass_event_is_positioned(other->Text);
++}
++
++static bool collision_history(ASS_Renderer *priv, ASS_Event *event);
++
+ static void
+ fix_collisions(ASS_Renderer *render_priv, EventImages *imgs, int cnt)
+ {
+@@ -3215,6 +3249,9 @@ fix_collisions(ASS_Renderer *render_priv, EventImages *imgs, int cnt)
          // zero-area events are therefore effectively fixed as well
          if (!imgs[i].detect_collisions || !imgs[i].height  || !imgs[i].width)
              continue;
-+        render_priv->history_dependent = true;
++        if (!render_priv->history_dependent)
++            render_priv->history_dependent =
++                collision_history(render_priv, imgs[i].event);
          priv = get_render_priv(render_priv, imgs[i].event);
          if (priv && priv->height > 0) { // it's a fixed event
              Rect s;
-@@ -3358,6 +3384,165 @@ static ASS_Image *ass_free_image(ASS_Image *img) {
+@@ -3358,6 +3395,199 @@ static ASS_Image *ass_free_image(ASS_Image *img) {
      return next;
  }
  
@@ -292,6 +358,40 @@ index 18f856a..50b9f8e 100644
 +    return event->Start <= now && now < event->Start + event->Duration;
 +}
 +
++static bool collision_history(ASS_Renderer *priv, ASS_Event *event)
++{
++    ASS_Track *track = priv->track;
++    long long now = priv->time;
++
++    if (!priv->stateless)
++        return true;
++
++    if (!priv->ev_index.valid || priv->ev_index.track != track ||
++        priv->ev_index.events != track->events ||
++        priv->ev_index.n_events != track->n_events ||
++        priv->ev_index.gen != track->parser_priv->events_gen) {
++        for (int i = 0; i < track->n_events; i++)
++            if (shared_screen(event, track->events + i, now))
++                return true;
++        return false;
++    }
++
++    for (int i = 0; i < priv->ev_index.n_long; i++)
++        if (shared_screen(event, track->events + priv->ev_index.long_items[i], now))
++            return true;
++
++    long long first = FFMAX(event->Start - priv->ev_index.t0, 0) / EV_BUCKET_MS;
++    long long last = FFMAX(now - priv->ev_index.t0, 0) / EV_BUCKET_MS;
++    last = FFMIN(last, priv->ev_index.n_buckets - 1LL);
++    for (long long b = first; b <= last; b++) {
++        for (int k = priv->ev_index.bucket_start[b];
++             k < priv->ev_index.bucket_start[b + 1]; k++)
++            if (shared_screen(event, track->events + priv->ev_index.items[k], now))
++                return true;
++    }
++    return false;
++}
++
 +static int render_events_at(ASS_Renderer *priv, ASS_Track *track, long long now)
 +{
 +    int cnt = 0;
@@ -352,7 +452,7 @@ index 18f856a..50b9f8e 100644
  /**
   * \brief render a frame
   * \param priv library handle
-@@ -3377,22 +3562,11 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
+@@ -3377,22 +3607,11 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
          return NULL;
      }
  

@@ -2816,8 +2816,8 @@ Subtitles
     :0:     always render on the calling thread.
     :1-4:   start this many threads right away.
 
-    Frames containing events that libass places by collision detection are
-    always rendered on the calling thread. Has no effect with
+    Frames where events that libass places by collision detection have shared
+    the screen are always rendered on the calling thread. Has no effect with
     ``--sub-ass-prune-delay`` or ``--sub-ass=no``.
 
 ``--sub-ass-frame-threads=<-1|0-16>``
