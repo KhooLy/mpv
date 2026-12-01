@@ -405,6 +405,7 @@ static void enable_output(struct sd *sd, bool enable)
     if (enable == !!ctx->ass_renderer)
         return;
     if (ctx->ass_renderer) {
+        workers_stop(sd);
         ass_renderer_done(ctx->ass_renderer);
         ctx->ass_renderer = NULL;
     } else {
