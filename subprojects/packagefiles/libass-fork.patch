@@ -1,5 +1,5 @@
 diff --git a/libass/ass.c b/libass/ass.c
-index b9ce811..4f0eeee 100644
+index 4162dce..568f0aa 100644
 --- a/libass/ass.c
 +++ b/libass/ass.c
 @@ -71,12 +71,6 @@ void ass_free_track(ASS_Track *track)
@@ -87,7 +87,7 @@ index 47069c1..3fc9f3f 100644
      while (item) {
          if (desc->compare_func(key, (char *) item + key_offs)) {
 diff --git a/libass/ass_fontselect.c b/libass/ass_fontselect.c
-index 2303876..e4fcd2b 100644
+index 31ea74a..2e536e6 100644
 --- a/libass/ass_fontselect.c
 +++ b/libass/ass_fontselect.c
 @@ -1022,8 +1022,9 @@ ass_embedded_fonts_add_provider(ASS_FontSelector *selector, size_t *num_emfonts)
@@ -217,7 +217,7 @@ index ac6ec50..e0c3b50 100644
      // tracks [Script Info] headers set by the script
      uint32_t header_flags;
 diff --git a/libass/ass_render.c b/libass/ass_render.c
-index 18f856a..54a4365 100644
+index ff51510..afae1ac 100644
 --- a/libass/ass_render.c
 +++ b/libass/ass_render.c
 @@ -23,6 +23,7 @@
@@ -237,15 +237,15 @@ index 18f856a..54a4365 100644
  void ass_renderer_done(ASS_Renderer *render_priv)
  {
      if (!render_priv)
-@@ -192,6 +195,8 @@ void ass_renderer_done(ASS_Renderer *render_priv)
+@@ -194,6 +197,8 @@ void ass_renderer_done(ASS_Renderer *render_priv)
      if (render_priv->ftlibrary)
          FT_Done_FreeType(render_priv->ftlibrary);
      free(render_priv->eimg);
 +    free(render_priv->stateless_rp);
 +    free_event_index(render_priv);
  
-     render_context_done(&render_priv->state);
- 
+     free(render_priv->settings.default_font);
+     free(render_priv->settings.default_family);
 @@ -3115,6 +3120,26 @@ static int cmp_event_layer(const void *p1, const void *p2)
  static ASS_RenderPriv *get_render_priv(ASS_Renderer *render_priv,
                                         ASS_Event *event)
@@ -627,10 +627,10 @@ index 47302a8..a8b2cc7 100644
       * Count the number of digits in the mantissa (including the decimal
       * point), and also locate the decimal point.
 diff --git a/libass/ass_utils.h b/libass/ass_utils.h
-index 5b7cc7a..7b8a9e3 100644
+index a78e2ab..7a81206 100644
 --- a/libass/ass_utils.h
 +++ b/libass/ass_utils.h
-@@ -181,6 +181,12 @@ static inline long ass_lrint(double x)
+@@ -193,6 +193,12 @@ static inline long ass_lrint(double x)
      // Unlike GCC and Clang, Visual C++ can't inline lrint() without -fp:fast, so
      // we provide our own implementation
      return _mm_cvtsd_si32(_mm_set_sd(x));

@@ -1,6 +1,6 @@
 [wrap-git]
 url = https://github.com/libass/libass.git
-revision = f61db567e6593df3470e91594bcd4ad2d0473aff
+revision = 841c52561c39df6767e3948efa8e5307efb11f1f
 diff_files = libass-fork.patch
 
 [provide]
