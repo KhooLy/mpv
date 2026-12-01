@@ -86,6 +86,53 @@ index 47069c1..3fc9f3f 100644
      CacheItem *item = cache->map[bucket];
      while (item) {
          if (desc->compare_func(key, (char *) item + key_offs)) {
+diff --git a/libass/ass_fontselect.c b/libass/ass_fontselect.c
+index 2303876..e4fcd2b 100644
+--- a/libass/ass_fontselect.c
++++ b/libass/ass_fontselect.c
+@@ -1022,8 +1022,9 @@ ass_embedded_fonts_add_provider(ASS_FontSelector *selector, size_t *num_emfonts)
+ 
+     ASS_Library *lib = selector->library;
+ 
+-    if (lib->fonts_dir && lib->fonts_dir[0]) {
++    if (lib->fonts_dir && lib->fonts_dir[0] && !lib->fonts_dir_loaded) {
+         load_fonts_from_dir(lib, lib->fonts_dir);
++        lib->fonts_dir_loaded = 1;
+     }
+ 
+     for (size_t i = 0; i < lib->num_fontdata; i++)
+diff --git a/libass/ass_library.c b/libass/ass_library.c
+index a27aada..881d0a9 100644
+--- a/libass/ass_library.c
++++ b/libass/ass_library.c
+@@ -69,6 +69,7 @@ void ass_set_fonts_dir(ASS_Library *priv, const char *fonts_dir)
+     free(priv->fonts_dir);
+ 
+     priv->fonts_dir = fonts_dir ? strdup(fonts_dir) : 0;
++    priv->fonts_dir_loaded = 0;
+ }
+ 
+ void ass_set_extract_fonts(ASS_Library *priv, int extract)
+@@ -139,6 +140,7 @@ void ass_clear_fonts(ASS_Library *priv)
+     free(priv->fontdata);
+     priv->fontdata = NULL;
+     priv->num_fontdata = 0;
++    priv->fonts_dir_loaded = 0;
+ }
+ 
+ /*
+diff --git a/libass/ass_library.h b/libass/ass_library.h
+index 0a97960..341707f 100644
+--- a/libass/ass_library.h
++++ b/libass/ass_library.h
+@@ -31,6 +31,7 @@ typedef struct {
+ 
+ struct ass_library {
+     char *fonts_dir;
++    int fonts_dir_loaded;
+     int extract_fonts;
+     char **style_overrides;
+ 
 diff --git a/libass/ass_parse.c b/libass/ass_parse.c
 index e85fc5e..a89c5dc 100644
 --- a/libass/ass_parse.c
