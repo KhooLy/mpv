@@ -121,6 +121,7 @@ extern const struct mp_decoder_fns vd_lavc;
 extern const struct mp_decoder_fns ad_lavc;
 extern const struct mp_decoder_fns ad_spdif;
 extern const struct mp_decoder_fns vd_apple_native;
+extern const struct mp_decoder_fns vd_esplus;
 #if HAVE_AVFOUNDATION
 extern const struct mp_decoder_fns ad_avfoundation;
 #endif

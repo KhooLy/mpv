@@ -38,6 +38,9 @@
 #include "demux/demux.h"
 #include "demux/packet.h"
 #include "demux/packet_pool.h"
+#if HAVE_TIZEN_ESPLUS
+#include "video/out/tizen_esplus.h"
+#endif
 
 #include "common/codecs.h"
 #include "common/global.h"
@@ -566,6 +569,19 @@ static bool reinit_decoder(struct priv *p)
     }
 #endif
 
+#if HAVE_TIZEN_ESPLUS
+    if (p->codec->type == STREAM_VIDEO && !list) {
+        p->decoder = vd_esplus.create(p->decf, p->codec, "esplus");
+        if (p->decoder) {
+            p->codec->decoder = talloc_strdup(p->codec, "esplus");
+            p->codec->decoder_desc = talloc_strdup(p->codec, "Tizen hardware video plane");
+            MP_VERBOSE(p, "Selected decoder: esplus\n");
+            update_cached_values(p);
+            return true;
+        }
+    }
+#endif
+
     if (!list) {
         struct mp_decoder_list *full = talloc_zero(NULL, struct mp_decoder_list);
         bool audio = p->codec->type == STREAM_AUDIO;
@@ -629,6 +645,11 @@ static bool reinit_decoder(struct priv *p)
     }
 
     update_cached_values(p);
+
+#if HAVE_TIZEN_ESPLUS
+    if (p->codec->type == STREAM_AUDIO)
+        esplus_expect(ESPLUS_AUDIO, !!p->decoder);
+#endif
 
     talloc_free(list);
     return !!p->decoder;
@@ -1379,6 +1400,11 @@ static void public_f_destroy(struct mp_filter *f)
     }
 
     mp_filter_free_children(f);
+
+#if HAVE_TIZEN_ESPLUS
+    if (p->codec && p->codec->type == STREAM_AUDIO && !p->is_group)
+        esplus_expect(ESPLUS_AUDIO, false);
+#endif
 
     talloc_free(p->dec_root_filter);
     talloc_free(p->queue);
