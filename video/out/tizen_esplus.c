@@ -95,6 +95,8 @@ struct esplus {
     int roi[4];
     int applied_roi[4];
     bool configured[2];
+    struct esplus_video_info vinfo;
+    uint8_t *vcodec;
     bool preparing, prepared, started, play, paused;
     bool seek_pending;
     int submitted[2];
@@ -172,6 +174,22 @@ static bool load(struct mp_log *log)
     SYM(set_resource_conflicted_cb) SYM(set_ready_to_prepare_cb)
     SYM(set_prepare_async_done_cb) SYM(set_ready_to_seek_cb) SYM(set_seek_done_cb)
 #undef SYM
+    static const struct {
+        const char *name;
+        size_t size;
+    } layouts[] = {
+        {"get_size_of_esplusplayer_es_packet", sizeof(es_packet)},
+        {"get_size_of_esplusplayer_video_stream_info", sizeof(es_video_info)},
+        {"get_size_of_esplusplayer_audio_stream_info", sizeof(es_audio_info)},
+    };
+    for (size_t n = 0; n < MP_ARRAY_SIZE(layouts); n++) {
+        int (*size)(void) = (int (*)(void))dlsym(lib, layouts[n].name);
+        if (size && (size_t)size() != layouts[n].size) {
+            mp_err(log, "esplus: %s is %d here, %zu expected\n",
+                   layouts[n].name, size(), layouts[n].size);
+            return false;
+        }
+    }
     install_guards();
     loaded = 1;
     return true;
@@ -396,16 +414,8 @@ static void maybe_prepare(struct esplus *e)
     e->preparing = true;
 }
 
-bool esplus_video_open(struct esplus *e, const struct esplus_video_info *info)
+static bool set_video(struct esplus *e, const struct esplus_video_info *info)
 {
-    mp_mutex_lock(&lock);
-    bool ok = false;
-    if (e->prepared) {
-        MP_ERR(e, "video stream changes during playback are not supported\n");
-        goto done;
-    }
-    if (!ensure_open(e))
-        goto done;
     es_video_info vi = {
         .codec_data = (const char *)info->codec_data,
         .codec_data_length = info->codec_data_len,
@@ -420,13 +430,54 @@ bool esplus_video_open(struct esplus *e, const struct esplus_video_info *info)
     if (fn.set_video_stream_info(e->h, &vi)) {
         MP_ERR(e, "set_video_stream_info failed (mime %d %dx%d)\n",
                info->mime, info->w, info->h);
-        goto done;
+        return false;
     }
     e->configured[ESPLUS_VIDEO] = true;
-    ok = true;
+    return true;
+}
+
+bool esplus_video_open(struct esplus *e, const struct esplus_video_info *info)
+{
+    mp_mutex_lock(&lock);
+    bool ok = false;
+    if (e->prepared) {
+        MP_ERR(e, "video stream changes during playback are not supported\n");
+        goto done;
+    }
+    if (!ensure_open(e))
+        goto done;
+    talloc_free(e->vcodec);
+    e->vcodec = info->codec_data_len > 0
+        ? talloc_memdup(e, (void *)info->codec_data, info->codec_data_len) : NULL;
+    e->vinfo = *info;
+    e->vinfo.codec_data = e->vcodec;
+    ok = set_video(e, &e->vinfo);
 done:
     mp_mutex_unlock(&lock);
     return ok;
+}
+
+static bool set_audio(struct esplus *e, int rate, int channels)
+{
+    es_audio_info ai = {
+        .mime_type = PCM_S16LE,
+        .bitrate = rate * channels * 16,
+        .channels = channels,
+        .sample_rate = rate,
+    };
+    return !fn.set_audio_stream_info(e->h, &ai);
+}
+
+static bool reopen(struct esplus *e)
+{
+    bool video = e->configured[ESPLUS_VIDEO];
+    teardown(e);
+    if (!ensure_open(e))
+        return false;
+    if (video && !set_video(e, &e->vinfo))
+        return false;
+    e->seek_pending = true;
+    return true;
 }
 
 bool esplus_audio_open(struct esplus *e, int rate, int channels)
@@ -435,18 +486,19 @@ bool esplus_audio_open(struct esplus *e, int rate, int channels)
     bool ok = false;
     if (!ensure_open(e))
         goto done;
-    es_audio_info ai = {
-        .mime_type = PCM_S16LE,
-        .bitrate = rate * channels * 16,
-        .channels = channels,
-        .sample_rate = rate,
-    };
-    if (fn.set_audio_stream_info(e->h, &ai)) {
-        MP_ERR(e, "set_audio_stream_info failed (%d Hz, %d ch)\n", rate, channels);
-        goto done;
-    }
-    if (e->prepared && fn.activate(e->h, ESPLUS_AUDIO))
+    if (!set_audio(e, rate, channels)) {
+        bool late = e->preparing || e->prepared;
+        MP_WARN(e, "set_audio_stream_info failed (%d Hz, %d ch)%s\n", rate, channels,
+                late ? ", setting the player up again" : "");
+        if (!late || !reopen(e) || !set_audio(e, rate, channels)) {
+            MP_ERR(e, "the TV did not take the audio track, playing without it\n");
+            expected[ESPLUS_AUDIO] = false;
+            maybe_prepare(e);
+            goto done;
+        }
+    } else if (e->prepared && fn.activate(e->h, ESPLUS_AUDIO)) {
         MP_ERR(e, "could not activate the audio stream\n");
+    }
     e->configured[ESPLUS_AUDIO] = true;
     ok = true;
     maybe_prepare(e);
@@ -518,7 +570,7 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
         goto done;
     maybe_prepare(e);
     advance(e);
-    if (e->seek_pending) {
+    if (e->seek_pending && e->prepared) {
         uint64_t ms = pts > 0 ? llrint(pts * 1e3) : 0;
         MP_VERBOSE(e, "seek to %.3f\n", ms / 1e3);
         atomic_store(&e->ready[0], false);
