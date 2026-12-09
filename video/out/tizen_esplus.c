@@ -336,6 +336,7 @@ struct esplus *esplus_get(struct mp_log *log)
             session->log = mp_log_new(session, log, "esplus");
             mp_mutex_init(&session->cb_lock);
             mp_mutex_init(&session->roi_lock);
+            tizen_dlog_tap_attach(session->log);
         }
         e = session;
         e->refs++;
@@ -368,6 +369,7 @@ void esplus_put(struct esplus *e)
     mp_mutex_lock(&lock);
     if (--e->refs == 0) {
         teardown(e);
+        tizen_dlog_tap_attach(NULL);
         mp_mutex_destroy(&e->cb_lock);
         mp_mutex_destroy(&e->roi_lock);
         talloc_free(e);

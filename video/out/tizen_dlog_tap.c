@@ -11,6 +11,7 @@
 
 #include "common/common.h"
 #include "common/msg.h"
+#include "osdep/threads.h"
 #include "osdep/timer.h"
 #include "tizen_dlog_tap.h"
 
@@ -18,6 +19,7 @@ typedef int (*dlog_print_fn)(int, int, const char *, const char *, ...);
 
 static dlog_print_fn real_print;
 static struct mp_log *tap_log;
+static mp_static_mutex tap_lock = MP_STATIC_MUTEX_INITIALIZER;
 static atomic_int budget;
 static atomic_llong window;
 static atomic_int dropped;
@@ -60,22 +62,26 @@ static int tap_print(int log_id, int prio, const char *tag, const char *fmt, ...
     if (real_print)
         real_print(log_id, prio, tag, "%s", msg);
 
-    if (!tap_log || !wanted(msg))
+    if (!wanted(msg))
         return 0;
-    long long now = mp_time_ns() / 1000000000LL;
-    if (atomic_exchange(&window, now) != now)
-        atomic_store(&budget, 100);
-    if (atomic_fetch_sub(&budget, 1) <= 0) {
-        atomic_fetch_add(&dropped, 1);
-        return 0;
+    mp_mutex_lock(&tap_lock);
+    if (tap_log) {
+        long long now = mp_time_ns() / 1000000000LL;
+        if (atomic_exchange(&window, now) != now)
+            atomic_store(&budget, 100);
+        if (atomic_fetch_sub(&budget, 1) <= 0) {
+            atomic_fetch_add(&dropped, 1);
+        } else {
+            size_t len = strlen(msg);
+            while (len && (msg[len - 1] == '\n' || msg[len - 1] == ' '))
+                msg[--len] = '\0';
+            int lost = atomic_exchange(&dropped, 0);
+            if (lost)
+                mp_info(tap_log, "dlog: %d messages skipped\n", lost);
+            mp_info(tap_log, "dlog %s: %s\n", tag ? tag : "?", msg);
+        }
     }
-    size_t len = strlen(msg);
-    while (len && (msg[len - 1] == '\n' || msg[len - 1] == ' '))
-        msg[--len] = '\0';
-    int lost = atomic_exchange(&dropped, 0);
-    if (lost)
-        mp_info(tap_log, "dlog: %d messages skipped\n", lost);
-    mp_info(tap_log, "dlog %s: %s\n", tag ? tag : "?", msg);
+    mp_mutex_unlock(&tap_lock);
     return 0;
 }
 
@@ -159,6 +165,13 @@ static int visit(struct dl_phdr_info *info, size_t size, void *data)
     return 0;
 }
 
+void tizen_dlog_tap_attach(struct mp_log *log)
+{
+    mp_mutex_lock(&tap_lock);
+    tap_log = log;
+    mp_mutex_unlock(&tap_lock);
+}
+
 int tizen_dlog_tap_install(struct mp_log *log)
 {
 #if defined(__arm__)
@@ -166,7 +179,7 @@ int tizen_dlog_tap_install(struct mp_log *log)
     if (done)
         return 0;
     done = true;
-    tap_log = log;
+    tizen_dlog_tap_attach(log);
     void *dlog = dlopen("libdlog.so.0", RTLD_NOW | RTLD_NOLOAD);
     if (!dlog)
         dlog = dlopen("libdlog.so.0", RTLD_NOW);
