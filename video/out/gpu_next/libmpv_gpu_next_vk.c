@@ -176,6 +176,7 @@ static void destroy(struct render_backend *ctx)
 }
 
 const struct render_backend_fns render_backend_gpu_next_vk = {
+    .renderer = MPV_RENDER_RENDERER_GPU_NEXT,
     .init = init,
     .check_format = lgn_check_format,
     .set_parameter = lgn_set_parameter,

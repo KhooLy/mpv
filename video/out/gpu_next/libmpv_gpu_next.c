@@ -62,7 +62,8 @@ static int init(struct render_backend *ctx, mpv_render_param *params)
 
     struct mp_vo_opts *vo_opts = mp_get_config_group(NULL, ctx->global, &vo_sub_opts);
     struct m_obj_settings *vos = vo_opts->video_driver_list;
-    bool want = vos && vos[0].name && !strcmp(vos[0].name, "gpu-next");
+    bool want = (vos && vos[0].name && !strcmp(vos[0].name, "gpu-next")) ||
+                get_mpv_render_param(params, MPV_RENDER_PARAM_RENDERER, NULL);
     talloc_free(vo_opts);
     if (!want)
         return MPV_ERROR_NOT_IMPLEMENTED;
@@ -199,6 +200,7 @@ static void destroy(struct render_backend *ctx)
 }
 
 const struct render_backend_fns render_backend_gpu_next = {
+    .renderer = MPV_RENDER_RENDERER_GPU_NEXT,
     .init = init,
     .check_format = lgn_check_format,
     .set_parameter = lgn_set_parameter,

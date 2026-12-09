@@ -72,16 +72,22 @@ static int vulkan_init(struct ra_hwdec *hw)
     }
 
     struct mpvk_ctx *vk = ra_vk_ctx_get(hw->ra_ctx);
-    pl_vk_inst vkinst = vk ? vk->vkinst : NULL;
+    const struct pl_vulkan_queue *extra_queues = vk ? vk->extra_queues : NULL;
+    int num_extra_queues = vk ? vk->num_extra_queues : 0;
+    struct pl_vulkan_queue *all_queues = NULL;
 
     /*
      * libplacebo initialises all queues, but we still need to discover which
      * one is the decode queue.
      */
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties2 get_qf_props =
+        (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)
+        vulkan->get_proc_addr(vulkan->instance, "vkGetPhysicalDeviceQueueFamilyProperties2");
+
     uint32_t num_qf = 0;
     VkQueueFamilyProperties2 *qf = NULL;
     VkQueueFamilyVideoPropertiesKHR *qf_vid = NULL;
-    vkGetPhysicalDeviceQueueFamilyProperties2(vulkan->phys_device, &num_qf, NULL);
+    get_qf_props(vulkan->phys_device, &num_qf, NULL);
     if (!num_qf)
         goto error;
 
@@ -97,7 +103,19 @@ static int vulkan_init(struct ra_hwdec *hw)
         };
     }
 
-    vkGetPhysicalDeviceQueueFamilyProperties2(vulkan->phys_device, &num_qf, qf);
+    get_qf_props(vulkan->phys_device, &num_qf, qf);
+
+    if (!vk) {
+        all_queues = talloc_array(NULL, struct pl_vulkan_queue, num_qf);
+        for (int i = 0; i < num_qf; i++) {
+            all_queues[i] = (struct pl_vulkan_queue) {
+                .index = i,
+                .count = qf[i].queueFamilyProperties.queueCount,
+            };
+        }
+        extra_queues = all_queues;
+        num_extra_queues = num_qf;
+    }
 
     hw_device_ctx = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VULKAN);
     if (!hw_device_ctx)
@@ -120,13 +138,13 @@ static int vulkan_init(struct ra_hwdec *hw)
     AV_NOWARN_DEPRECATED(device_hwctx->lock_queue = lock_queue;)
     AV_NOWARN_DEPRECATED(device_hwctx->unlock_queue = unlock_queue;)
 #endif
-    device_hwctx->get_proc_addr = vkinst ? vkinst->get_proc_addr : vulkan->get_proc_addr;
-    device_hwctx->inst = vkinst ? vkinst->instance : vulkan->instance;
+    device_hwctx->get_proc_addr = vulkan->get_proc_addr;
+    device_hwctx->inst = vulkan->instance;
     device_hwctx->phys_dev = vulkan->phys_device;
     device_hwctx->act_dev = vulkan->device;
     device_hwctx->device_features = *vulkan->features;
-    device_hwctx->enabled_inst_extensions = vkinst ? vkinst->extensions : NULL;
-    device_hwctx->nb_enabled_inst_extensions = vkinst ? vkinst->num_extensions : 0;
+    device_hwctx->enabled_inst_extensions = vk ? vk->inst_extensions : NULL;
+    device_hwctx->nb_enabled_inst_extensions = vk ? vk->num_inst_extensions : 0;
     device_hwctx->enabled_dev_extensions = vulkan->extensions;
     device_hwctx->nb_enabled_dev_extensions = vulkan->num_extensions;
 
@@ -153,32 +171,37 @@ static int vulkan_init(struct ra_hwdec *hw)
         .num = vulkan->queue_compute.count,
         .flags = VK_QUEUE_COMPUTE_BIT,
     };
-    for (int i = 0; i < num_qf; i++) {
-        if ((qf[i].queueFamilyProperties.queueFlags) & VK_QUEUE_VIDEO_DECODE_BIT_KHR) {
+    for (int i = 0; i < num_extra_queues; i++) {
+        uint32_t idx = extra_queues[i].index;
+        if ((qf[idx].queueFamilyProperties.queueFlags) & VK_QUEUE_VIDEO_DECODE_BIT_KHR) {
             device_hwctx->qf[device_hwctx->nb_qf++] = (AVVulkanDeviceQueueFamily) {
-                .idx = i,
-                .num = qf[i].queueFamilyProperties.queueCount,
+                .idx = idx,
+                .num = extra_queues[i].count,
                 .flags = VK_QUEUE_VIDEO_DECODE_BIT_KHR,
-                .video_caps = qf_vid[i].videoCodecOperations,
+                .video_caps = qf_vid[idx].videoCodecOperations,
             };
         }
     }
 #ifdef VK_NV_optical_flow
-    for (int i = 0; i < num_qf; i++) {
-        if ((qf[i].queueFamilyProperties.queueFlags) & VK_QUEUE_OPTICAL_FLOW_BIT_NV) {
+    for (int i = 0; i < num_extra_queues; i++) {
+        uint32_t idx = extra_queues[i].index;
+        if ((qf[idx].queueFamilyProperties.queueFlags) & VK_QUEUE_OPTICAL_FLOW_BIT_NV) {
             device_hwctx->qf[device_hwctx->nb_qf++] = (AVVulkanDeviceQueueFamily) {
-                .idx = i,
-                .num = qf[i].queueFamilyProperties.queueCount,
+                .idx = idx,
+                .num = extra_queues[i].count,
                 .flags = VK_QUEUE_OPTICAL_FLOW_BIT_NV,
             };
         }
     }
 #endif
 #else
-    int decode_index = -1;
-    for (int i = 0; i < num_qf; i++) {
-        if ((qf[i].queueFamilyProperties.queueFlags) & VK_QUEUE_VIDEO_DECODE_BIT_KHR)
-            decode_index = i;
+    device_hwctx->queue_family_decode_index = -1;
+    for (int i = 0; i < num_extra_queues; i++) {
+        uint32_t idx = extra_queues[i].index;
+        if ((qf[idx].queueFamilyProperties.queueFlags) & VK_QUEUE_VIDEO_DECODE_BIT_KHR) {
+            device_hwctx->queue_family_decode_index = idx;
+            device_hwctx->nb_decode_queues = extra_queues[i].count;
+        }
     }
     device_hwctx->queue_family_index = vulkan->queue_graphics.index;
     device_hwctx->nb_graphics_queues = vulkan->queue_graphics.count;
@@ -186,8 +209,6 @@ static int vulkan_init(struct ra_hwdec *hw)
     device_hwctx->nb_tx_queues = vulkan->queue_transfer.count;
     device_hwctx->queue_family_comp_index = vulkan->queue_compute.index;
     device_hwctx->nb_comp_queues = vulkan->queue_compute.count;
-    device_hwctx->queue_family_decode_index = decode_index;
-    device_hwctx->nb_decode_queues = qf[decode_index].queueFamilyProperties.queueCount;
 #endif
 
     ret = av_hwdevice_ctx_init(hw_device_ctx);
@@ -205,11 +226,13 @@ static int vulkan_init(struct ra_hwdec *hw)
 
     talloc_free(qf);
     talloc_free(qf_vid);
+    talloc_free(all_queues);
     return 0;
 
  error:
     talloc_free(qf);
     talloc_free(qf_vid);
+    talloc_free(all_queues);
     av_buffer_unref(&hw_device_ctx);
     return -1;
 }
