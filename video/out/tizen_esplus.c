@@ -271,12 +271,15 @@ static void apply_roi(struct esplus *e)
     memcpy(e->applied_roi, roi, sizeof(roi));
 }
 
+static bool ensure_open(struct esplus *e);
+
 void esplus_set_window(struct esplus *e, void *window, int w, int h)
 {
     mp_mutex_lock(&lock);
     e->window = window;
     e->win_w = w;
     e->win_h = h;
+    ensure_open(e);
     mp_mutex_unlock(&lock);
 }
 
