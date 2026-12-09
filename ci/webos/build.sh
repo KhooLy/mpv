@@ -6,15 +6,15 @@ cross=$sdk/bin/arm-linux-
 deps=${DEPS_PREFIX:-}
 jobs=$(nproc)
 
-if [ ! -f "$deps/lib/pkgconfig/libass.pc" ]; then
-    echo "DEPS_PREFIX must point at the prefix ci/tizen/build.sh produced (same toolchain)" >&2
-    exit 1
-fi
-
 src=$(cd "$(dirname "$0")/../.." && pwd)
 work=${WORK:-$src/webos-build}
 dovi=$work/dovi
 mkdir -p "$work" "$dovi"
+
+if [ -z "$deps" ]; then
+    WORK=$work/deps TIZEN_CROSS_SDK=$sdk "$src/ci/tizen/build.sh"
+    deps=$work/deps/prefix
+fi
 
 arch_flags="-march=armv7-a -mfpu=neon -mfloat-abi=softfp -fPIC"
 
