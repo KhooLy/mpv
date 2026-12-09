@@ -11,6 +11,7 @@
 #include "osdep/threads.h"
 #include "osdep/timer.h"
 #include "tizen_esplus.h"
+#include "tizen_dlog_tap.h"
 
 
 enum {
@@ -233,6 +234,7 @@ static bool load(struct mp_log *log)
             return false;
         }
     }
+    tizen_dlog_tap_install(log);
     install_guards();
     mp_info(log, "esplus: %s API, get_state %s, destroy %s, activate %s\n",
             legacy ? "older (add_*)" : "set_*", fn.get_state ? "yes" : "no",
