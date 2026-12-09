@@ -1481,6 +1481,15 @@ if features['tizen-esplus']
                      'video/out/tizen_dlog_tap.c')
 endif
 
+webos_starfish = get_option('webos-starfish').require(
+    host_machine.system() == 'linux',
+    error_message: 'needs linux',
+)
+features += {'webos-starfish': webos_starfish.allowed()}
+if features['webos-starfish']
+    sources += files('video/out/webos_starfish.c')
+endif
+
 android_media_ndk = get_option('android-media-ndk').require(
     features['android'] and cc.has_header_symbol('media/NdkImageReader.h', 'AIMAGE_FORMAT_PRIVATE')
 )
