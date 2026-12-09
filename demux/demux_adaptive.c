@@ -8,6 +8,7 @@
 
 #include "common/common.h"
 #include "common/msg.h"
+#include "common/tags.h"
 #include "options/m_config.h"
 #include "options/options.h"
 #include "osdep/timer.h"
@@ -375,6 +376,26 @@ static struct demuxer *open_vtt(struct demuxer *demuxer, struct lane *l,
     return d;
 }
 
+static double packed_audio_time(struct demuxer *d)
+{
+    char *v = mp_tags_get_str(d->metadata,
+        "id3v2_priv.com.apple.streaming.transportStreamTimestamp");
+    if (!v)
+        return 0;
+    uint64_t ticks = 0;
+    int n = 0;
+    for (; *v; n++) {
+        unsigned int byte = (unsigned char)*v;
+        if (v[0] == '\\' && v[1] == 'x' && sscanf(v + 2, "%2x", &byte) == 1) {
+            v += 4;
+        } else {
+            v++;
+        }
+        ticks = ticks << 8 | byte;
+    }
+    return n == 8 ? (ticks & ((UINT64_C(1) << 33) - 1)) / 90000.0 : 0;
+}
+
 static struct demuxer *open_segment(struct demuxer *demuxer, struct lane *l,
                                     struct seg *s)
 {
@@ -508,6 +529,7 @@ static bool start_segment(struct demuxer *demuxer, struct lane *l)
     account(l, d, t0);
 
     struct lane *main = p->lanes[0];
+    double packed = packed_audio_time(d);
     if (l->sub) {
         l->ts_offset = main->ts_offset + l->sub_off;
         if (main->have_base) {
@@ -516,16 +538,16 @@ static bool start_segment(struct demuxer *demuxer, struct lane *l)
                 l->dts = at;
         }
     } else if (l->opened_any && (s->discont || l->pending_discont)) {
-        l->ts_offset = l->end_ts - d->start_time;
+        l->ts_offset = l->end_ts - d->start_time - packed;
         MP_VERBOSE(demuxer, "Discontinuity, new offset %f\n", l->ts_offset);
     }
     l->pending_discont = false;
     l->opened_any = true;
     if (!l->have_base && !l->sub) {
-        l->base = d->start_time - s->start;
+        l->base = d->start_time + packed - s->start;
         l->have_base = true;
     }
-    demux_set_ts_offset(d, l->ts_offset);
+    demux_set_ts_offset(d, l->ts_offset + packed);
     apply_selection(l);
     return true;
 }
@@ -855,8 +877,9 @@ static void seek_lane(struct demuxer *demuxer, struct lane *l, double pts,
         return;
     if (disc && !l->sub) {
         l->opened_any = true;
-        l->ts_offset = base + v->pl->segs[idx].start - l->d->start_time;
-        demux_set_ts_offset(l->d, l->ts_offset);
+        double packed = packed_audio_time(l->d);
+        l->ts_offset = base + v->pl->segs[idx].start - l->d->start_time - packed;
+        demux_set_ts_offset(l->d, l->ts_offset + packed);
     }
     if (!l->sub)
         demux_seek(l->d, pts, flags);
@@ -981,8 +1004,10 @@ static bool open_lane(struct demuxer *demuxer, struct lane *l)
     note_codecs(l, d);
     account(l, d, t0);
     if (!l->sub) {
-        l->base = d->start_time - s->start;
+        double packed = packed_audio_time(d);
+        l->base = d->start_time + packed - s->start;
         l->have_base = true;
+        demux_set_ts_offset(d, packed);
     } else {
         demux_set_ts_offset(d, p->lanes[0]->ts_offset + l->sub_off);
     }
