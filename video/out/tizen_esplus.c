@@ -1,5 +1,8 @@
 #include <dlfcn.h>
 #include <math.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include <stdatomic.h>
 #include <string.h>
 
@@ -108,6 +111,42 @@ static mp_static_mutex lock = MP_STATIC_MUTEX_INITIALIZER;
 static struct esplus *session;
 static bool expected[2];
 static int loaded;
+static _Atomic(void *) live;
+static struct sigaction previous[NSIG];
+
+static void release_live(void)
+{
+    void *h = atomic_exchange(&live, NULL);
+    if (!h)
+        return;
+    fn.stop(h);
+    fn.close(h);
+    fn.destroy(h);
+}
+
+static void on_fatal(int sig, siginfo_t *info, void *ctx)
+{
+    alarm(3);
+    release_live();
+    struct sigaction old = previous[sig];
+    if (old.sa_flags & SA_SIGINFO && old.sa_sigaction) {
+        old.sa_sigaction(sig, info, ctx);
+    } else if (old.sa_handler != SIG_DFL && old.sa_handler != SIG_IGN && old.sa_handler) {
+        old.sa_handler(sig);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void install_guards(void)
+{
+    static const int fatal[] = {SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTERM};
+    struct sigaction sa = {.sa_sigaction = on_fatal, .sa_flags = SA_SIGINFO | SA_RESETHAND};
+    sigemptyset(&sa.sa_mask);
+    for (size_t n = 0; n < MP_ARRAY_SIZE(fatal); n++)
+        sigaction(fatal[n], &sa, &previous[fatal[n]]);
+    atexit(release_live);
+}
 
 static bool load(struct mp_log *log)
 {
@@ -133,6 +172,7 @@ static bool load(struct mp_log *log)
     SYM(set_resource_conflicted_cb) SYM(set_ready_to_prepare_cb)
     SYM(set_prepare_async_done_cb) SYM(set_ready_to_seek_cb) SYM(set_seek_done_cb)
 #undef SYM
+    install_guards();
     loaded = 1;
     return true;
 }
@@ -227,9 +267,7 @@ static void teardown(struct esplus *e)
 {
     if (!e->h)
         return;
-    fn.stop(e->h);
-    fn.close(e->h);
-    fn.destroy(e->h);
+    release_live();
     e->h = NULL;
     e->preparing = e->prepared = e->started = e->seek_pending = false;
     e->configured[0] = e->configured[1] = false;
@@ -313,6 +351,7 @@ static bool ensure_open(struct esplus *e)
         MP_ERR(e, "create failed\n");
         return false;
     }
+    atomic_store(&live, e->h);
     fn.set_error_cb(e->h, on_error, e);
     fn.set_buffer_status_cb(e->h, on_buffer, e);
     fn.set_eos_cb(e->h, on_eos, e);
@@ -323,6 +362,7 @@ static bool ensure_open(struct esplus *e)
     fn.set_seek_done_cb(e->h, on_seek_done, e);
     if (fn.open(e->h)) {
         MP_ERR(e, "open failed\n");
+        atomic_store(&live, NULL);
         fn.destroy(e->h);
         e->h = NULL;
         return false;
