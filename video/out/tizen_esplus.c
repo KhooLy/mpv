@@ -65,6 +65,7 @@ static struct {
     int (*stop)(void *);
     int (*pause)(void *);
     int (*resume)(void *);
+    int (*get_state)(void *);
     int (*seek)(void *, uint64_t);
     int (*get_playing_time)(void *, uint64_t *);
     int (*set_ecore_display)(void *, int, void *, int, int, int, int);
@@ -101,6 +102,13 @@ struct esplus {
     bool preparing, prepared, started, play, paused;
     bool seek_pending;
     int submitted[2];
+    int64_t seek_at;
+    int64_t report_at;
+    int streak[2];
+    int last_res[2];
+    int last_buf[2];
+    bool seek_ready_seen[2];
+    int seeks;
     atomic_bool ready[2];
     atomic_int prepare_result;
     atomic_bool failed;
@@ -115,12 +123,24 @@ static struct esplus *session;
 static bool expected[2];
 static int loaded;
 static bool legacy;
+static struct mp_log *glog;
 static _Atomic(void *) live;
 static struct sigaction previous[NSIG];
 
 static bool bad(int r)
 {
     return legacy ? !r : r != 0;
+}
+
+static const char *state_name(int st)
+{
+    static const char *const names[] = {"NONE", "IDLE", "READY", "PLAYING", "PAUSED", "MAX"};
+    return st >= 0 && st < 6 ? names[st] : "?";
+}
+
+static int state_of(void *h)
+{
+    return h && fn.get_state ? fn.get_state(h) : -1;
 }
 
 static void release_live(void)
@@ -163,6 +183,7 @@ static bool load(struct mp_log *log)
     if (loaded)
         return loaded > 0;
     loaded = -1;
+    glog = log;
     void *lib = dlopen("libesplusplayer.so", RTLD_NOW | RTLD_GLOBAL);
     if (!lib) {
         mp_err(log, "esplus: %s\n", dlerror());
@@ -182,7 +203,7 @@ static bool load(struct mp_log *log)
     SYM(set_error_cb) SYM(set_buffer_status_cb) SYM(set_eos_cb)
     SYM(set_resource_conflicted_cb) SYM(set_ready_to_prepare_cb)
     SYM(set_prepare_async_done_cb) SYM(set_ready_to_seek_cb) SYM(set_seek_done_cb)
-    OPT(destroy) OPT(activate) OPT(deactivate)
+    OPT(destroy) OPT(activate) OPT(deactivate) OPT(get_state)
     OPT(set_video_stream_info) OPT(set_audio_stream_info)
 #undef SYM
 #undef OPT
@@ -213,6 +234,9 @@ static bool load(struct mp_log *log)
         }
     }
     install_guards();
+    mp_info(log, "esplus: %s API, get_state %s, destroy %s, activate %s\n",
+            legacy ? "older (add_*)" : "set_*", fn.get_state ? "yes" : "no",
+            fn.destroy ? "yes" : "no", fn.activate ? "yes" : "no");
     loaded = 1;
     return true;
 }
@@ -230,13 +254,19 @@ static void wake(struct esplus *e, int type)
 static void on_error(int code, void *ud)
 {
     struct esplus *e = ud;
-    mp_err(e->log, "error 0x%x\n", code);
+    mp_err(e->log, "callback: error 0x%x\n", code);
     atomic_store(&e->failed, true);
     wake(e, -1);
 }
 
 static void on_buffer(int type, int status, void *ud)
 {
+    struct esplus *e = ud;
+    if (type >= 0 && type <= 1 && e->last_buf[type] != status + 1) {
+        e->last_buf[type] = status + 1;
+        mp_info(e->log, "callback: buffer %s %s\n", type ? "video" : "audio",
+                status == BUFFER_UNDERRUN ? "underrun" : "overrun");
+    }
     if (status == BUFFER_UNDERRUN)
         wake(ud, type);
 }
@@ -244,13 +274,13 @@ static void on_buffer(int type, int status, void *ud)
 static void on_eos(void *ud)
 {
     struct esplus *e = ud;
-    mp_verbose(e->log, "eos\n");
+    mp_info(e->log, "callback: eos\n");
 }
 
 static void on_conflict(void *ud)
 {
     struct esplus *e = ud;
-    mp_err(e->log, "lost the decoder to another player\n");
+    mp_err(e->log, "callback: resource conflicted, lost the decoder to another player\n");
     atomic_store(&e->failed, true);
     wake(e, -1);
 }
@@ -258,7 +288,7 @@ static void on_conflict(void *ud)
 static void on_ready(int type, void *ud)
 {
     struct esplus *e = ud;
-    mp_verbose(e->log, "ready for %s data\n", type ? "video" : "audio");
+    mp_info(e->log, "callback: ready for %s data\n", type ? "video" : "audio");
     if (type < 0 || type > 1)
         return;
     atomic_store(&e->ready[type], true);
@@ -268,7 +298,7 @@ static void on_ready(int type, void *ud)
 static void on_prepared(bool ok, void *ud)
 {
     struct esplus *e = ud;
-    mp_verbose(e->log, "prepare done ok=%d\n", ok);
+    mp_info(e->log, "callback: prepare done ok=%d\n", ok);
     atomic_store(&e->prepare_result, ok ? 1 : -1);
     if (!ok)
         mp_err(e->log, "prepare failed\n");
@@ -277,11 +307,20 @@ static void on_prepared(bool ok, void *ud)
 
 static void on_ready_to_seek(int type, uint64_t time, void *ud)
 {
+    struct esplus *e = ud;
+    if (type >= 0 && type <= 1)
+        e->seek_ready_seen[type] = true;
+    mp_info(e->log, "callback: ready to seek %s at %llu after %.0f ms\n",
+            type ? "video" : "audio", (unsigned long long)time,
+            e->seek_at ? (mp_time_ns() - e->seek_at) / 1e6 : -1.0);
     on_ready(type, ud);
 }
 
 static void on_seek_done(void *ud)
 {
+    struct esplus *e = ud;
+    mp_info(e->log, "callback: seek done after %.0f ms\n",
+            e->seek_at ? (mp_time_ns() - e->seek_at) / 1e6 : -1.0);
     wake(ud, -1);
 }
 
@@ -307,6 +346,8 @@ static void teardown(struct esplus *e)
 {
     if (!e->h)
         return;
+    MP_INFO(e, "teardown (state %s, prepared %d, started %d)\n",
+            state_name(state_of(e->h)), e->prepared, e->started);
     release_live();
     e->h = NULL;
     e->preparing = e->prepared = e->started = e->seek_pending = false;
@@ -365,7 +406,8 @@ static void legacy_ready(int type)
 
 static void legacy_ready_to_seek(int type, uint64_t time)
 {
-    legacy_ready(type);
+    if (session)
+        on_ready_to_seek(type, time, session);
 }
 
 static void legacy_prepared(int ok)
@@ -376,6 +418,8 @@ static void legacy_prepared(int ok)
 
 static void legacy_seek_done(void)
 {
+    if (session)
+        on_seek_done(session);
 }
 
 static void apply_roi(struct esplus *e)
@@ -432,6 +476,7 @@ static bool ensure_open(struct esplus *e)
         return false;
     }
     e->h = fn.create();
+    MP_INFO(e, "create -> %p\n", e->h);
     if (!e->h) {
         MP_ERR(e, "create failed\n");
         return false;
@@ -457,6 +502,7 @@ static bool ensure_open(struct esplus *e)
         fn.set_seek_done_cb(e->h, on_seek_done, e);
     }
     int rc = fn.open(e->h);
+    MP_INFO(e, "open -> %d (state %s)\n", rc, state_name(state_of(e->h)));
     if (bad(rc)) {
         MP_ERR(e, "open failed (%d)\n", rc);
         atomic_store(&live, NULL);
@@ -484,9 +530,10 @@ static void maybe_prepare(struct esplus *e)
     }
     if (!e->configured[0] && !e->configured[1])
         return;
-    MP_VERBOSE(e, "prepare with%s audio, with%s video\n",
+    MP_INFO(e, "prepare with%s audio, with%s video\n",
                e->configured[0] ? "" : "out", e->configured[1] ? "" : "out");
     int rc = fn.prepare_async(e->h);
+    MP_INFO(e, "prepare_async -> %d (state %s)\n", rc, state_name(state_of(e->h)));
     if (bad(rc)) {
         MP_ERR(e, "prepare_async failed (%d)\n", rc);
         atomic_store(&e->failed, true);
@@ -588,8 +635,11 @@ bool esplus_audio_open(struct esplus *e, int rate, int channels)
             maybe_prepare(e);
             goto done;
         }
-    } else if (e->prepared && fn.activate && fn.activate(e->h, ESPLUS_AUDIO)) {
-        MP_ERR(e, "could not activate the audio stream\n");
+    } else if (e->prepared && fn.activate) {
+        int rc = fn.activate(e->h, ESPLUS_AUDIO);
+        MP_INFO(e, "activate audio -> %d\n", rc);
+        if (rc)
+            MP_ERR(e, "could not activate the audio stream\n");
     }
     e->configured[ESPLUS_AUDIO] = true;
     ok = true;
@@ -606,7 +656,8 @@ void esplus_close(struct esplus *e, enum esplus_stream type)
         e->configured[type] = false;
         if (e->configured[!type] && e->prepared) {
             if (fn.deactivate)
-                fn.deactivate(e->h, type);
+                MP_INFO(e, "deactivate %s -> %d\n", type ? "video" : "audio",
+                        fn.deactivate(e->h, type));
         } else if (!e->configured[!type]) {
             teardown(e);
         }
@@ -623,13 +674,37 @@ void esplus_set_wakeup(struct esplus *e, enum esplus_stream type,
     mp_mutex_unlock(&e->cb_lock);
 }
 
+static void report(struct esplus *e)
+{
+    int64_t now = mp_time_ns();
+    if (now - e->report_at < MP_TIME_S_TO_NS(2))
+        return;
+    e->report_at = now;
+    uint64_t ms = 0;
+    int rc = e->started ? fn.get_playing_time(e->h, &ms) : -1;
+    MP_INFO(e, "status: state %s, prepared %d started %d paused %d, ready a%d v%d, "
+            "submitted a%d v%d, again streak a%d v%d, position %llu (rc %d), seeks %d\n",
+            state_name(state_of(e->h)), e->prepared, e->started, e->paused,
+            atomic_load(&e->ready[0]), atomic_load(&e->ready[1]),
+            e->submitted[0], e->submitted[1], e->streak[0], e->streak[1],
+            (unsigned long long)ms, rc, e->seeks);
+    if (e->seek_at && now - e->seek_at > MP_TIME_S_TO_NS(2)) {
+        for (int n = 0; n < 2; n++) {
+            if (e->configured[n] && !e->seek_ready_seen[n] && !atomic_load(&e->ready[n]))
+                MP_WARN(e, "no ready to seek for %s %.1f s after the seek\n",
+                        n ? "video" : "audio", (now - e->seek_at) / 1e9);
+        }
+    }
+}
+
 static void advance(struct esplus *e)
 {
     if (!e->h)
         return;
     apply_roi(e);
+    report(e);
     if (e->preparing && !e->prepared && atomic_load(&e->prepare_result) > 0) {
-        MP_VERBOSE(e, "prepared\n");
+        MP_INFO(e, "prepared (state %s)\n", state_name(state_of(e->h)));
         e->prepared = true;
     }
     bool play = e->play || !e->configured[ESPLUS_AUDIO];
@@ -641,9 +716,9 @@ static void advance(struct esplus *e)
             return;
         }
         e->started = true;
-        MP_VERBOSE(e, "started\n");
+        MP_INFO(e, "start -> %d (state %s)\n", rc, state_name(state_of(e->h)));
         if (e->paused)
-            fn.pause(e->h);
+            MP_INFO(e, "pause -> %d\n", fn.pause(e->h));
     }
 }
 
@@ -666,10 +741,18 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
     advance(e);
     if (e->seek_pending && e->prepared) {
         uint64_t ms = pts > 0 ? llrint(pts * 1e3) : 0;
-        MP_VERBOSE(e, "seek to %.3f\n", ms / 1e3);
+        MP_INFO(e, "seek to %.3f from a %s packet (state %s, a%d v%d submitted)\n", ms / 1e3,
+                type ? "video" : "audio", state_name(state_of(e->h)),
+                e->submitted[0], e->submitted[1]);
         atomic_store(&e->ready[0], false);
         atomic_store(&e->ready[1], false);
+        e->seek_ready_seen[0] = e->seek_ready_seen[1] = false;
+        e->submitted[0] = e->submitted[1] = 0;
+        e->streak[0] = e->streak[1] = 0;
+        e->seek_at = mp_time_ns();
+        e->seeks++;
         int rc = fn.seek(e->h, ms);
+        MP_INFO(e, "seek -> %d (state %s)\n", rc, state_name(state_of(e->h)));
         if (bad(rc)) {
             MP_ERR(e, "seek failed (%d)\n", rc);
             atomic_store(&e->failed, true);
@@ -695,11 +778,15 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
     int64_t t0 = mp_time_ns();
     int r = fn.submit_packet(h, &pkt);
     int64_t took = mp_time_ns() - t0;
-    if (count < 3 || took > MP_TIME_MS_TO_NS(100))
-        MP_VERBOSE(e, "submit %s %d bytes pts %.3f -> %d in %.1f ms\n",
-                   type ? "video" : "audio", len, pts, r, took / 1e6);
-    if (r == SUBMIT_SUCCESS)
+    if (count < 3 || took > MP_TIME_MS_TO_NS(100) || r != e->last_res[type])
+        MP_INFO(e, "submit %s %d bytes pts %.3f -> %d in %.1f ms (#%d)\n",
+                type ? "video" : "audio", len, pts, r, took / 1e6, count);
+    e->last_res[type] = r;
+    if (r == SUBMIT_SUCCESS) {
+        e->streak[type] = 0;
         return ESPLUS_OK;
+    }
+    e->streak[type]++;
     if (r == SUBMIT_FULL || r == 0)
         return ESPLUS_AGAIN;
     MP_ERR(e, "submit_packet(%s) -> %d\n", type ? "video" : "audio", r);
@@ -713,13 +800,16 @@ void esplus_submit_eos(struct esplus *e, enum esplus_stream type)
 {
     mp_mutex_lock(&lock);
     if (e->h && e->configured[type] && atomic_load(&e->ready[type]))
-        fn.submit_eos_packet(e->h, type);
+        MP_INFO(e, "eos %s -> %d\n", type ? "video" : "audio", fn.submit_eos_packet(e->h, type));
     mp_mutex_unlock(&lock);
 }
 
 void esplus_flush(struct esplus *e, enum esplus_stream type)
 {
     mp_mutex_lock(&lock);
+    MP_INFO(e, "flush %s (h %d, prepared %d, preparing %d, started %d, state %s)%s\n",
+            type ? "video" : "audio", !!e->h, e->prepared, e->preparing, e->started,
+            state_name(state_of(e->h)), e->h && e->prepared ? "" : ", no seek will follow");
     if (e->h && e->prepared)
         e->seek_pending = true;
     mp_mutex_unlock(&lock);
@@ -737,7 +827,9 @@ void esplus_pause(struct esplus *e, bool paused)
 {
     mp_mutex_lock(&lock);
     if (e->paused != paused && e->started) {
-        if (bad(paused ? fn.pause(e->h) : fn.resume(e->h)))
+        int rc = paused ? fn.pause(e->h) : fn.resume(e->h);
+        MP_INFO(e, "%s -> %d\n", paused ? "pause" : "resume", rc);
+        if (bad(rc))
             MP_WARN(e, "%s failed\n", paused ? "pause" : "resume");
     }
     e->paused = paused;
