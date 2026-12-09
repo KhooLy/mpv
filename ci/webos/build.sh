@@ -52,7 +52,31 @@ if [ ! -f "$dovi/.done" ]; then
     touch "$dovi/.done"
 fi
 
-export PKG_CONFIG_LIBDIR="$dovi/prefix/lib/pkgconfig:$deps/lib/pkgconfig"
+ffmpeg=$work/ffmpeg
+if [ ! -f "$ffmpeg/.done" ]; then
+    if [ ! -d "$ffmpeg/src" ]; then
+        git init -q "$ffmpeg/src"
+        git -C "$ffmpeg/src" fetch -q --depth 1 https://github.com/FFmpeg/FFmpeg.git n9.0.1
+        git -C "$ffmpeg/src" checkout -q FETCH_HEAD
+    fi
+    mkdir -p "$ffmpeg/build"
+    (cd "$ffmpeg/build" &&
+        PKG_CONFIG_LIBDIR="$deps/lib/pkgconfig" PKG_CONFIG_PATH= \
+        ../src/configure --prefix="$ffmpeg/prefix" --target-os=linux --arch=arm --cpu=armv7-a \
+            --enable-cross-compile --cross-prefix="$cross" \
+            --pkg-config=pkg-config --pkg-config-flags=--static \
+            --extra-cflags="-I$deps/include $arch_flags" --extra-ldflags="-L$deps/lib" \
+            --enable-static --disable-shared --enable-pic --enable-neon \
+            --disable-programs --disable-doc --disable-autodetect --disable-devices \
+            --enable-version3 --enable-network --enable-mbedtls --enable-libxml2 \
+            --disable-encoders --enable-encoder=mjpeg,png,ac3,eac3 \
+            --disable-muxers --enable-muxer=image2,mjpeg \
+            --enable-swresample --enable-swscale --enable-avfilter &&
+        make -j"$jobs" install)
+    touch "$ffmpeg/.done"
+fi
+
+export PKG_CONFIG_LIBDIR="$ffmpeg/prefix/lib/pkgconfig:$dovi/prefix/lib/pkgconfig:$deps/lib/pkgconfig"
 export PKG_CONFIG_PATH=
 
 static="libxml2.a:libmbedtls.a:libmbedx509.a:libmbedcrypto.a:libstdc++.a"
@@ -76,7 +100,7 @@ build=$work/mpv
     -Dandroid-media-ndk=disabled -Dtizen-esplus=disabled -Dwebos-starfish=enabled \
     -Dcuda-hwaccel=disabled -Dcuda-interop=disabled \
     -Dmanpage-build=disabled -Dhtml-build=disabled -Dpdf-build=disabled \
-    "-Dc_link_args=-L$deps/lib -L$dovi/prefix/lib -Wl,--exclude-libs,$static -ldovi -lxml2 -lmbedtls -lmbedx509 -lmbedcrypto -l:libstdc++.a -lm"
+    "-Dc_link_args=-L$ffmpeg/prefix/lib -L$deps/lib -L$dovi/prefix/lib -Wl,--exclude-libs,$static -ldovi -lxml2 -lmbedtls -lmbedx509 -lmbedcrypto -l:libstdc++.a -lm"
 meson compile -C "$build"
 
 out=$work/out
