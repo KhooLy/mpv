@@ -113,6 +113,7 @@ const struct m_sub_options demux_conf = {
         {"demuxer-max-back-bytes", OPT_BYTE_SIZE(max_bytes_bw),
             M_RANGE(0, M_MAX_MEM_BYTES)},
         {"demuxer-donate-buffer", OPT_BOOL(donate_fw)},
+        {"demuxer-hold-subs", OPT_BOOL(hold_subs)},
         {"force-seekable", OPT_BOOL(force_seekable)},
         {"cache-secs", OPT_DOUBLE(min_secs_cache), M_RANGE(0, DBL_MAX)},
         {"access-references", OPT_BOOL(access_references)},
@@ -4390,6 +4391,50 @@ void demux_set_stream_codec(struct demuxer *demuxer, struct sh_stream *sh,
     mp_mutex_lock(&in->lock);
     sh->ds->staged_codec = codec;
     in->events |= DEMUX_EVENT_CODEC;
+    mp_mutex_unlock(&in->lock);
+}
+
+void demuxer_hold_track(struct demuxer *demuxer, struct sh_stream *stream)
+{
+    struct demux_internal *in = demuxer->in;
+    struct demux_stream *ds = stream->ds;
+    mp_mutex_lock(&in->lock);
+    if (!ds->selected) {
+        ds->selected = true;
+        update_stream_selection_state(in, ds);
+        in->tracks_switched = true;
+        if (in->threading) {
+            mp_cond_signal(&in->wakeup);
+        } else {
+            execute_trackswitch(in);
+        }
+    }
+    mp_mutex_unlock(&in->lock);
+}
+
+void demuxer_reposition_track(struct demuxer *demuxer, struct sh_stream *stream,
+                              double ref_pts)
+{
+    struct demux_internal *in = demuxer->in;
+    struct demux_stream *ds = stream->ds;
+    mp_mutex_lock(&in->lock);
+    if (!ds->selected) {
+        mp_mutex_unlock(&in->lock);
+        demuxer_select_track(demuxer, stream, ref_pts, true);
+        return;
+    }
+    ref_pts = ts_to_internal(in, ref_pts);
+    struct demux_packet *target = ref_pts == MP_NOPTS_VALUE
+        ? ds->queue->head
+        : find_seek_target(ds->queue, ref_pts, SEEK_FORWARD);
+    ds_clear_reader_queue_state(ds);
+    ds->reader_head = target;
+    ds->skip_to_keyframe = !target;
+    ds->last_ret_pos = -1;
+    ds->last_ret_dts = MP_NOPTS_VALUE;
+    if (target)
+        ds->base_ts = MP_PTS_OR_DEF(target->pts, target->dts);
+    wakeup_ds(ds);
     mp_mutex_unlock(&in->lock);
 }
 

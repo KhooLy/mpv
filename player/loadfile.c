@@ -493,10 +493,18 @@ void reselect_demux_stream(struct MPContext *mpctx, struct track *track,
         if (track->type == STREAM_SUB)
             pts -= 10.0;
     }
-    if (refresh_only)
+    if (refresh_only) {
         demuxer_refresh_track(track->demuxer, track->stream, pts);
-    else
+    } else if (track->type == STREAM_SUB && track->demuxer == mpctx->demuxer &&
+               track->demuxer->opts->hold_subs)
+    {
+        if (track->selected && mpctx->playback_initialized)
+            demuxer_reposition_track(track->demuxer, track->stream, pts);
+        else
+            demuxer_hold_track(track->demuxer, track->stream);
+    } else {
         demuxer_select_track(track->demuxer, track->stream, pts, track->selected);
+    }
 }
 
 static void enable_demux_thread(struct MPContext *mpctx, struct demuxer *demux)

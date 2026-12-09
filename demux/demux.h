@@ -69,6 +69,7 @@ struct demux_opts {
     int64_t max_bytes;
     int64_t max_bytes_bw;
     bool donate_fw;
+    bool hold_subs;
     double min_secs;
     double hyst_secs;
     int64_t hyst_bytes;
@@ -358,6 +359,9 @@ void demuxer_select_track(struct demuxer *demuxer, struct sh_stream *stream,
                           double ref_pts, bool selected);
 void demuxer_refresh_track(struct demuxer *demuxer, struct sh_stream *stream,
                            double ref_pts);
+void demuxer_hold_track(struct demuxer *demuxer, struct sh_stream *stream);
+void demuxer_reposition_track(struct demuxer *demuxer, struct sh_stream *stream,
+                              double ref_pts);
 
 int demuxer_help(struct mp_log *log, const m_option_t *opt, struct bstr name);
 
