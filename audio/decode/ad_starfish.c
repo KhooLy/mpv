@@ -37,9 +37,8 @@ struct transcoder {
     AVPacket *in, *out;
     AVRational timebase;
     int rate;
-    int64_t frames_in, packets_out;
-    double start;
-    bool have_start;
+    int64_t frames_in;
+    double clock;
     struct encoded queue[MAX_ENCODED];
     int num_queued;
 };
@@ -65,7 +64,7 @@ static bool map_codec(const struct mp_codec_params *c, struct starfish_audio_inf
     int profile = c->lav_codecpar ? c->lav_codecpar->profile : AV_PROFILE_UNKNOWN;
     if (!name)
         return false;
-    if (!strcmp(name, "aac")) {
+    if (!strcmp(name, "aac") || !strcmp(name, "aac_latm")) {
         a->codec = STARFISH_AAC;
         a->aac_profile = profile;
         a->aac_raw = c->extradata_size > 0;
@@ -79,6 +78,10 @@ static bool map_codec(const struct mp_codec_params *c, struct starfish_audio_inf
     if (!strcmp(name, "eac3")) {
         a->codec = STARFISH_EAC3;
         a->atmos = profile == AV_PROFILE_EAC3_DDP_ATMOS;
+        return true;
+    }
+    if (!strcmp(name, "ac4")) {
+        a->codec = STARFISH_AC4;
         return true;
     }
     if (!strcmp(name, "opus")) {
@@ -184,7 +187,7 @@ static struct transcoder *tc_create(struct mp_log *log, struct mp_codec_params *
     av_channel_layout_default(&t->enc->ch_layout, *channels);
     t->enc->sample_rate = *rate;
     t->enc->sample_fmt = AV_SAMPLE_FMT_FLTP;
-    t->enc->bit_rate = *channels > 2 ? 640000 : 192000;
+    t->enc->bit_rate = eac3 ? 768000 : 640000;
     t->enc->time_base = (AVRational){1, *rate};
     if (avcodec_open2(t->enc, encoder, NULL) < 0)
         goto fail;
@@ -219,8 +222,8 @@ static void tc_reset(struct transcoder *t)
     for (int n = 0; n < t->num_queued; n++)
         av_packet_free(&t->queue[n].pkt);
     t->num_queued = 0;
-    t->frames_in = t->packets_out = 0;
-    t->have_start = false;
+    t->frames_in = 0;
+    t->clock = 0;
 }
 
 static bool tc_convert(struct transcoder *t, AVFrame *f)
@@ -263,16 +266,16 @@ static void tc_encode(struct transcoder *t)
             av_audio_fifo_read(t->fifo, (void **)t->input->data, FRAME_SAMPLES) != FRAME_SAMPLES)
             return;
         t->input->pts = t->frames_in++ * FRAME_SAMPLES;
+        double pts = t->clock;
+        t->clock += (double)FRAME_SAMPLES / t->rate;
         if (avcodec_send_frame(t->enc, t->input) < 0)
             return;
         while (avcodec_receive_packet(t->enc, t->out) >= 0) {
             if (t->num_queued < MAX_ENCODED) {
-                double pts = t->start + t->packets_out * (double)FRAME_SAMPLES / t->rate;
                 struct encoded *e = &t->queue[t->num_queued++];
                 e->pts = pts;
                 e->pkt = av_packet_clone(t->out);
             }
-            t->packets_out++;
             av_packet_unref(t->out);
         }
     }
@@ -280,18 +283,18 @@ static void tc_encode(struct transcoder *t)
 
 static void tc_push(struct transcoder *t, struct demux_packet *pkt)
 {
-    if (!t->have_start) {
-        t->start = pkt->pts != MP_NOPTS_VALUE ? pkt->pts : pkt->dts;
-        t->have_start = t->start != MP_NOPTS_VALUE;
-        if (!t->have_start)
-            t->start = 0;
-    }
     mp_set_av_packet(t->in, pkt, &t->timebase);
     int r = avcodec_send_packet(t->dec, t->in);
     mp_set_av_packet(t->in, NULL, NULL);
     if (r < 0)
         return;
     while (avcodec_receive_frame(t->dec, t->decoded) >= 0) {
+        if (t->decoded->pts != AV_NOPTS_VALUE) {
+            int64_t held = av_audio_fifo_size(t->fifo);
+            if (t->swr)
+                held += swr_get_delay(t->swr, t->rate);
+            t->clock = t->decoded->pts * av_q2d(t->timebase) - (double)held / t->rate;
+        }
         tc_convert(t, t->decoded);
         av_frame_unref(t->decoded);
         tc_encode(t);
@@ -451,8 +454,8 @@ static struct mp_decoder *create(struct mp_filter *parent,
         }
         info = (struct starfish_audio_info){
             .codec = tc->enc->codec_id == AV_CODEC_ID_EAC3 ? STARFISH_EAC3 : STARFISH_AC3,
-            .channels = channels,
-            .rate = rate,
+            .channels = codec->channels.num ? codec->channels.num : channels,
+            .rate = codec->samplerate ? codec->samplerate : rate,
         };
     }
 

@@ -43,9 +43,11 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
 {
     struct priv *p = hw->priv;
 
-    if (hw_image && dst)
-        starfish_set_placement(p->sink.session, dst->x0, dst->y0,
-                               dst->x1 - dst->x0, dst->y1 - dst->y0);
+    if (hw_image && src && dst) {
+        int from[4] = {src->x0, src->y0, mp_rect_w(*src), mp_rect_h(*src)};
+        int to[4] = {dst->x0, dst->y0, mp_rect_w(*dst), mp_rect_h(*dst)};
+        starfish_set_placement(p->sink.session, from, to);
+    }
     return 0;
 }
 

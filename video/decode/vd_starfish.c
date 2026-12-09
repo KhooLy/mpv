@@ -123,16 +123,6 @@ static const uint8_t *next_start_code(const uint8_t *p, const uint8_t *end)
     return end;
 }
 
-static bool is_hdr10plus(const uint8_t *nal, size_t len)
-{
-    static const uint8_t header[6] = {0xb5, 0x00, 0x3c, 0x00, 0x01, 0x04};
-    if (len < 4 || ((nal[0] >> 1) & 0x3f) != NAL_PREFIX_SEI || nal[2] != 4)
-        return false;
-    size_t size = nal[3];
-    return size >= sizeof(header) && len >= 4 + sizeof(header) &&
-           !memcmp(nal + 4, header, sizeof(header)) && len <= 4 + size + 4;
-}
-
 static void append(struct priv *p, size_t *len, const uint8_t *data, size_t n)
 {
     if (*len + n > p->rewritten_cap) {
@@ -160,6 +150,80 @@ static void count(struct priv *p, bool ok)
     else
         st->convert_errors++;
     mp_mutex_unlock(&st->lock);
+}
+
+static size_t unescape(uint8_t *out, const uint8_t *in, size_t n)
+{
+    size_t len = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (i >= 2 && in[i] == 3 && !in[i - 1] && !in[i - 2])
+            continue;
+        out[len++] = in[i];
+    }
+    return len;
+}
+
+static size_t escape(uint8_t *out, const uint8_t *in, size_t n)
+{
+    size_t len = 0;
+    int zeros = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (zeros >= 2 && in[i] <= 3) {
+            out[len++] = 3;
+            zeros = 0;
+        }
+        zeros = in[i] ? 0 : zeros + 1;
+        out[len++] = in[i];
+    }
+    return len;
+}
+
+static bool sei_value(const uint8_t *d, size_t n, size_t *pos, size_t *value)
+{
+    *value = 0;
+    while (*pos < n && d[*pos] == 0xff) {
+        *value += 255;
+        (*pos)++;
+    }
+    if (*pos >= n)
+        return false;
+    *value += d[(*pos)++];
+    return true;
+}
+
+static bool append_without_hdr10plus(struct priv *p, size_t *len, const uint8_t *nal, size_t n)
+{
+    static const uint8_t hdr10plus[6] = {0xb5, 0x00, 0x3c, 0x00, 0x01, 0x04};
+    uint8_t *raw = talloc_size(NULL, n * 3);
+    uint8_t *kept = raw + n;
+    size_t size = unescape(raw, nal, n);
+    size_t pos = 2, used = 2;
+    bool found = false, valid = size > 2;
+    if (valid)
+        memcpy(kept, raw, 2);
+    while (valid && pos < size && raw[pos] != 0x80) {
+        size_t start = pos, type, payload;
+        valid = sei_value(raw, size, &pos, &type) && sei_value(raw, size, &pos, &payload) &&
+                payload <= size - pos;
+        if (!valid)
+            break;
+        if (type == 4 && payload >= sizeof(hdr10plus) &&
+            !memcmp(raw + pos, hdr10plus, sizeof(hdr10plus)))
+        {
+            found = true;
+        } else {
+            memcpy(kept + used, raw + start, pos + payload - start);
+            used += pos + payload - start;
+        }
+        pos += payload;
+    }
+    if (valid && found && used > 2) {
+        kept[used++] = 0x80;
+        uint8_t *out = talloc_size(raw, used * 3 / 2 + 1);
+        append_nal(p, len, out, escape(out, kept, used));
+    }
+    talloc_free(raw);
+    return valid && found;
 }
 
 static void filter_nal(struct priv *p, size_t *len, const uint8_t *nal, size_t n)
@@ -193,7 +257,8 @@ static void filter_nal(struct priv *p, size_t *len, const uint8_t *nal, size_t n
             return;
         }
     }
-    if (p->strip_hdr10plus && is_hdr10plus(nal, n))
+    if (type == NAL_PREFIX_SEI && p->strip_hdr10plus &&
+        append_without_hdr10plus(p, len, nal, n))
         return;
     append_nal(p, len, nal, n);
 }
@@ -397,17 +462,21 @@ static enum rewrite plan(struct mp_log *log, const struct mp_codec_params *c, bo
 
 static void fill_hdr(struct starfish_hdr *h, const struct mp_codec_params *c)
 {
-    *h = (struct starfish_hdr){0};
-    h->hlg = c->color.transfer == PL_COLOR_TRC_HLG;
-    h->transfer = h->hlg ? 18 : 16;
-    h->color_primaries = c->color.primaries == PL_COLOR_PRIM_BT_2020 ? 9 : 1;
-    h->matrix = c->repr.sys == PL_COLOR_SYSTEM_BT_2020_NC ? 9 : 1;
-    h->full_range = c->repr.levels == PL_COLOR_LEVELS_FULL;
+    const AVCodecParameters *par = c->lav_codecpar;
+    bool pq = c->color.transfer == PL_COLOR_TRC_PQ;
+    bool hlg = c->color.transfer == PL_COLOR_TRC_HLG;
+    *h = (struct starfish_hdr){
+        .type = pq ? "HDR10" : hlg ? "HLG" : "none",
+        .transfer = par ? par->color_trc : pq ? 16 : hlg ? 18 : 2,
+        .color_primaries = par ? par->color_primaries : 2,
+        .matrix = par ? par->color_space : 2,
+        .full_range = c->repr.levels == PL_COLOR_LEVELS_FULL,
+    };
     const struct pl_hdr_metadata *m = &c->color.hdr;
     h->max_cll = lrintf(m->max_cll);
     h->max_fall = lrintf(m->max_fall);
-    if (m->max_luma > 0) {
-        h->has_mastering = true;
+    if (m->prim.red.x > 0) {
+        h->has_primaries = true;
         h->primaries[0][0] = m->prim.red.x;
         h->primaries[0][1] = m->prim.red.y;
         h->primaries[1][0] = m->prim.green.x;
@@ -416,6 +485,9 @@ static void fill_hdr(struct starfish_hdr *h, const struct mp_codec_params *c)
         h->primaries[2][1] = m->prim.blue.y;
         h->white_point[0] = m->prim.white.x;
         h->white_point[1] = m->prim.white.y;
+    }
+    if (m->max_luma > 0) {
+        h->has_luminance = true;
         h->min_luma = m->min_luma;
         h->max_luma = m->max_luma;
     }
@@ -490,8 +562,8 @@ static struct mp_decoder *create(struct mp_filter *parent,
     starfish_set_wakeup(p->starfish, STARFISH_VIDEO, wakeup, f);
 
     struct starfish_hdr hdr;
-    bool hdr_video = !dv && (codec->color.transfer == PL_COLOR_TRC_PQ ||
-                             codec->color.transfer == PL_COLOR_TRC_HLG);
+    bool hdr_video = dv || codec->color.transfer == PL_COLOR_TRC_PQ ||
+                     codec->color.transfer == PL_COLOR_TRC_HLG;
     if (hdr_video)
         fill_hdr(&hdr, codec);
 

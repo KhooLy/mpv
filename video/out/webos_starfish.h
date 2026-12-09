@@ -37,8 +37,8 @@ enum starfish_audio_codec {
 };
 
 struct starfish_hdr {
-    bool hlg;
-    bool has_mastering;
+    const char *type;
+    bool has_primaries, has_luminance;
     double primaries[3][2];
     double white_point[2];
     double min_luma, max_luma;
@@ -79,7 +79,7 @@ struct starfish *starfish_get(struct mp_log *log);
 void starfish_put(struct starfish *s);
 
 void starfish_set_window_id(struct starfish *s, const char *id);
-void starfish_set_placement(struct starfish *s, int x, int y, int w, int h);
+void starfish_set_placement(struct starfish *s, const int src[4], const int dst[4]);
 
 void starfish_expect(enum starfish_stream type, bool expected);
 

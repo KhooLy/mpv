@@ -19,8 +19,10 @@
 #define STRING_SIZE 64
 #define PLAYER_OFFSET 0x4c
 #define MAX_FEED_AHEAD_NS 1600000000LL
+#define MIN_SRC_BUFFER (1024 * 1024)
 #define MAX_SRC_BUFFER_AUDIO (2 * 1024 * 1024)
 #define MAX_SRC_BUFFER_VIDEO (8 * 1024 * 1024)
+#define LOAD_WAIT_MS 1000
 #define UNLOAD_WAIT_MS 1000
 #define MAX_EVENTS 64
 
@@ -80,7 +82,7 @@ static struct {
     bool feed_cow;
     dtor_fn cow_string_dtor;
     verb_fn play, pause, unload, notify_foreground, flush, push_eos;
-    text_fn seek, set_hdr_info, set_time_to_decode, set_play_rate;
+    text_fn set_hdr_info, set_time_to_decode, set_play_rate;
     media_id_fn media_id;
     segment_fn send_segment;
     get_pipeline_fn get_pipeline;
@@ -99,11 +101,11 @@ struct starfish {
     uint8_t *aextra;
     bool have_video, have_audio;
     bool loading, loaded, failed;
-    bool seek_pending, first_segment, flushed, started, ended, paused;
+    bool seek_pending, flushed, started, ended, paused;
     bool used;
     int64_t position_ns;
     char *window_id;
-    int place[4];
+    int src[4], dst[4];
     bool placed;
 };
 
@@ -139,7 +141,6 @@ static bool load_library(struct mp_log *log)
     REQUIRED(pause, "_ZN17StarfishMediaAPIs5PauseEv");
     REQUIRED(unload, "_ZN17StarfishMediaAPIs6UnloadEv");
     REQUIRED(notify_foreground, "_ZN17StarfishMediaAPIs16notifyForegroundEv");
-    REQUIRED(seek, "_ZN17StarfishMediaAPIs4SeekEPKc");
     REQUIRED(media_id, "_ZN17StarfishMediaAPIs10getMediaIDEv");
     REQUIRED(flush, "_ZN17StarfishMediaAPIs5flushEv");
     REQUIRED(push_eos, "_ZN17StarfishMediaAPIs7pushEOSEv");
@@ -200,6 +201,14 @@ static void callback(int raw, int64_t number, const char *text, void *data)
                 k->wakeup[n](k->wakeup_ctx[n]);
         }
     }
+    mp_mutex_unlock(&k->lock);
+}
+
+static void wake(struct sink *k, enum starfish_stream type)
+{
+    mp_mutex_lock(&k->lock);
+    if (k->wakeup[type])
+        k->wakeup[type](k->wakeup_ctx[type]);
     mp_mutex_unlock(&k->lock);
 }
 
@@ -365,10 +374,11 @@ static char *load_payload(struct starfish *s, int64_t start_ns)
               "\"streamQualityInfoNonFlushable\":true,\"streamQualityInfoCorruptedFrame\":true,"
               "\"bufferingCtrInfo\":{\"preBufferByte\":0,\"bufferMinLevel\":0,"
               "\"bufferMaxLevel\":0,\"qBufferLevelVideo\":0,"
-              "\"srcBufferLevelVideo\":{\"minimum\":0,\"maximum\":%d},"
+              "\"srcBufferLevelVideo\":{\"minimum\":%d,\"maximum\":%d},"
               "\"qBufferLevelAudio\":0,"
-              "\"srcBufferLevelAudio\":{\"minimum\":0,\"maximum\":%d}}}",
-              contents, MAX_SRC_BUFFER_VIDEO, MAX_SRC_BUFFER_AUDIO);
+              "\"srcBufferLevelAudio\":{\"minimum\":%d,\"maximum\":%d}}}",
+              contents, MIN_SRC_BUFFER, MAX_SRC_BUFFER_VIDEO,
+              MIN_SRC_BUFFER, MAX_SRC_BUFFER_AUDIO);
     if (s->window_id)
         opt = cat(opt, ",\"windowId\":%s", quoted(ta, s->window_id));
     if (fn.max_resolution) {
@@ -401,13 +411,15 @@ static char *hdr_payload(const struct starfish_hdr *h)
         sei = cat(sei, "%s", fields++ ? "," : ""); \
         sei = cat(sei, __VA_ARGS__); \
     } while (0)
-    if (h->has_mastering) {
+    if (h->has_primaries) {
         for (int slot = 0; slot < 3; slot++) {
             FIELD("\"displayPrimariesX%d\":%ld", slot, lround(h->primaries[order[slot]][0] * 50000));
             FIELD("\"displayPrimariesY%d\":%ld", slot, lround(h->primaries[order[slot]][1] * 50000));
         }
         FIELD("\"whitePointX\":%ld", lround(h->white_point[0] * 50000));
         FIELD("\"whitePointY\":%ld", lround(h->white_point[1] * 50000));
+    }
+    if (h->has_luminance) {
         FIELD("\"minDisplayMasteringLuminance\":%ld", lround(h->min_luma * 10000));
         FIELD("\"maxDisplayMasteringLuminance\":%ld", lround(h->max_luma * 10000));
     }
@@ -416,13 +428,12 @@ static char *hdr_payload(const struct starfish_hdr *h)
     if (h->max_fall > 0)
         FIELD("\"maxPicAverageLightLevel\":%d", h->max_fall);
 #undef FIELD
-    if (!fields && !legacy) {
+    if (!fields) {
         talloc_free(sei);
         return NULL;
     }
-    char *out = talloc_asprintf(NULL, "{\"hdrType\":\"%s\"", h->hlg ? "HLG" : "HDR10");
-    if (fields)
-        out = cat(out, ",\"%s\":{%s}", legacy ? "mediaSei" : "sei", sei);
+    char *out = talloc_asprintf(NULL, "{\"hdrType\":\"%s\"", h->type);
+    out = cat(out, ",\"%s\":{%s}", legacy ? "mediaSei" : "sei", sei);
     out = cat(out, ",\"%s\":{\"transferCharacteristics\":%d,\"colorPrimaries\":%d,"
               "\"matrixCoeffs\":%d,\"videoFullRangeFlag\":%s}}",
               legacy ? "mediaVui" : "vui", h->transfer, h->color_primaries,
@@ -437,9 +448,94 @@ static void apply_placement(struct starfish *s)
         return;
     int src[4] = {0, 0, s->vinfo.w, s->vinfo.h};
     int dst[4] = {0, 0, 1920, 1080};
-    if (s->placed)
-        memcpy(dst, s->place, sizeof(dst));
+    if (s->placed) {
+        memcpy(src, s->src, sizeof(src));
+        memcpy(dst, s->dst, sizeof(dst));
+    }
     fn.set_exported_window(s->window_id, src, dst);
+}
+
+static void feed_json(char *buf, size_t size, const void *data, int len, int64_t pts_ns,
+                      bool video)
+{
+    snprintf(buf, size, "{\"bufferAddr\":\"0x%lx\",\"bufferSize\":%d,\"pts\":%lld,\"esData\":%d}",
+             (unsigned long)(uintptr_t)data, len, (long long)pts_ns, video ? 1 : 2);
+}
+
+static void release_shared(size_t counter)
+{
+    if (!counter)
+        return;
+    _Atomic int *use = (_Atomic int *)(counter + sizeof(void *));
+    int count = atomic_load(use);
+    while (count > 1 && !atomic_compare_exchange_weak(use, &count, count - 1))
+        ;
+}
+
+static void segment_event(struct starfish *s)
+{
+    if (!fn.send_segment || !fn.get_pipeline)
+        return;
+    void *player = *(void **)((uint8_t *)s->obj + PLAYER_OFFSET);
+    if (!player)
+        return;
+    size_t held[2] = {0, 0};
+    fn.get_pipeline(held, player);
+    if (held[0])
+        fn.send_segment((void *)held[0]);
+    release_shared(held[1]);
+}
+
+static void seek_to(struct starfish *s, int64_t pts_ns)
+{
+    char position[64];
+    snprintf(position, sizeof(position), "{\"position\":%lld}", (long long)pts_ns);
+    if (!fn.set_time_to_decode || !fn.set_time_to_decode(s->obj, position))
+        MP_WARN(s, "setTimeToDecode failed\n");
+    segment_event(s);
+}
+
+static void handle(struct starfish *s, const struct event *e)
+{
+    switch (e->kind) {
+    case EV_LOAD_COMPLETED:
+        s->loaded = true;
+        s->flushed = true;
+        s->seek_pending = true;
+        apply_placement(s);
+        fn.play(s->obj);
+        break;
+    case EV_FRAME_READY:
+        s->started |= !s->flushed;
+        s->position_ns = e->number;
+        break;
+    case EV_PLAYING:
+        s->paused = false;
+        break;
+    case EV_PAUSED:
+        s->paused = true;
+        break;
+    case EV_END_OF_STREAM:
+        s->ended = true;
+        break;
+    case EV_ERROR:
+        if (!s->loaded) {
+            MP_ERR(s, "the TV pipeline failed to load: %s\n", e->text);
+            s->failed = true;
+        } else {
+            MP_WARN(s, "pipeline error ignored: %s\n", e->text);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void drain(struct starfish *s)
+{
+    struct event e;
+    while (s->sink && pop_event(s->sink, &e))
+        handle(s, &e);
 }
 
 static void send_load(struct starfish *s)
@@ -480,6 +576,13 @@ static void send_load(struct starfish *s)
             MP_WARN(s, "setHdrInfo rejected\n");
         talloc_free(hdr);
     }
+    int64_t deadline = mp_time_ns() + MP_TIME_MS_TO_NS(LOAD_WAIT_MS);
+    while (drain(s), !s->loaded && !s->failed && mp_time_ns() < deadline)
+        mp_sleep_ns(MP_TIME_MS_TO_NS(10));
+    if (!s->loaded && !s->failed) {
+        MP_ERR(s, "the TV pipeline did not load\n");
+        s->failed = true;
+    }
 }
 
 static void maybe_load(struct starfish *s)
@@ -489,99 +592,6 @@ static void maybe_load(struct starfish *s)
     if (expected[STARFISH_AUDIO] && !s->have_audio)
         return;
     send_load(s);
-}
-
-static void feed_json(char *buf, size_t size, const void *data, int len, int64_t pts_ns,
-                      bool video)
-{
-    snprintf(buf, size, "{\"bufferAddr\":\"0x%lx\",\"bufferSize\":%d,\"pts\":%lld,\"esData\":%d}",
-             (unsigned long)(uintptr_t)data, len, (long long)pts_ns, video ? 1 : 2);
-}
-
-static void release_shared(size_t counter)
-{
-    if (!counter)
-        return;
-    _Atomic int *use = (_Atomic int *)(counter + sizeof(void *));
-    int count = atomic_load(use);
-    while (count > 1 && !atomic_compare_exchange_weak(use, &count, count - 1))
-        ;
-}
-
-static bool segment_event(struct starfish *s)
-{
-    if (!fn.send_segment || !fn.get_pipeline)
-        return false;
-    void *player = *(void **)((uint8_t *)s->obj + PLAYER_OFFSET);
-    if (!player)
-        return false;
-    size_t held[2] = {0, 0};
-    fn.get_pipeline(held, player);
-    bool sent = held[0] != 0;
-    if (sent)
-        fn.send_segment((void *)held[0]);
-    release_shared(held[1]);
-    return sent;
-}
-
-static void seek_to(struct starfish *s, int64_t pts_ns)
-{
-    bool first = s->first_segment;
-    s->first_segment = false;
-    char position[64];
-    snprintf(position, sizeof(position), "{\"position\":%lld}", (long long)MPMAX(pts_ns, 0));
-    if (fn.set_time_to_decode && fn.set_time_to_decode(s->obj, position) && segment_event(s))
-        return;
-    if (first)
-        return;
-    char ms[32];
-    snprintf(ms, sizeof(ms), "%lld", (long long)(MPMAX(pts_ns, 0) / 1000000));
-    if (!fn.seek(s->obj, ms))
-        MP_WARN(s, "Seek refused\n");
-}
-
-static void handle(struct starfish *s, const struct event *e)
-{
-    switch (e->kind) {
-    case EV_LOAD_COMPLETED:
-        s->loaded = true;
-        s->flushed = true;
-        s->seek_pending = true;
-        s->first_segment = true;
-        apply_placement(s);
-        fn.play(s->obj);
-        break;
-    case EV_FRAME_READY:
-        s->started |= !s->flushed;
-        s->position_ns = e->number;
-        break;
-    case EV_PLAYING:
-        s->paused = false;
-        break;
-    case EV_PAUSED:
-        s->paused = true;
-        break;
-    case EV_END_OF_STREAM:
-        s->ended = true;
-        break;
-    case EV_ERROR:
-        if (!s->loaded) {
-            MP_ERR(s, "the TV pipeline failed to load: %s\n", e->text);
-            s->failed = true;
-        } else {
-            MP_WARN(s, "pipeline error ignored: %s\n", e->text);
-        }
-        break;
-    default:
-        break;
-    }
-}
-
-static void drain(struct starfish *s)
-{
-    struct event e;
-    while (s->sink && pop_event(s->sink, &e))
-        handle(s, &e);
 }
 
 struct starfish *starfish_get(struct mp_log *log)
@@ -657,15 +667,17 @@ void starfish_set_window_id(struct starfish *s, const char *id)
     mp_mutex_unlock(&lock);
 }
 
-void starfish_set_placement(struct starfish *s, int x, int y, int w, int h)
+void starfish_set_placement(struct starfish *s, const int src[4], const int dst[4])
 {
     mp_mutex_lock(&lock);
-    s->place[0] = x;
-    s->place[1] = y;
-    s->place[2] = w;
-    s->place[3] = h;
-    s->placed = true;
-    apply_placement(s);
+    if (!s->placed || memcmp(s->src, src, sizeof(s->src)) ||
+        memcmp(s->dst, dst, sizeof(s->dst)))
+    {
+        memcpy(s->src, src, sizeof(s->src));
+        memcpy(s->dst, dst, sizeof(s->dst));
+        s->placed = true;
+        apply_placement(s);
+    }
     mp_mutex_unlock(&lock);
 }
 
@@ -758,13 +770,16 @@ enum starfish_submit starfish_submit(struct starfish *s, enum starfish_stream ty
     drain(s);
     if (!s->loaded)
         goto done;
+    if (pts < 0) {
+        res = STARFISH_OK;
+        goto done;
+    }
     if (s->seek_pending) {
-        if (!video) {
-            res = STARFISH_OK;
+        if (!video)
             goto done;
-        }
         s->seek_pending = false;
         seek_to(s, pts_ns);
+        wake(s->sink, STARFISH_AUDIO);
     }
     if (s->started && pts_ns - s->position_ns > MAX_FEED_AHEAD_NS)
         goto done;
@@ -808,7 +823,6 @@ void starfish_flush(struct starfish *s, enum starfish_stream type)
         if (!fn.flush(s->obj))
             MP_WARN(s, "flush rejected\n");
         s->seek_pending = true;
-        s->first_segment = false;
         s->flushed = true;
         s->started = false;
         s->ended = false;
