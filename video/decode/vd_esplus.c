@@ -82,9 +82,9 @@ static bool has_iso_config(const struct mp_codec_params *c)
 
 static bool convert(struct priv *p, struct demux_packet *pkt)
 {
-    av_packet_unref(p->out);
     if (!p->bsf)
         return true;
+    av_packet_unref(p->out);
     mp_set_av_packet(p->in, pkt, &p->bsf->time_base_in);
     AVPacket *ref = av_packet_clone(p->in);
     mp_set_av_packet(p->in, NULL, NULL);
