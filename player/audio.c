@@ -25,6 +25,7 @@
 
 #include <libavcodec/avcodec.h>
 
+#include "config.h"
 #include "mpv_talloc.h"
 
 #include "common/msg.h"
@@ -40,6 +41,9 @@
 #include "filters/f_decoder_wrapper.h"
 #include "filters/filter_internal.h"
 
+#if HAVE_WEBOS_STARFISH
+#include "video/out/webos_starfish.h"
+#endif
 #include "core.h"
 
 #if HAVE_ANDROID
@@ -296,6 +300,10 @@ void update_playback_speed(struct MPContext *mpctx)
     double speed = get_playback_speed(mpctx);
     mpctx->audio_speed = speed * mpctx->speed_factor_a;
     mpctx->video_speed = speed * mpctx->speed_factor_v;
+
+#if HAVE_WEBOS_STARFISH
+    starfish_user_speed(speed);
+#endif
 
     update_speed_filters(mpctx);
 }

@@ -17,17 +17,13 @@ struct priv {
     int num_queued;
     double start_pts;
     double end_pts;
+    double speed;
     bool playing;
 };
 
 static void wakeup(void *ctx)
 {
     ao_wakeup(ctx);
-}
-
-static double frame_secs(struct ao *ao, struct mp_aframe *f)
-{
-    return mp_aframe_get_size(f) / (double)ao->samplerate;
 }
 
 static void clear_queue(struct priv *p)
@@ -44,7 +40,8 @@ static void consume(struct ao *ao)
     while (p->num_queued) {
         struct mp_aframe *f = p->queue[0];
         double pts = mp_aframe_get_pts(f);
-        double len = frame_secs(ao, f);
+        double len = mp_aframe_duration(f);
+        p->speed = mp_aframe_get_speed(f);
         if (pts != MP_NOPTS_VALUE) {
             if (p->start_pts == MP_NOPTS_VALUE)
                 p->start_pts = pts;
@@ -67,6 +64,7 @@ static int init(struct ao *ao)
         return -1;
     ao->device_buffer = BUFFER_SECS * ao->samplerate;
     p->start_pts = p->end_pts = MP_NOPTS_VALUE;
+    p->speed = 1;
 
     p->starfish = starfish_get(ao->log);
     if (!p->starfish)
@@ -104,9 +102,6 @@ static void start(struct ao *ao)
 
 static bool set_pause(struct ao *ao, bool paused)
 {
-    struct priv *p = ao->priv;
-
-    starfish_pause(p->starfish, paused);
     return true;
 }
 
@@ -134,7 +129,7 @@ static void get_state(struct ao *ao, struct mp_pcm_state *state)
         double now = starfish_time(p->starfish);
         if (now == MP_NOPTS_VALUE)
             now = p->start_pts;
-        queued = MPMAX(0, p->end_pts - now);
+        queued = MPMAX(0, p->end_pts - now) / p->speed;
     }
 
     state->delay = queued;

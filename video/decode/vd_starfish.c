@@ -14,6 +14,8 @@
 #include "demux/stheader.h"
 #include "filters/f_decoder_wrapper.h"
 #include "filters/filter_internal.h"
+#include "options/m_config.h"
+#include "options/options.h"
 #include "video/dovi_stats.h"
 #include "video/hwdec.h"
 #include "video/mp_image.h"
@@ -40,6 +42,7 @@ struct priv {
     struct mp_codec_params *codec;
     struct mpv_global *global;
     struct starfish *starfish;
+    struct m_config_cache *opts;
     struct mp_image_params params;
     AVBSFContext *bsf;
     AVPacket *in, *out;
@@ -327,6 +330,8 @@ static void process(struct mp_filter *f)
     struct priv *p = f->priv;
 
     starfish_poll(p->starfish);
+    m_config_cache_update(p->opts);
+    starfish_set_video_delay(p->starfish, ((struct MPOpts *)p->opts->opts)->audio_delay);
 
     if (!mp_pin_in_needs_data(f->ppins[1]))
         return;
@@ -535,6 +540,7 @@ static struct mp_decoder *create(struct mp_filter *parent,
     p->log = f->log;
     p->codec = codec;
     p->global = f->global;
+    p->opts = m_config_cache_alloc(p, f->global, &mp_opt_root);
     p->public.f = f;
     p->need_keyframe = true;
     p->rewrite = mode;

@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <player-factory/common.hpp>
+
 #include "common/common.h"
 #include "common/msg.h"
 #include "mpv_talloc.h"
@@ -15,6 +17,14 @@
 #include "webos_starfish.h"
 
 #define LIBRARY "libplayerAPIs.so.1"
+#define ACB_LIBRARY "libAcbAPI.so.1"
+#define ACB_PLAYER_MSE 10
+#define ACB_SINK_MAIN 0
+#define ACB_FOREGROUND 1
+#define ACB_UNLOADED 0
+#define ACB_LOADED 1
+#define ACB_PLAYING 2
+#define ACB_PAUSED 3
 #define OBJECT_SIZE 65536
 #define STRING_SIZE 64
 #define PLAYER_OFFSET 0x4c
@@ -29,6 +39,8 @@
 enum event_kind {
     EV_NONE,
     EV_FRAME_READY,
+    EV_VIDEO_INFO,
+    EV_AUDIO_INFO,
     EV_LOAD_COMPLETED,
     EV_UNLOAD_COMPLETED,
     EV_PLAYING,
@@ -40,7 +52,7 @@ enum event_kind {
 struct event {
     enum event_kind kind;
     int64_t number;
-    char text[256];
+    char *text;
 };
 
 struct sink {
@@ -72,6 +84,26 @@ typedef void (*get_pipeline_fn)(size_t *, const void *);
 typedef void (*segment_fn)(void *);
 typedef bool (*resolution_fn)(const struct cxx_string *, int *, int *, int *);
 typedef int (*exported_window_fn)(const char *, int *, int *);
+typedef bool (*change_audio_fn)(void *, const struct cxx_string *, const struct cxx_string *);
+typedef bool (*get_content_info_fn)(void *, MEDIA_CUSTOM_CONTENT_INFO_T *);
+typedef void (*set_content_info_fn)(void *, MEDIA_CUSTOM_SRC_TYPE_T,
+                                    MEDIA_CUSTOM_CONTENT_INFO_T *);
+
+typedef void (*acb_callback_fn)(long, long, long, long, long, const char *);
+
+static struct {
+    void *lib;
+    long (*create)(void);
+    bool (*initialize)(long, int, const char *, acb_callback_fn);
+    bool (*set_sink)(long, int);
+    bool (*set_media_id)(long, const char *);
+    int (*set_state)(long, int, int, long *);
+    int (*set_video)(long, const char *, long *);
+    int (*set_audio)(long, const char *, long *);
+    int (*set_window)(long, long, long, long, long, long, long, long, long, bool, long *);
+    int (*finalize)(long);
+    void (*destroy)(long);
+} acb;
 
 static struct {
     void *lib;
@@ -88,6 +120,9 @@ static struct {
     get_pipeline_fn get_pipeline;
     resolution_fn max_resolution;
     exported_window_fn set_exported_window;
+    change_audio_fn change_audio;
+    get_content_info_fn get_content_info;
+    set_content_info_fn set_content_info;
 } fn;
 
 struct starfish {
@@ -102,8 +137,13 @@ struct starfish {
     bool have_video, have_audio;
     bool loading, loaded, failed;
     bool seek_pending, flushed, started, ended, paused;
-    bool used;
+    bool audio_loaded;
     int64_t position_ns;
+    int64_t video_delay_ns;
+    double rate;
+    long acb, acb_task;
+    void (*wakeup[2])(void *ctx);
+    void *wakeup_ctx[2];
     char *window_id;
     int src[4], dst[4];
     bool placed;
@@ -113,6 +153,8 @@ static mp_static_mutex lock = MP_STATIC_MUTEX_INITIALIZER;
 static struct starfish *session;
 static bool expected[2];
 static int webos_major = 5;
+static bool user_paused;
+static double user_rate = 1;
 
 static const char *video_codec_name[] = {"H264", "H265", "VP8", "VP9", "AV1"};
 
@@ -159,6 +201,9 @@ static bool load_library(struct mp_log *log)
     OPTIONAL(set_play_rate, "_ZN17StarfishMediaAPIs11SetPlayRateEPKc");
     OPTIONAL(send_segment, "_ZN13mediapipeline14CustomPipeline16sendSegmentEventEv");
     OPTIONAL(get_pipeline, "_ZNK13mediapipeline14AbstractPlayer11getPipelineEv");
+    OPTIONAL(change_audio, "_ZN17StarfishMediaAPIs16changeAudioCodecERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES7_");
+    OPTIONAL(get_content_info, "_ZN13mediapipeline14CustomPipeline15loadSpi_getInfoEP25MEDIA_CUSTOM_CONTENT_INFO");
+    OPTIONAL(set_content_info, "_ZN13mediapipeline14CustomPipeline14setContentInfoE23MEDIA_CUSTOM_SRC_TYPE_TP25MEDIA_CUSTOM_CONTENT_INFO");
     OPTIONAL(max_resolution, webos_major >= 11
         ? "_ZN3smp4util21getMaxVideoResolutionERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEPiS9_S9_"
         : "_ZN3smp4util21getMaxVideoResolutionENSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEPiS7_S7_");
@@ -173,6 +218,8 @@ static enum event_kind kind_of(int raw, int major)
     int type = major < 5 && raw > 0x1c ? raw + 2 : raw;
     switch (type) {
     case 0x00: return EV_FRAME_READY;
+    case 0x04: return EV_VIDEO_INFO;
+    case 0x07: return EV_AUDIO_INFO;
     case 0x12:
     case 0x13: return EV_ERROR;
     case 0x16: return EV_LOAD_COMPLETED;
@@ -195,7 +242,7 @@ static void callback(int raw, int64_t number, const char *text, void *data)
         struct event *e = &k->events[(k->head + k->count++) % MAX_EVENTS];
         e->kind = kind;
         e->number = number;
-        snprintf(e->text, sizeof(e->text), "%s", text ? text : "");
+        e->text = text && kind != EV_FRAME_READY ? strdup(text) : NULL;
         for (int n = 0; n < 2; n++) {
             if (k->wakeup[n])
                 k->wakeup[n](k->wakeup_ctx[n]);
@@ -442,19 +489,6 @@ static char *hdr_payload(const struct starfish_hdr *h)
     return out;
 }
 
-static void apply_placement(struct starfish *s)
-{
-    if (!s->loaded || !s->window_id || !fn.set_exported_window || s->vinfo.w <= 0)
-        return;
-    int src[4] = {0, 0, s->vinfo.w, s->vinfo.h};
-    int dst[4] = {0, 0, 1920, 1080};
-    if (s->placed) {
-        memcpy(src, s->src, sizeof(src));
-        memcpy(dst, s->dst, sizeof(dst));
-    }
-    fn.set_exported_window(s->window_id, src, dst);
-}
-
 static void feed_json(char *buf, size_t size, const void *data, int len, int64_t pts_ns,
                       bool video)
 {
@@ -472,58 +506,181 @@ static void release_shared(size_t counter)
         ;
 }
 
-static void segment_event(struct starfish *s)
+static void acb_callback(long id, long task, long event, long app, long play,
+                         const char *reply)
 {
-    if (!fn.send_segment || !fn.get_pipeline)
+}
+
+static bool load_acb(struct mp_log *log)
+{
+    if (acb.lib)
+        return true;
+    void *lib = dlopen(ACB_LIBRARY, RTLD_LAZY | RTLD_NODELETE);
+    if (!lib) {
+        mp_err(log, "webos: %s\n", dlerror());
+        return false;
+    }
+#define REQUIRED(field, name) \
+    do { \
+        *(void **)&acb.field = dlsym(lib, name); \
+        if (!acb.field) { \
+            mp_err(log, "webos: %s is missing\n", name); \
+            return false; \
+        } \
+    } while (0)
+    REQUIRED(create, "AcbAPI_create");
+    REQUIRED(initialize, "AcbAPI_initialize");
+    REQUIRED(set_sink, "AcbAPI_setSinkType");
+    REQUIRED(set_media_id, "AcbAPI_setMediaId");
+    REQUIRED(set_state, "AcbAPI_setState");
+    REQUIRED(set_video, "AcbAPI_setMediaVideoData");
+    REQUIRED(set_window, "AcbAPI_setCustomDisplayWindow");
+    REQUIRED(finalize, "AcbAPI_finalize");
+    REQUIRED(destroy, "AcbAPI_destroy");
+#undef REQUIRED
+    *(void **)&acb.set_audio = dlsym(lib, "AcbAPI_setMediaAudioData");
+    acb.lib = lib;
+    return true;
+}
+
+static void acb_state(struct starfish *s, int state)
+{
+    if (s->acb)
+        acb.set_state(s->acb, ACB_FOREGROUND, state, &s->acb_task);
+}
+
+static void acb_close(struct starfish *s)
+{
+    if (!s->acb)
         return;
-    void *player = *(void **)((uint8_t *)s->obj + PLAYER_OFFSET);
-    if (!player)
+    acb.finalize(s->acb);
+    acb.destroy(s->acb);
+    s->acb = 0;
+    s->acb_task = 0;
+}
+
+static void acb_open(struct starfish *s)
+{
+    if (s->window_id || s->acb || !load_acb(s->log))
         return;
-    size_t held[2] = {0, 0};
-    fn.get_pipeline(held, player);
-    if (held[0])
-        fn.send_segment((void *)held[0]);
-    release_shared(held[1]);
+    s->acb = acb.create();
+    if (s->acb && !acb.initialize(s->acb, ACB_PLAYER_MSE, app_id(), acb_callback)) {
+        MP_WARN(s, "AcbAPI_initialize failed\n");
+        acb_close(s);
+    }
+}
+
+static void apply_placement(struct starfish *s)
+{
+    if (!s->loaded || s->vinfo.w <= 0)
+        return;
+    int src[4] = {0, 0, s->vinfo.w, s->vinfo.h};
+    int dst[4] = {0, 0, 1920, 1080};
+    if (s->placed) {
+        memcpy(src, s->src, sizeof(src));
+        memcpy(dst, s->dst, sizeof(dst));
+    }
+    if (s->acb) {
+        acb.set_window(s->acb, src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3],
+                       false, &s->acb_task);
+    } else if (s->window_id && fn.set_exported_window) {
+        fn.set_exported_window(s->window_id, src, dst);
+    }
+}
+
+static void apply_rate(struct starfish *s)
+{
+    if (!s->loaded || !fn.set_play_rate || user_rate == s->rate)
+        return;
+    char payload[64];
+    snprintf(payload, sizeof(payload), "{\"audioOutput\":%s,\"playRate\":%g}",
+             fabs(user_rate) <= 2.0 ? "true" : "false", user_rate);
+    if (!fn.set_play_rate(s->obj, payload))
+        MP_WARN(s, "the TV refused playback speed %g\n", user_rate);
+    s->rate = user_rate;
+}
+
+static void apply_pause(struct starfish *s)
+{
+    if (!s->loaded || s->paused == user_paused)
+        return;
+    (user_paused ? fn.pause : fn.play)(s->obj);
+    s->paused = user_paused;
 }
 
 static void seek_to(struct starfish *s, int64_t pts_ns)
 {
     char position[64];
     snprintf(position, sizeof(position), "{\"position\":%lld}", (long long)pts_ns);
-    if (!fn.set_time_to_decode || !fn.set_time_to_decode(s->obj, position))
+    bool set = fn.set_time_to_decode && fn.set_time_to_decode(s->obj, position);
+    if (!set)
         MP_WARN(s, "setTimeToDecode failed\n");
-    segment_event(s);
+
+    size_t held[2] = {0, 0};
+    void *player = *(void **)((uint8_t *)s->obj + PLAYER_OFFSET);
+    if (player && fn.get_pipeline)
+        fn.get_pipeline(held, player);
+    void *pipeline = (void *)held[0];
+    if (pipeline) {
+        if (!set && webos_major < 11 && fn.get_content_info && fn.set_content_info) {
+            MEDIA_CUSTOM_CONTENT_INFO_T info = {0};
+            fn.get_content_info(pipeline, &info);
+            info.ptsToDecode = pts_ns;
+            fn.set_content_info(pipeline, MEDIA_CUSTOM_SRC_TYPE_ES, &info);
+        }
+        if (fn.send_segment)
+            fn.send_segment(pipeline);
+    }
+    release_shared(held[1]);
 }
 
 static void handle(struct starfish *s, const struct event *e)
 {
+    const char *text = e->text ? e->text : "";
     switch (e->kind) {
     case EV_LOAD_COMPLETED:
         s->loaded = true;
         s->flushed = true;
         s->seek_pending = true;
+        s->paused = false;
+        s->rate = 1;
+        if (s->acb) {
+            acb.set_sink(s->acb, ACB_SINK_MAIN);
+            acb.set_media_id(s->acb, fn.media_id(s->obj));
+            acb_state(s, ACB_LOADED);
+        }
         apply_placement(s);
         fn.play(s->obj);
+        apply_rate(s);
+        apply_pause(s);
+        break;
+    case EV_VIDEO_INFO:
+        if (s->acb)
+            acb.set_video(s->acb, text, &s->acb_task);
+        break;
+    case EV_AUDIO_INFO:
+        if (s->acb && acb.set_audio)
+            acb.set_audio(s->acb, text, &s->acb_task);
         break;
     case EV_FRAME_READY:
         s->started |= !s->flushed;
         s->position_ns = e->number;
         break;
     case EV_PLAYING:
-        s->paused = false;
+        acb_state(s, ACB_PLAYING);
         break;
     case EV_PAUSED:
-        s->paused = true;
+        acb_state(s, ACB_PAUSED);
         break;
     case EV_END_OF_STREAM:
         s->ended = true;
         break;
     case EV_ERROR:
         if (!s->loaded) {
-            MP_ERR(s, "the TV pipeline failed to load: %s\n", e->text);
+            MP_ERR(s, "the TV pipeline failed to load: %s\n", text);
             s->failed = true;
         } else {
-            MP_WARN(s, "pipeline error ignored: %s\n", e->text);
+            MP_WARN(s, "pipeline error ignored: %s\n", text);
         }
         break;
     default:
@@ -534,34 +691,35 @@ static void handle(struct starfish *s, const struct event *e)
 static void drain(struct starfish *s)
 {
     struct event e;
-    while (s->sink && pop_event(s->sink, &e))
+    while (s->sink && pop_event(s->sink, &e)) {
         handle(s, &e);
+        free(e.text);
+    }
+}
+
+static void new_sink(struct starfish *s)
+{
+    s->sink = calloc(1, sizeof(*s->sink));
+    mp_mutex_init(&s->sink->lock);
+    s->sink->live = true;
+    s->sink->webos_major = webos_major;
+    memcpy(s->sink->wakeup, s->wakeup, sizeof(s->wakeup));
+    memcpy(s->sink->wakeup_ctx, s->wakeup_ctx, sizeof(s->wakeup_ctx));
 }
 
 static void send_load(struct starfish *s)
 {
-    if (s->used) {
-        struct sink *old = s->sink;
-        mp_mutex_lock(&old->lock);
-        old->live = false;
-        mp_mutex_unlock(&old->lock);
-        s->sink = NULL;
-    }
-    if (!s->sink) {
-        s->sink = calloc(1, sizeof(*s->sink));
-        mp_mutex_init(&s->sink->lock);
-        s->sink->live = true;
-        s->sink->webos_major = webos_major;
-    }
+    if (!s->sink)
+        new_sink(s);
     if (!s->obj) {
         if (posix_memalign(&s->obj, 16, OBJECT_SIZE))
             abort();
         memset(s->obj, 0, OBJECT_SIZE);
         fn.ctor(s->obj, NULL);
     }
-    s->used = true;
+    acb_open(s);
     fn.notify_foreground(s->obj);
-    char *payload = load_payload(s, 0);
+    char *payload = load_payload(s, s->position_ns);
     MP_VERBOSE(s, "load %s\n", payload);
     s->loading = fn.load(s->obj, payload, callback, s->sink);
     talloc_free(payload);
@@ -570,6 +728,7 @@ static void send_load(struct starfish *s)
         s->failed = true;
         return;
     }
+    s->audio_loaded = s->have_audio;
     if (s->vinfo.hdr) {
         char *hdr = hdr_payload(s->vinfo.hdr);
         if (hdr && fn.set_hdr_info && !fn.set_hdr_info(s->obj, hdr))
@@ -594,6 +753,57 @@ static void maybe_load(struct starfish *s)
     send_load(s);
 }
 
+static void unload(struct starfish *s)
+{
+    if (!s->obj || !s->sink || !s->loading)
+        return;
+    fn.unload(s->obj);
+    int64_t deadline = mp_time_ns() + MP_TIME_MS_TO_NS(UNLOAD_WAIT_MS);
+    while (mp_time_ns() < deadline) {
+        mp_mutex_lock(&s->sink->lock);
+        bool done = s->sink->unloaded;
+        mp_mutex_unlock(&s->sink->lock);
+        if (done)
+            break;
+        mp_sleep_ns(MP_TIME_MS_TO_NS(10));
+    }
+    mp_mutex_lock(&s->sink->lock);
+    s->sink->live = false;
+    bool unloaded = s->sink->unloaded;
+    mp_mutex_unlock(&s->sink->lock);
+    struct event e;
+    while (pop_event(s->sink, &e))
+        free(e.text);
+    acb_state(s, ACB_UNLOADED);
+    acb_close(s);
+    if (unloaded)
+        fn.dtor(s->obj);
+    s->obj = NULL;
+    s->sink = NULL;
+    s->loading = s->loaded = s->started = s->ended = false;
+}
+
+static void change_audio(struct starfish *s)
+{
+    if (webos_major < 6 || !fn.change_audio || !s->audio_loaded) {
+        unload(s);
+        maybe_load(s);
+        return;
+    }
+    void *ta = talloc_new(NULL);
+    char *extra = NULL;
+    const char *codec = audio_contents(ta, &s->ainfo, &extra, false);
+    char *info = talloc_asprintf(ta, "{%s}", *extra ? extra + 1 : "");
+    struct cxx_string name = {.data = codec, .len = strlen(codec)};
+    struct cxx_string options = {.data = info, .len = strlen(info)};
+    memcpy(name.storage, &name.len, sizeof(name.len));
+    memcpy(options.storage, &options.len, sizeof(options.len));
+    if (!fn.change_audio(s->obj, &name, &options))
+        MP_ERR(s, "the TV refused to switch audio to %s\n", codec);
+    s->started = false;
+    talloc_free(ta);
+}
+
 struct starfish *starfish_get(struct mp_log *log)
 {
     mp_mutex_lock(&lock);
@@ -613,31 +823,6 @@ struct starfish *starfish_get(struct mp_log *log)
     return s;
 }
 
-static void unload(struct starfish *s)
-{
-    if (!s->obj || !s->sink || !s->loading)
-        return;
-    fn.unload(s->obj);
-    int64_t deadline = mp_time_ns() + MP_TIME_MS_TO_NS(UNLOAD_WAIT_MS);
-    while (mp_time_ns() < deadline) {
-        mp_mutex_lock(&s->sink->lock);
-        bool done = s->sink->unloaded;
-        mp_mutex_unlock(&s->sink->lock);
-        if (done)
-            break;
-        mp_sleep_ns(MP_TIME_MS_TO_NS(10));
-    }
-    mp_mutex_lock(&s->sink->lock);
-    s->sink->live = false;
-    bool unloaded = s->sink->unloaded;
-    mp_mutex_unlock(&s->sink->lock);
-    if (unloaded)
-        fn.dtor(s->obj);
-    s->obj = NULL;
-    s->sink = NULL;
-    s->loading = s->loaded = false;
-}
-
 void starfish_put(struct starfish *s)
 {
     if (!s)
@@ -648,6 +833,8 @@ void starfish_put(struct starfish *s)
         free(s->window_id);
         talloc_free(s);
         session = NULL;
+        user_paused = false;
+        user_rate = 1;
     }
     mp_mutex_unlock(&lock);
 }
@@ -693,8 +880,13 @@ void starfish_expect(enum starfish_stream type, bool on)
 bool starfish_video_open(struct starfish *s, const struct starfish_video_info *info)
 {
     mp_mutex_lock(&lock);
-    bool ok = !s->loading && !s->failed;
+    bool ok = !s->failed;
     if (ok) {
+        bool same = s->loaded && s->vinfo.codec == info->codec && s->vinfo.w == info->w &&
+                    s->vinfo.h == info->h && s->vinfo.dv_profile == info->dv_profile &&
+                    !s->vinfo.hdr == !info->hdr;
+        if (s->loading && !same)
+            unload(s);
         s->vinfo = *info;
         if (info->hdr) {
             s->hdr = *info->hdr;
@@ -703,8 +895,6 @@ bool starfish_video_open(struct starfish *s, const struct starfish_video_info *i
         s->have_video = true;
         maybe_load(s);
         ok = !s->failed;
-    } else if (s->loading) {
-        MP_ERR(s, "video stream changes during playback are not supported\n");
     }
     mp_mutex_unlock(&lock);
     return ok;
@@ -713,7 +903,7 @@ bool starfish_video_open(struct starfish *s, const struct starfish_video_info *i
 bool starfish_audio_open(struct starfish *s, const struct starfish_audio_info *info)
 {
     mp_mutex_lock(&lock);
-    bool ok = !s->loading && !s->failed;
+    bool ok = !s->failed;
     if (ok) {
         s->ainfo = *info;
         talloc_free(s->aextra);
@@ -721,7 +911,10 @@ bool starfish_audio_open(struct starfish *s, const struct starfish_audio_info *i
             ? talloc_memdup(s, (void *)info->extradata, info->extradata_len) : NULL;
         s->ainfo.extradata = s->aextra;
         s->have_audio = true;
-        maybe_load(s);
+        if (s->loaded)
+            change_audio(s);
+        else
+            maybe_load(s);
         ok = !s->failed;
     }
     mp_mutex_unlock(&lock);
@@ -742,16 +935,14 @@ void starfish_set_wakeup(struct starfish *s, enum starfish_stream type,
                          void (*cb)(void *ctx), void *ctx)
 {
     mp_mutex_lock(&lock);
-    if (!s->sink) {
-        s->sink = calloc(1, sizeof(*s->sink));
-        mp_mutex_init(&s->sink->lock);
-        s->sink->live = true;
-        s->sink->webos_major = webos_major;
+    s->wakeup[type] = cb;
+    s->wakeup_ctx[type] = ctx;
+    if (s->sink) {
+        mp_mutex_lock(&s->sink->lock);
+        s->sink->wakeup[type] = cb;
+        s->sink->wakeup_ctx[type] = ctx;
+        mp_mutex_unlock(&s->sink->lock);
     }
-    mp_mutex_lock(&s->sink->lock);
-    s->sink->wakeup[type] = cb;
-    s->sink->wakeup_ctx[type] = ctx;
-    mp_mutex_unlock(&s->sink->lock);
     mp_mutex_unlock(&lock);
 }
 
@@ -781,6 +972,8 @@ enum starfish_submit starfish_submit(struct starfish *s, enum starfish_stream ty
         seek_to(s, pts_ns);
         wake(s->sink, STARFISH_AUDIO);
     }
+    if (video)
+        pts_ns = MPMAX(pts_ns - s->video_delay_ns, 0);
     if (s->started && pts_ns - s->position_ns > MAX_FEED_AHEAD_NS)
         goto done;
     char payload[160];
@@ -830,26 +1023,29 @@ void starfish_flush(struct starfish *s, enum starfish_stream type)
     mp_mutex_unlock(&lock);
 }
 
-void starfish_pause(struct starfish *s, bool paused)
+void starfish_user_pause(bool paused)
 {
     mp_mutex_lock(&lock);
-    if (s->loaded && s->paused != paused)
-        (paused ? fn.pause : fn.play)(s->obj);
+    user_paused = paused;
+    if (session)
+        apply_pause(session);
     mp_mutex_unlock(&lock);
 }
 
-bool starfish_set_rate(struct starfish *s, double rate)
+void starfish_user_speed(double speed)
 {
-    bool ok = false;
     mp_mutex_lock(&lock);
-    if (s->loaded && fn.set_play_rate) {
-        char payload[64];
-        snprintf(payload, sizeof(payload), "{\"audioOutput\":%s,\"playRate\":%g}",
-                 fabs(rate) <= 2.0 ? "true" : "false", rate);
-        ok = fn.set_play_rate(s->obj, payload);
-    }
+    user_rate = speed;
+    if (session)
+        apply_rate(session);
     mp_mutex_unlock(&lock);
-    return ok;
+}
+
+void starfish_set_video_delay(struct starfish *s, double secs)
+{
+    mp_mutex_lock(&lock);
+    s->video_delay_ns = llrint(secs * 1e9);
+    mp_mutex_unlock(&lock);
 }
 
 void starfish_poll(struct starfish *s)

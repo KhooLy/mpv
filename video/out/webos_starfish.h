@@ -95,8 +95,9 @@ enum starfish_submit starfish_submit(struct starfish *s, enum starfish_stream ty
 void starfish_submit_eos(struct starfish *s);
 
 void starfish_flush(struct starfish *s, enum starfish_stream type);
-void starfish_pause(struct starfish *s, bool paused);
-bool starfish_set_rate(struct starfish *s, double rate);
+void starfish_user_pause(bool paused);
+void starfish_user_speed(double speed);
+void starfish_set_video_delay(struct starfish *s, double secs);
 void starfish_poll(struct starfish *s);
 bool starfish_started(struct starfish *s);
 bool starfish_ended(struct starfish *s);

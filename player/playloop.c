@@ -21,8 +21,12 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#include "config.h"
 #include "client.h"
 #include "command.h"
+#if HAVE_WEBOS_STARFISH
+#include "video/out/webos_starfish.h"
+#endif
 #include "core.h"
 #include "mpv_talloc.h"
 #include "screenshot.h"
@@ -178,6 +182,10 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
             bool eof = mpctx->audio_status == STATUS_EOF;
             ao_set_paused(mpctx->ao, internal_paused, eof);
         }
+
+#if HAVE_WEBOS_STARFISH
+        starfish_user_pause(internal_paused);
+#endif
 
         if (mpctx->video_out)
             vo_set_paused(mpctx->video_out, internal_paused);

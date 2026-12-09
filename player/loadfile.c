@@ -23,6 +23,7 @@
 
 #include <libavutil/avutil.h>
 
+#include "config.h"
 #include "mpv_talloc.h"
 
 #include "misc/ctype.h"
@@ -924,6 +925,12 @@ void mp_switch_track_n(struct MPContext *mpctx, int order, enum stream_type type
         reinit_video_chain(mpctx);
     } else if (type == STREAM_AUDIO && order == 0) {
         reinit_audio_chain(mpctx);
+#if HAVE_WEBOS_STARFISH
+        if (track && mpctx->playback_initialized) {
+            queue_seek(mpctx, MPSEEK_ABSOLUTE, get_current_time(mpctx),
+                       MPSEEK_DEFAULT, 0);
+        }
+#endif
     } else if (type == STREAM_SUB && order >= 0 && order <= 2) {
         reinit_sub(mpctx, track);
     }
