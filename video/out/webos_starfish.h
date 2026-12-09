@@ -3,6 +3,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "video/hwdec.h"
+
 enum starfish_stream {
     STARFISH_AUDIO = 0,
     STARFISH_VIDEO = 1,
@@ -67,6 +69,11 @@ struct starfish_audio_info {
 
 struct mp_log;
 struct starfish;
+
+struct starfish_sink {
+    struct mp_hwdec_ctx hwctx;
+    struct starfish *session;
+};
 
 struct starfish *starfish_get(struct mp_log *log);
 void starfish_put(struct starfish *s);

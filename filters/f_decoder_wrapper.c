@@ -41,6 +41,9 @@
 #if HAVE_TIZEN_ESPLUS
 #include "video/out/tizen_esplus.h"
 #endif
+#if HAVE_WEBOS_STARFISH
+#include "video/out/webos_starfish.h"
+#endif
 
 #include "common/codecs.h"
 #include "common/global.h"
@@ -579,6 +582,30 @@ static bool reinit_decoder(struct priv *p)
             update_cached_values(p);
             return true;
         }
+    }
+#endif
+
+#if HAVE_WEBOS_STARFISH
+    if (p->codec->type == STREAM_VIDEO && !list) {
+        p->decoder = vd_starfish.create(p->decf, p->codec, "starfish");
+        if (p->decoder) {
+            p->codec->decoder = talloc_strdup(p->codec, "starfish");
+            p->codec->decoder_desc = talloc_strdup(p->codec, "webOS hardware video pipeline");
+            MP_VERBOSE(p, "Selected decoder: starfish\n");
+            update_cached_values(p);
+            return true;
+        }
+    }
+    if (p->codec->type == STREAM_AUDIO && !list) {
+        p->decoder = ad_starfish.create(p->decf, p->codec, "starfish");
+        starfish_expect(STARFISH_AUDIO, !!p->decoder);
+        if (!p->decoder)
+            return false;
+        p->codec->decoder = talloc_strdup(p->codec, "starfish");
+        p->codec->decoder_desc = talloc_strdup(p->codec, "webOS audio passthrough");
+        MP_VERBOSE(p, "Selected decoder: starfish\n");
+        update_cached_values(p);
+        return true;
     }
 #endif
 
@@ -1413,6 +1440,10 @@ static void public_f_destroy(struct mp_filter *f)
 #if HAVE_TIZEN_ESPLUS
     if (p->codec && p->codec->type == STREAM_AUDIO && !p->is_group)
         esplus_expect(ESPLUS_AUDIO, false);
+#endif
+#if HAVE_WEBOS_STARFISH
+    if (p->codec && p->codec->type == STREAM_AUDIO && !p->is_group)
+        starfish_expect(STARFISH_AUDIO, false);
 #endif
 
     talloc_free(p->dec_root_filter);

@@ -319,6 +319,7 @@ enum mp_imgfmt {
     IMGFMT_DRMPRIME,        // AVDRMFrameDescriptor
     IMGFMT_APPLE_NATIVE,    // no data, samples go straight to the display layer
     IMGFMT_ESPLUS,
+    IMGFMT_STARFISH,
 
     // Generic pass-through of AV_PIX_FMT_*. Used for formats which don't have
     // a corresponding IMGFMT_ value.

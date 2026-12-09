@@ -1487,7 +1487,11 @@ webos_starfish = get_option('webos-starfish').require(
 )
 features += {'webos-starfish': webos_starfish.allowed()}
 if features['webos-starfish']
-    sources += files('video/out/webos_starfish.c')
+    sources += files('audio/decode/ad_starfish.c',
+                     'audio/out/ao_starfish.c',
+                     'video/decode/vd_starfish.c',
+                     'video/out/hwdec/hwdec_starfish.c',
+                     'video/out/webos_starfish.c')
 endif
 
 android_media_ndk = get_option('android-media-ndk').require(

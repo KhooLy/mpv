@@ -130,6 +130,12 @@ static const struct mp_imgfmt_entry mp_imgfmt_list[] = {
             .flags = MP_IMGFLAG_HWACCEL,
         },
     },
+    [IMGFMT_STARFISH - IMGFMT_CUST_BASE] = {
+        .name = "starfish",
+        .desc = {
+            .flags = MP_IMGFLAG_HWACCEL,
+        },
+    },
 };
 
 static const struct mp_imgfmt_entry *get_mp_desc(int imgfmt)
