@@ -143,7 +143,7 @@ meson_dep harfbuzz -Dglib=disabled -Dgobject=disabled -Dcairo=disabled \
     -Dutilities=disabled -Dbenchmark=disabled -Dgraphite2=disabled \
     -Dsubset=disabled -Draster=disabled -Dvector=disabled -Dgpu=disabled
 
-fetch libass https://github.com/KhooLy/libass.git 8b52f5d3534be36367becd7fcd851e5836905748
+fetch libass https://github.com/KhooLy/libass.git integrated
 meson_dep libass -Dfontconfig=disabled -Ddirectwrite=disabled -Dcoretext=disabled \
     -Dlibunibreak=disabled -Dtest=disabled -Dcompare=disabled -Dprofile=disabled \
     -Dcheckasm=disabled -Dfuzz=disabled -Drequire-system-font-provider=false

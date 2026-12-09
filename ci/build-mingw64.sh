@@ -309,7 +309,7 @@ _harfbuzz () {
 _harfbuzz_mark=lib/libharfbuzz.dll.a
 
 _libass () {
-    [ -d libass ] || $gitclone https://github.com/libass/libass.git
+    [ -d libass ] || $gitclone -b integrated https://github.com/KhooLy/libass.git
     builddir libass
     meson setup .. --cross-file "$prefix_dir/crossfile"
     makeplusinstall

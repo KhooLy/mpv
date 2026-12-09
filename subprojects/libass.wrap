@@ -1,7 +1,7 @@
 [wrap-git]
-url = https://github.com/libass/libass.git
-revision = 841c52561c39df6767e3948efa8e5307efb11f1f
-diff_files = libass-fork.patch
+url = https://github.com/KhooLy/libass.git
+revision = integrated
+depth = 1
 
 [provide]
 dependency_names = libass

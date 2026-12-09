@@ -257,8 +257,8 @@ $projects = @(
     },
     @{
         Path = "$subprojects/libass.wrap"
-        URL = "https://github.com/libass/libass"
-        Revision = "master"
+        URL = "https://github.com/KhooLy/libass"
+        Revision = "integrated"
     },
     @{
         Path = "$subprojects/libplacebo.wrap"

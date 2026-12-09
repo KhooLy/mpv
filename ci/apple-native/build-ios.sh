@@ -92,7 +92,7 @@ meson_dep harfbuzz -Dfreetype=enabled -Dglib=disabled -Dgobject=disabled \
     -Dcairo=disabled -Dicu=disabled -Dtests=disabled -Ddocs=disabled \
     -Dutilities=disabled -Dintrospection=disabled
 
-fetch libass https://github.com/libass/libass.git 0.17.4
+fetch libass https://github.com/KhooLy/libass.git integrated
 meson_dep libass -Dfontconfig=disabled -Dcoretext=enabled -Dlibunibreak=disabled \
     -Drequire-system-font-provider=false -Dasm=disabled -Dtest=disabled
 
