@@ -456,8 +456,9 @@ static bool ensure_open(struct esplus *e)
         fn.set_ready_to_seek_cb(e->h, on_ready_to_seek, e);
         fn.set_seek_done_cb(e->h, on_seek_done, e);
     }
-    if (bad(fn.open(e->h))) {
-        MP_ERR(e, "open failed\n");
+    int rc = fn.open(e->h);
+    if (bad(rc)) {
+        MP_ERR(e, "open failed (%d)\n", rc);
         atomic_store(&live, NULL);
         if (fn.destroy)
             fn.destroy(e->h);
@@ -485,8 +486,9 @@ static void maybe_prepare(struct esplus *e)
         return;
     MP_VERBOSE(e, "prepare with%s audio, with%s video\n",
                e->configured[0] ? "" : "out", e->configured[1] ? "" : "out");
-    if (bad(fn.prepare_async(e->h))) {
-        MP_ERR(e, "prepare_async failed\n");
+    int rc = fn.prepare_async(e->h);
+    if (bad(rc)) {
+        MP_ERR(e, "prepare_async failed (%d)\n", rc);
         atomic_store(&e->failed, true);
         return;
     }
@@ -506,9 +508,10 @@ static bool set_video(struct esplus *e, const struct esplus_video_info *info)
         .framerate_num = info->fps_num > 0 ? info->fps_num : 30,
         .framerate_den = info->fps_den > 0 ? info->fps_den : 1,
     };
-    if (bad(fn.set_video_stream_info(e->h, &vi))) {
-        MP_ERR(e, "set_video_stream_info failed (mime %d %dx%d)\n",
-               info->mime, info->w, info->h);
+    int rc = fn.set_video_stream_info(e->h, &vi);
+    if (bad(rc)) {
+        MP_ERR(e, "set_video_stream_info failed (%d; mime %d %dx%d)\n",
+               rc, info->mime, info->w, info->h);
         return false;
     }
     e->configured[ESPLUS_VIDEO] = true;
@@ -538,13 +541,17 @@ done:
 
 static bool set_audio(struct esplus *e, int rate, int channels)
 {
+    int rc;
     es_audio_info ai = {
         .mime_type = legacy ? PCM_S16LE_LEGACY : PCM_S16LE,
         .bitrate = rate * channels * 16,
         .channels = channels,
         .sample_rate = rate,
     };
-    return !bad(fn.set_audio_stream_info(e->h, &ai));
+    rc = fn.set_audio_stream_info(e->h, &ai);
+    if (bad(rc))
+        MP_WARN(e, "set_audio_stream_info returned %d\n", rc);
+    return !bad(rc);
 }
 
 static bool reopen(struct esplus *e)
@@ -565,6 +572,12 @@ bool esplus_audio_open(struct esplus *e, int rate, int channels)
     bool ok = false;
     if (!ensure_open(e))
         goto done;
+    if (legacy && (e->preparing || e->prepared) && !reopen(e)) {
+        MP_ERR(e, "the TV did not take the audio track, playing without it\n");
+        expected[ESPLUS_AUDIO] = false;
+        maybe_prepare(e);
+        goto done;
+    }
     if (!set_audio(e, rate, channels)) {
         bool late = e->preparing || e->prepared;
         MP_WARN(e, "set_audio_stream_info failed (%d Hz, %d ch)%s\n", rate, channels,
@@ -621,8 +634,9 @@ static void advance(struct esplus *e)
     }
     bool play = e->play || !e->configured[ESPLUS_AUDIO];
     if (e->prepared && play && !e->started) {
-        if (bad(fn.start(e->h))) {
-            MP_ERR(e, "start failed\n");
+        int rc = fn.start(e->h);
+        if (bad(rc)) {
+            MP_ERR(e, "start failed (%d)\n", rc);
             atomic_store(&e->failed, true);
             return;
         }
@@ -655,8 +669,9 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
         MP_VERBOSE(e, "seek to %.3f\n", ms / 1e3);
         atomic_store(&e->ready[0], false);
         atomic_store(&e->ready[1], false);
-        if (bad(fn.seek(e->h, ms))) {
-            MP_ERR(e, "seek failed\n");
+        int rc = fn.seek(e->h, ms);
+        if (bad(rc)) {
+            MP_ERR(e, "seek failed (%d)\n", rc);
             atomic_store(&e->failed, true);
             goto done;
         }
