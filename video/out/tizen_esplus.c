@@ -892,10 +892,16 @@ void esplus_seek(double target, bool retry)
         goto done;
 
     if (!retry) {
-        e->seek_target = target;
-        e->seek_pending = true;
+        MP_INFO(e, "seek request %.3f (prepared %d, preparing %d, started %d)\n",
+                target, e->prepared, e->preparing, e->started);
         e->seek_restarting = false;
         e->seek_deadline = 0;
+        if (!e->prepared && !e->preparing) {
+            MP_INFO(e, "playback starts at the first packet, ignoring the early seek\n");
+            goto done;
+        }
+        e->seek_target = target;
+        e->seek_pending = true;
         goto done;
     }
 
