@@ -1,4 +1,5 @@
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <libavcodec/avcodec.h>
@@ -231,6 +232,26 @@ static const struct mp_filter_info vd_esplus_filter = {
     .destroy = destroy,
 };
 
+// H.264 profile_idc from the codec header (avcC or an Annex B SPS), -1 if unknown.
+static int h264_profile(const struct mp_codec_params *c)
+{
+    const uint8_t *d = c->extradata;
+    int n = c->extradata_size;
+    if (!n && c->lav_codecpar) {
+        d = c->lav_codecpar->extradata;
+        n = c->lav_codecpar->extradata_size;
+    }
+    if (d && n >= 4 && d[0] == 1)
+        return d[1];   // avcC: AVCProfileIndication
+    for (int i = 0; d && i + 4 < n; i++) {
+        if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 && (d[i + 3] & 0x1f) == 7)
+            return d[i + 4];
+    }
+    if (c->lav_codecpar && c->lav_codecpar->profile > 0)
+        return c->lav_codecpar->profile & 0xff;
+    return -1;
+}
+
 static struct mp_decoder *create(struct mp_filter *parent,
                                  struct mp_codec_params *codec,
                                  const char *decoder)
@@ -254,6 +275,20 @@ static struct mp_decoder *create(struct mp_filter *parent,
             info->hwdec_devs, IMGFMT_ESPLUS, AV_HWDEVICE_TYPE_NONE);
         if (!sink)
             return NULL;
+    }
+
+    // H.264 High 10 / 4:2:2 / 4:4:4 (anime "Hi10P"): Samsung's decoder does not
+    // take them (S95C: prepare failed, error 0xfe6c1008), so FFmpeg decodes them
+    // and mpv draws them. MPV_ESPLUS_HI10P=off leaves them to the TV.
+    const char *hi10 = getenv("MPV_ESPLUS_HI10P");
+    if (!strcmp(codec->codec, "h264") && (!hi10 || strcmp(hi10, "off"))) {
+        int prof = h264_profile(codec);
+        if (prof == 110 || prof == 122 || prof == 244 || prof == 44) {
+            mp_info(parent->log, "esplus: H.264 %s (profile %d): decoded by mpv, not the TV\n",
+                    prof == 110 ? "High 10 (Hi10P)" : prof == 122 ? "High 4:2:2" : "High 4:4:4",
+                    prof);
+            return NULL;
+        }
     }
 
     struct mp_filter *f = mp_filter_create(parent, &vd_esplus_filter);

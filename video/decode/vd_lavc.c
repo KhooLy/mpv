@@ -1853,6 +1853,21 @@ static int decode_frame(struct mp_filter *vd)
 
     mp_codec_info_from_av(avctx, ctx->codec);
 
+    // Tizen (MPV_ESPLUS_HI10P=fast): no deblocking for 10-bit H.264 decoded on
+    // the CPU, so busy scenes keep up. The bit depth is known only from the first
+    // picture; the H.264 decoder reads skip_loop_filter per slice, and frame
+    // threads take it with each packet. Other codecs and 8-bit H.264 are untouched.
+    if (!ctx->use_hwdec && avctx->codec_id == AV_CODEC_ID_H264 &&
+        avctx->skip_loop_filter != AVDISCARD_ALL)
+    {
+        const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(ctx->pic->format);
+        const char *e = d && d->comp[0].depth > 8 ? getenv("MPV_ESPLUS_HI10P") : NULL;
+        if (e && !strcmp(e, "fast")) {
+            avctx->skip_loop_filter = AVDISCARD_ALL;
+            MP_INFO(vd, "10-bit H.264 on the CPU: deblocking off (Hi10P, fast)\n");
+        }
+    }
+
     // If something was decoded successfully, it must return a frame with valid
     // data.
     mp_assert(ctx->pic->buf[0]);

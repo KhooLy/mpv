@@ -2,8 +2,8 @@
 set -eu
 
 sdk=${TIZEN_CROSS_SDK:-$HOME/.cache/webos-toolchain/sdk/arm-webos-linux-gnueabi_sdk-buildroot}
-cross=$sdk/bin/arm-linux-
-jobs=$(nproc)
+cross=${TIZEN_CROSS_PREFIX:-$sdk/bin/arm-linux-}
+jobs=${JOBS:-$(nproc)}
 
 src=$(cd "$(dirname "$0")/../.." && pwd)
 work=${WORK:-$src/tizen-build}
@@ -81,15 +81,21 @@ cmake_dep() {
 }
 
 fetch mbedtls https://github.com/Mbed-TLS/mbedtls.git v3.6.4
+# gcc 14 raises a false -Warray-bounds in ctr_drbg.c and mbedTLS makes
+# warnings fatal by default. AT_HWCAP2: the SDK glibc headers are older than it.
 cmake_dep mbedtls -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF \
-    -DCMAKE_C_FLAGS="-march=armv8-a+crypto -mfpu=crypto-neon-fp-armv8 -mfloat-abi=softfp -fPIC"
+    -DMBEDTLS_FATAL_WARNINGS=OFF \
+    -DCMAKE_C_FLAGS="-march=armv8-a+crypto -mfpu=crypto-neon-fp-armv8 -mfloat-abi=softfp -fPIC -DAT_HWCAP2=26"
 
 fetch libxml2 https://gitlab.gnome.org/GNOME/libxml2.git v2.14.5
 cmake_dep libxml2 -DLIBXML2_WITH_PYTHON=OFF -DLIBXML2_WITH_ICONV=OFF \
     -DLIBXML2_WITH_LZMA=OFF -DLIBXML2_WITH_ZLIB=OFF -DLIBXML2_WITH_TESTS=OFF \
     -DLIBXML2_WITH_PROGRAMS=OFF -DLIBXML2_WITH_ICU=OFF
 
-fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git master
+# 32-bit Arm NEON for 10-bit H.264 (Hi10P, decoded on the CPU: the TV's decoder
+# refuses it). FFmpeg has it only for AArch64 and x86. FFmpeg master, pinned to
+# the commit the patch was written for.
+fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git 2fd6d21f76b4419e4c2ae16d9f5b8a6e7d36f036 ffmpeg-arm-h264-10bit.patch
 if [ ! -f "$work/ffmpeg/.done" ]; then
     mkdir -p "$work/ffmpeg/build"
     # Keep libdl for the toolchain's getauxval polyfill used by Mbed TLS.
