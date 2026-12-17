@@ -116,8 +116,12 @@ if [ ! -f "$work/ffmpeg/.done" ]; then
 fi
 
 fetch freetype https://github.com/freetype/freetype.git 5c79d6cd1ac73d70a55f3d963fb568aa32f6d794
+# No SLP vectorizing: gcc 14 vectorizes FT_Matrix_Multiply(_Scaled) with NEON
+# wrongly, and CFF/CID fonts then lose their 1/1000 font matrix (Hiragino
+# Kaku Gothic ProN loads 1000 times too big, so libass draws none of it).
 meson_dep freetype -Dtests=disabled -Dharfbuzz=disabled -Dbrotli=disabled \
-    -Dbzip2=disabled -Dpng=disabled -Dzlib=disabled -Derror_strings=false
+    -Dbzip2=disabled -Dpng=disabled -Dzlib=disabled -Derror_strings=false \
+    "-Dc_args=-march=armv7-a -mfpu=neon -mfloat-abi=softfp -fPIC -D__NO_STRING_INLINES -fno-tree-slp-vectorize"
 
 fetch fribidi https://github.com/fribidi/fribidi.git c928e4c77549de59e057f72bbbec1e38ce8b43bd
 meson_dep fribidi -Ddocs=false -Dbin=false -Dtests=false
@@ -129,10 +133,36 @@ meson_dep harfbuzz -Dglib=disabled -Dgobject=disabled -Dcairo=disabled \
     -Dutilities=disabled -Dbenchmark=disabled -Dgraphite2=disabled \
     -Dsubset=disabled -Draster=disabled -Dvector=disabled -Dgpu=disabled
 
-fetch libass "${LIBASS_REPO:-https://github.com/KhooLy/libass.git}" "${LIBASS_REF:-integrated}"
+# libunibreak 8.0.1: mpvNova builds libass with it (line breaking).
+if [ ! -f "$work/unibreak/.done" ]; then
+    mkdir -p "$work/unibreak"
+    curl -fsSL https://github.com/adah1972/libunibreak/releases/download/libunibreak_8_0_1/libunibreak-8.0.1.tar.gz |
+        tar -xz -C "$work/unibreak" --strip-components=1
+    (cd "$work/unibreak" &&
+        CC="${cross}gcc" AR="${cross}ar" RANLIB="${cross}ranlib" CFLAGS="$arch_flags -O2" \
+        ./configure --host=arm-linux-gnueabi --prefix="$prefix" --libdir="$prefix/lib" \
+            --with-pic --enable-static --disable-shared &&
+        make -j"$jobs" install)
+    touch "$work/unibreak/.done"
+fi
+
+# mpvNova-libass (Laskco) 6dc26f5d55, plus third_party/libass-nv-6dc26f5d55.patch:
+# Nuvio's libass-nv API and 32-bit Arm NEON engine, and from KhooLy/libass the
+# stateless renderer + history check (mpv's render-ahead), the parser fast
+# path, the Android font provider, parser-state and fonts-dir fixes. Defines as mpvNova
+# (ASS_EVENT_THREADS) and the hybrid (mpvNova's armv7 NEON engine). Keyed to
+# the patch like FFmpeg.
+lapatch=libass-nv-6dc26f5d55.patch
+lakey=$(sha256sum "$src/third_party/$lapatch" | cut -c1-16)
+if [ "$(cat "$work/libass/.key" 2>/dev/null)" != "$lakey" ]; then
+    rm -rf "$work/libass"
+fi
+fetch libass https://github.com/Laskco/mpvNova-libass.git 6dc26f5d55be50c23ad2fac714b3cff865a1e922 "$lapatch"
+echo "$lakey" > "$work/libass/.key"
 meson_dep libass -Dfontconfig=disabled -Ddirectwrite=disabled -Dcoretext=disabled \
-    -Dlibunibreak=disabled -Dtest=disabled -Dcompare=disabled -Dprofile=disabled \
-    -Dcheckasm=disabled -Dfuzz=disabled -Drequire-system-font-provider=false
+    -Dlibunibreak=enabled -Dasm=disabled -Dtest=disabled -Dcompare=disabled -Dprofile=disabled \
+    -Dcheckasm=disabled -Dfuzz=disabled -Drequire-system-font-provider=false \
+    "-Dc_args=-march=armv7-a -mfpu=neon -mfloat-abi=softfp -fPIC -D__NO_STRING_INLINES -DASS_EVENT_THREADS -DASS_NV_ARMV7_NOVA=1"
 
 fetch libplacebo https://github.com/haasn/libplacebo.git master
 meson_dep libplacebo -Dtests=false -Ddemos=false -Dbench=false -Dfuzz=false \
