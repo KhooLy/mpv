@@ -34,6 +34,7 @@ struct esplus;
 
 struct esplus *esplus_get(struct mp_log *log);
 void esplus_put(struct esplus *e);
+bool esplus_headless(void);
 
 void esplus_set_window(struct esplus *e, void *window, int w, int h);
 void esplus_set_roi(struct esplus *e, int x, int y, int w, int h);

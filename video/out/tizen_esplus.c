@@ -426,13 +426,19 @@ static void legacy_seek_done(void)
         on_seek_done(session);
 }
 
+bool esplus_headless(void)
+{
+    const char *v = getenv("MPV_ESPLUS_HEADLESS");
+    return v && v[0] && strcmp(v, "0") != 0;
+}
+
 static void apply_roi(struct esplus *e)
 {
     int roi[4];
     mp_mutex_lock(&e->roi_lock);
     memcpy(roi, e->roi, sizeof(roi));
     mp_mutex_unlock(&e->roi_lock);
-    if (!e->h || roi[2] <= 0 || roi[3] <= 0 ||
+    if (!e->h || !e->window || roi[2] <= 0 || roi[3] <= 0 ||
         !memcmp(roi, e->applied_roi, sizeof(roi)))
         return;
     if (bad(fn.set_display_roi(e->h, roi[0], roi[1], roi[2], roi[3])))
@@ -442,15 +448,29 @@ static void apply_roi(struct esplus *e)
     memcpy(e->applied_roi, roi, sizeof(roi));
 }
 
+static void setup_display(struct esplus *e)
+{
+    if (!e->window)
+        return;
+    if (bad(fn.set_ecore_display(e->h, DISPLAY_OVERLAY, e->window, 0, 0, e->win_w, e->win_h)))
+        MP_ERR(e, "set_ecore_display failed\n");
+    if (bad(fn.set_display_mode(e->h, MODE_DST_ROI)))
+        MP_WARN(e, "set_display_mode(DST_ROI) failed\n");
+    fn.set_display_visible(e->h, true);
+    apply_roi(e);
+}
+
 static bool ensure_open(struct esplus *e);
 
 void esplus_set_window(struct esplus *e, void *window, int w, int h)
 {
     mp_mutex_lock(&lock);
+    bool open = e->h != NULL;
     e->window = window;
     e->win_w = w;
     e->win_h = h;
-    ensure_open(e);
+    if (ensure_open(e) && open)
+        setup_display(e);
     mp_mutex_unlock(&lock);
 }
 
@@ -475,7 +495,7 @@ static bool ensure_open(struct esplus *e)
 {
     if (e->h)
         return true;
-    if (!e->window) {
+    if (!e->window && !esplus_headless()) {
         MP_ERR(e, "no window to show video on\n");
         return false;
     }
@@ -515,12 +535,7 @@ static bool ensure_open(struct esplus *e)
         e->h = NULL;
         return false;
     }
-    if (bad(fn.set_ecore_display(e->h, DISPLAY_OVERLAY, e->window, 0, 0, e->win_w, e->win_h)))
-        MP_ERR(e, "set_ecore_display failed\n");
-    if (bad(fn.set_display_mode(e->h, MODE_DST_ROI)))
-        MP_WARN(e, "set_display_mode(DST_ROI) failed\n");
-    fn.set_display_visible(e->h, true);
-    apply_roi(e);
+    setup_display(e);
     return true;
 }
 

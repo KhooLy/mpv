@@ -244,14 +244,17 @@ static struct mp_decoder *create(struct mp_filter *parent,
         return NULL;
 
     struct mp_stream_info *info = mp_filter_find_stream_info(parent);
-    if (!info || !info->hwdec_devs)
-        return NULL;
-    struct hwdec_imgfmt_request req = {.imgfmt = IMGFMT_ESPLUS};
-    hwdec_devices_request_for_img_fmt(info->hwdec_devs, &req);
-    struct esplus_sink *sink = (struct esplus_sink *)hwdec_devices_get_by_imgfmt_and_type(
-        info->hwdec_devs, IMGFMT_ESPLUS, AV_HWDEVICE_TYPE_NONE);
-    if (!sink)
-        return NULL;
+    if (!info || !info->hwdec_devs) {
+        if (!esplus_headless())
+            return NULL;
+    } else {
+        struct hwdec_imgfmt_request req = {.imgfmt = IMGFMT_ESPLUS};
+        hwdec_devices_request_for_img_fmt(info->hwdec_devs, &req);
+        struct esplus_sink *sink = (struct esplus_sink *)hwdec_devices_get_by_imgfmt_and_type(
+            info->hwdec_devs, IMGFMT_ESPLUS, AV_HWDEVICE_TYPE_NONE);
+        if (!sink)
+            return NULL;
+    }
 
     struct mp_filter *f = mp_filter_create(parent, &vd_esplus_filter);
     if (!f)
