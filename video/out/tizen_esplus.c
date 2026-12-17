@@ -105,6 +105,7 @@ struct esplus {
     bool seek_pending, seek_restarting;
     double seek_target;
     int64_t seek_deadline;
+    bool audio_kept;
     int audio_rate, audio_channels;
     bool audio_needs_reopen;
     int submitted[2];
@@ -383,6 +384,7 @@ static void teardown(struct esplus *e)
     e->seek_deadline = 0;
     atomic_store(&e->seek_at, 0);
     e->configured[0] = e->configured[1] = false;
+    e->audio_kept = false;
     atomic_store(&e->ready[0], false);
     atomic_store(&e->ready[1], false);
     atomic_store(&e->prepare_result, 0);
@@ -670,6 +672,14 @@ bool esplus_audio_open(struct esplus *e, int rate, int channels)
     bool ok = false;
     if (!ensure_open(e))
         goto done;
+    if (e->audio_kept && e->audio_rate == rate && e->audio_channels == channels) {
+        MP_INFO(e, "audio track changed while the player prepares, same stream goes on\n");
+        e->audio_kept = false;
+        e->configured[ESPLUS_AUDIO] = true;
+        ok = true;
+        goto done;
+    }
+    e->audio_kept = false;
     bool late = e->preparing || e->prepared;
     bool rebuild = e->audio_needs_reopen ||
                    (late && (legacy || !e->prepared || !fn.activate));
@@ -716,6 +726,10 @@ void esplus_close(struct esplus *e, enum esplus_stream type)
                 e->audio_needs_reopen = !fn.deactivate || bad(rc);
         } else if (!e->configured[!type]) {
             teardown(e);
+        } else if (type == ESPLUS_AUDIO) {
+            // Still preparing: the player must not be touched until it has
+            // both streams' data, and the next track has the same format.
+            e->audio_kept = true;
         }
     }
     mp_mutex_unlock(&lock);
