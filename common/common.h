@@ -65,6 +65,11 @@
 #define MP_PTS_MAX(a, b) MPMAX(MP_PTS_OR_DEF(a, b), MP_PTS_OR_DEF(b, a))
 // Return a+b, unless a is NOPTS. b must not be NOPTS.
 #define MP_ADD_PTS(a, b) ((a) == MP_NOPTS_VALUE ? (a) : ((a) + (b)))
+// Timestamps that differ by less than this can be the same time, rounded by
+// the file. Matroska and similar formats usually round on 1ms. Some muxers do
+// this incorrectly, and might go off by 1ms more, and compensate for it later
+// by an equal rounding error into the opposite direction.
+#define MP_PTS_ROUNDING_TOLERANCE (0.001 * 3 + 0.0001)
 
 // Return the maximum value representable by integer type of a.
 #define MP_MAX_VAL(a) _Generic((a),                             \
@@ -164,6 +169,7 @@ unsigned int mp_log2(uint32_t v);
 uint32_t mp_round_next_power_of_2(uint32_t v);
 int mp_lcm(int x, int y);
 int64_t mp_gcd(int64_t x, int64_t y);
+bool mp_pts_unround(double prev, double duration, double *pts);
 
 int mp_snprintf_cat(char *str, size_t size, const char *format, ...)
     MP_PRINTF_ATTRIBUTE(3, 4);

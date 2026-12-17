@@ -43,6 +43,11 @@ struct gl_next_opts {
     float background_blur_radius;
     float corner_rounding;
     bool inter_preserve;
+#if PL_API_VER >= 418
+    int frame_interp_algo;
+    int frame_interp_visualize;
+    struct pl_frame_interp_params frame_interp_params;
+#endif
     struct user_lut lut;
     struct user_lut image_lut;
     struct user_lut target_lut;
@@ -69,6 +74,7 @@ struct gpu_ctx {
 struct gpu_ctx *gpu_ctx_create(struct mp_log *log, struct ra_ctx *ra_ctx, bool probing);
 bool gpu_ctx_create_swapchain(struct gpu_ctx *ctx, int swapchain_depth);
 bool gpu_ctx_resize(struct gpu_ctx *ctx, int w, int h);
+void gpu_ctx_swap_buffers(struct gpu_ctx *ctx);
 pl_tex gpu_ctx_wrap_ra_tex(pl_gpu gpu, struct ra *ra, struct ra_tex *ratex);
 void gpu_ctx_unwrap_ra_tex(pl_gpu gpu, struct ra *ra, pl_tex *tex);
 void gpu_ctx_destroy(struct gpu_ctx **ctxp);

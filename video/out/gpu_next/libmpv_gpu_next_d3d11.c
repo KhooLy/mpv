@@ -22,17 +22,15 @@
 #include "video/out/placebo/utils.h"
 #include "mpv/render_d3d11.h"
 
+#include "video/out/gpu/context.h"
+#include "video/out/gpu/ra.h"
+#include "video/out/gpu/hwdec.h"
 #include "libmpv_gpu_next_common.h"
 
 struct d3d11_api_priv {
     pl_d3d11 d3d11;
     struct ra_ctx *ra_ctx; // minimal, headless: only .ra/.global/.log are set
 };
-
-static pl_tex wrap_hwdec_tex(struct gpu_next_priv *p, struct ra_tex *ratex)
-{
-    return (pl_tex)ratex->priv;
-}
 
 static int init(struct render_backend *ctx, mpv_render_param *params)
 {
@@ -42,7 +40,6 @@ static int init(struct render_backend *ctx, mpv_render_param *params)
     p->log = ctx->log;
     struct d3d11_api_priv *a = talloc_zero(p, struct d3d11_api_priv);
     p->api_priv = a;
-    p->wrap_hwdec_tex = wrap_hwdec_tex;
 
     char *api = get_mpv_render_param(params, MPV_RENDER_PARAM_API_TYPE, NULL);
     if (!api || strcmp(api, MPV_RENDER_API_TYPE_D3D11) != 0)
@@ -127,6 +124,7 @@ static void destroy(struct render_backend *ctx)
 }
 
 const struct render_backend_fns render_backend_gpu_next_d3d11 = {
+    .renderer = MPV_RENDER_RENDERER_GPU_NEXT,
     .init = init,
     .check_format = lgn_check_format,
     .set_parameter = lgn_set_parameter,

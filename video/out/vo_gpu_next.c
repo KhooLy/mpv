@@ -138,7 +138,6 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
 static void flip_page(struct vo *vo)
 {
     struct priv *p = vo->priv;
-    struct ra_swapchain *sw = p->ra_ctx->swapchain;
 
     if (p->frame_pending) {
         if (!pl_swapchain_submit_frame(p->sw))
@@ -146,7 +145,7 @@ static void flip_page(struct vo *vo)
         p->frame_pending = false;
     }
 
-    sw->fns->swap_buffers(sw);
+    gpu_ctx_swap_buffers(p->context);
 }
 
 static void get_vsync(struct vo *vo, struct vo_vsync_info *info)
@@ -168,6 +167,15 @@ static struct mp_image *get_image(struct vo *vo, int imgfmt, int w, int h,
 {
     struct priv *p = vo->priv;
     return mppl_video_get_image(p->renderer, imgfmt, w, h, stride_align, flags);
+}
+
+static struct mp_image *get_image_ts(struct vo *vo, int imgfmt, int w, int h,
+                                     int stride_align, int flags)
+{
+    struct priv *p = vo->priv;
+    if (!p->context->gpu->limits.thread_safe)
+        return NULL;
+    return get_image(vo, imgfmt, w, h, stride_align, flags);
 }
 
 static void resize(struct vo *vo)
@@ -368,7 +376,8 @@ const struct vo_driver video_out_gpu_next = {
     .query_format = query_format,
     .reconfig = reconfig,
     .control = control,
-    .get_image_ts = get_image,
+    .get_image = get_image,
+    .get_image_ts = get_image_ts,
     .draw_frame = draw_frame,
     .flip_page = flip_page,
     .get_vsync = get_vsync,
