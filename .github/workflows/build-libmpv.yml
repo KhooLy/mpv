@@ -458,9 +458,63 @@ jobs:
           name: libmpv-android
           path: out/
 
+  tv:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [tizen, webos]
+    env:
+      SDK_TAG: 2026.08-webos
+      SDK_DIR: ${{ github.workspace }}/webos-toolchain
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y meson ninja-build cmake pkg-config
+
+      - name: Install Rust target and cargo-c
+        if: matrix.target == 'webos'
+        run: |
+          rustup target add armv7-unknown-linux-gnueabi
+          cargo install cargo-c --locked
+
+      - uses: actions/cache@v4
+        id: sdk_cache
+        with:
+          path: webos-toolchain
+          key: webos-toolchain-${{ env.SDK_TAG }}
+
+      - name: Fetch the cross toolchain
+        if: steps.sdk_cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$SDK_DIR"
+          curl -fsSL "https://github.com/openlgtv/buildroot-nc4/releases/download/$SDK_TAG/arm-webos-linux-gnueabi_sdk-buildroot-x86_64.tar.gz" |
+            tar -xz -C "$SDK_DIR"
+          "$SDK_DIR/arm-webos-linux-gnueabi_sdk-buildroot/relocate-sdk.sh"
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ matrix.target }}-build
+          key: ${{ matrix.target }}-${{ env.SDK_TAG }}-${{ hashFiles('ci/tizen/build.sh', 'ci/webos/build.sh', 'third_party/*.patch') }}
+
+      - name: Build libmpv
+        env:
+          TIZEN_CROSS_SDK: ${{ env.SDK_DIR }}/arm-webos-linux-gnueabi_sdk-buildroot
+          WEBOS_SDK: ${{ env.SDK_DIR }}/arm-webos-linux-gnueabi_sdk-buildroot
+          WORK: ${{ github.workspace }}/${{ matrix.target }}-build
+        run: |
+          rm -rf "$WORK/mpv"
+          ci/${{ matrix.target }}/build.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libmpv-${{ matrix.target }}
+          path: ${{ matrix.target }}-build/out/
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, macos, windows, apple-xcframework, macos-arm64, android-bundle]
+    needs: [linux, macos, windows, apple-xcframework, macos-arm64, android-bundle, tv]
     runs-on: ubuntu-latest
     permissions:
       contents: write
