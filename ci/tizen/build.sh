@@ -92,11 +92,13 @@ cmake_dep libxml2 -DLIBXML2_WITH_PYTHON=OFF -DLIBXML2_WITH_ICONV=OFF \
 fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git master
 if [ ! -f "$work/ffmpeg/.done" ]; then
     mkdir -p "$work/ffmpeg/build"
+    # Keep libdl for the toolchain's getauxval polyfill used by Mbed TLS.
     (cd "$work/ffmpeg/build" &&
         ../configure --prefix="$prefix" --target-os=linux --arch=arm --cpu=armv7-a \
             --enable-cross-compile --cross-prefix="$cross" \
             --pkg-config=pkg-config --pkg-config-flags=--static \
             --extra-cflags="-I$prefix/include $arch_flags" --extra-ldflags="-L$prefix/lib" \
+            --extra-libs="-Wl,--push-state,--no-as-needed -ldl -Wl,--pop-state" \
             --enable-static --disable-shared --enable-pic --enable-neon \
             --disable-programs --disable-doc --disable-autodetect --disable-devices \
             --enable-version3 --enable-network --enable-mbedtls --enable-libxml2 \

@@ -66,6 +66,7 @@ if [ ! -f "$ffmpeg/.done" ]; then
             --enable-cross-compile --cross-prefix="$cross" \
             --pkg-config=pkg-config --pkg-config-flags=--static \
             --extra-cflags="-I$deps/include $arch_flags" --extra-ldflags="-L$deps/lib" \
+            --extra-libs="-Wl,--push-state,--no-as-needed -ldl -Wl,--pop-state" \
             --enable-static --disable-shared --enable-pic --enable-neon \
             --disable-programs --disable-doc --disable-autodetect --disable-devices \
             --enable-version3 --enable-network --enable-mbedtls --enable-libxml2 \
