@@ -27,6 +27,9 @@
 #if HAVE_WEBOS_STARFISH
 #include "video/out/webos_starfish.h"
 #endif
+#if HAVE_TIZEN_ESPLUS
+#include "video/out/tizen_esplus.h"
+#endif
 #include "core.h"
 #include "mpv_talloc.h"
 #include "screenshot.h"
@@ -399,6 +402,10 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
     demux_flags |= SEEK_BLOCK;
 
     if (!demux_seek(mpctx->demuxer, demux_pts, demux_flags)) {
+        if (seek.flags & MPSEEK_FLAG_ESPLUS_RETRY) {
+            MP_ERR(mpctx, "could not seek the demuxer for ESPlus recovery\n");
+            mpctx->stop_play = PT_ERROR;
+        }
         if (!mpctx->demuxer->seekable) {
             MP_ERR(mpctx, "Cannot seek in this stream.\n");
             MP_ERR(mpctx, "You can force it with '--force-seekable=yes'.\n");
@@ -426,6 +433,11 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
         clear_audio_output_buffers(mpctx);
 
     reset_playback_state(mpctx);
+
+#if HAVE_TIZEN_ESPLUS
+    esplus_seek(demux_flags & SEEK_FACTOR ? MP_NOPTS_VALUE : seek_pts,
+                seek.flags & MPSEEK_FLAG_ESPLUS_RETRY);
+#endif
 
     demux_block_reading(mpctx->demuxer, false);
     for (int t = 0; t < mpctx->num_tracks; t++) {
@@ -1680,6 +1692,26 @@ void run_playloop(struct MPContext *mpctx)
     update_core_idle_state(mpctx);
 
     execute_queued_seek(mpctx);
+
+#if HAVE_TIZEN_ESPLUS
+    if (!mpctx->stop_play && !mpctx->seek.type) {
+        double timeout = INFINITY;
+        double retry_target = MP_NOPTS_VALUE;
+        if (!esplus_check_playback(&timeout, &retry_target)) {
+            mpctx->stop_play = PT_ERROR;
+        } else if (retry_target != MP_NOPTS_VALUE) {
+            mp_seek(mpctx, (struct seek_params){
+                .type = MPSEEK_ABSOLUTE,
+                .amount = retry_target,
+                .exact = MPSEEK_EXACT,
+                .flags = MPSEEK_FLAG_ESPLUS_RETRY,
+            });
+            mp_set_timeout(mpctx, 0);
+        } else {
+            mp_set_timeout(mpctx, timeout);
+        }
+    }
+#endif
 
     if (mpctx->stop_play)
         return;

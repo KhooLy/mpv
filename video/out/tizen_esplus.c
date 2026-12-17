@@ -22,6 +22,7 @@ enum {
     BUFFER_UNDERRUN = 0,
     PCM_S16LE = 8,
     PCM_S16LE_LEGACY = 9,
+    SEEK_TIMEOUT_S = 2,
 };
 
 typedef struct {
@@ -101,18 +102,25 @@ struct esplus {
     struct esplus_video_info vinfo;
     uint8_t *vcodec;
     bool preparing, prepared, started, play, paused;
-    bool seek_pending;
+    bool seek_pending, seek_restarting;
+    double seek_target;
+    int64_t seek_deadline;
+    int audio_rate, audio_channels;
+    bool audio_needs_reopen;
     int submitted[2];
-    int64_t seek_at;
+    _Atomic(int64_t) seek_at;
     int64_t report_at;
     int streak[2];
     int last_res[2];
     int last_buf[2];
-    bool seek_ready_seen[2];
     int seeks;
     atomic_bool ready[2];
     atomic_int prepare_result;
     atomic_bool failed;
+    mp_mutex submit_lock;
+    mp_cond submit_idle;
+    int submitting;
+    unsigned generation;
     mp_mutex cb_lock;
     mp_mutex roi_lock;
     void (*wakeup[2])(void *ctx);
@@ -302,27 +310,29 @@ static void on_prepared(bool ok, void *ud)
     struct esplus *e = ud;
     mp_info(e->log, "callback: prepare done ok=%d\n", ok);
     atomic_store(&e->prepare_result, ok ? 1 : -1);
-    if (!ok)
+    if (!ok) {
         mp_err(e->log, "prepare failed\n");
+        atomic_store(&e->failed, true);
+    }
     wake(e, -1);
 }
 
 static void on_ready_to_seek(int type, uint64_t time, void *ud)
 {
     struct esplus *e = ud;
-    if (type >= 0 && type <= 1)
-        e->seek_ready_seen[type] = true;
+    int64_t started = atomic_load(&e->seek_at);
     mp_info(e->log, "callback: ready to seek %s at %llu after %.0f ms\n",
             type ? "video" : "audio", (unsigned long long)time,
-            e->seek_at ? (mp_time_ns() - e->seek_at) / 1e6 : -1.0);
+            started ? (mp_time_ns() - started) / 1e6 : -1.0);
     on_ready(type, ud);
 }
 
 static void on_seek_done(void *ud)
 {
     struct esplus *e = ud;
+    int64_t started = atomic_load(&e->seek_at);
     mp_info(e->log, "callback: seek done after %.0f ms\n",
-            e->seek_at ? (mp_time_ns() - e->seek_at) / 1e6 : -1.0);
+            started ? (mp_time_ns() - started) / 1e6 : -1.0);
     wake(ud, -1);
 }
 
@@ -334,6 +344,9 @@ struct esplus *esplus_get(struct mp_log *log)
         if (!session) {
             session = talloc_zero(NULL, struct esplus);
             session->log = mp_log_new(session, log, "esplus");
+            session->seek_target = MP_NOPTS_VALUE;
+            mp_mutex_init(&session->submit_lock);
+            mp_cond_init(&session->submit_idle);
             mp_mutex_init(&session->cb_lock);
             mp_mutex_init(&session->roi_lock);
             tizen_dlog_tap_attach(session->log);
@@ -347,13 +360,28 @@ struct esplus *esplus_get(struct mp_log *log)
 
 static void teardown(struct esplus *e)
 {
-    if (!e->h)
-        return;
-    MP_INFO(e, "teardown (state %s, prepared %d, started %d)\n",
-            state_name(state_of(e->h)), e->prepared, e->started);
-    release_live();
+    if (e->h)
+        MP_INFO(e, "teardown (state %s, prepared %d, started %d)\n",
+                state_name(state_of(e->h)), e->prepared, e->started);
+    // Stop first so a submit blocked by the renderer can finish before destruction.
+    void *h = atomic_exchange(&live, NULL);
+    if (h) {
+        fn.stop(h);
+        mp_mutex_lock(&e->submit_lock);
+        while (e->submitting)
+            mp_cond_wait(&e->submit_idle, &e->submit_lock);
+        mp_mutex_unlock(&e->submit_lock);
+        fn.close(h);
+        if (fn.destroy)
+            fn.destroy(h);
+    }
+    e->generation++;
     e->h = NULL;
     e->preparing = e->prepared = e->started = e->seek_pending = false;
+    e->seek_restarting = e->audio_needs_reopen = false;
+    e->seek_target = MP_NOPTS_VALUE;
+    e->seek_deadline = 0;
+    atomic_store(&e->seek_at, 0);
     e->configured[0] = e->configured[1] = false;
     atomic_store(&e->ready[0], false);
     atomic_store(&e->ready[1], false);
@@ -370,6 +398,8 @@ void esplus_put(struct esplus *e)
     if (--e->refs == 0) {
         teardown(e);
         tizen_dlog_tap_attach(NULL);
+        mp_cond_destroy(&e->submit_idle);
+        mp_mutex_destroy(&e->submit_lock);
         mp_mutex_destroy(&e->cb_lock);
         mp_mutex_destroy(&e->roi_lock);
         talloc_free(e);
@@ -541,7 +571,7 @@ static bool ensure_open(struct esplus *e)
 
 static void maybe_prepare(struct esplus *e)
 {
-    if (!e->h || e->preparing || atomic_load(&e->failed))
+    if (!e->h || e->preparing || e->prepared || atomic_load(&e->failed))
         return;
     for (int n = 0; n < 2; n++) {
         if (expected[n] && !e->configured[n])
@@ -626,8 +656,10 @@ static bool reopen(struct esplus *e)
     teardown(e);
     if (!ensure_open(e))
         return false;
-    if (video && !set_video(e, &e->vinfo))
+    if (video && !set_video(e, &e->vinfo)) {
+        atomic_store(&e->failed, true);
         return false;
+    }
     e->seek_pending = true;
     return true;
 }
@@ -638,28 +670,32 @@ bool esplus_audio_open(struct esplus *e, int rate, int channels)
     bool ok = false;
     if (!ensure_open(e))
         goto done;
-    if (legacy && (e->preparing || e->prepared) && !reopen(e)) {
-        MP_ERR(e, "the TV did not take the audio track, playing without it\n");
+    bool late = e->preparing || e->prepared;
+    bool rebuild = e->audio_needs_reopen ||
+                   (late && (legacy || !e->prepared || !fn.activate));
+    if (!rebuild) {
+        ok = set_audio(e, rate, channels);
+        if (ok && e->prepared) {
+            int rc = fn.activate(e->h, ESPLUS_AUDIO);
+            MP_INFO(e, "activate audio -> %d\n", rc);
+            ok = !bad(rc);
+        }
+    }
+    if (!ok && (late || rebuild)) {
+        MP_WARN(e, "rebuilding the player for the new audio stream\n");
+        ok = reopen(e) && set_audio(e, rate, channels);
+    }
+    if (!ok) {
+        MP_ERR(e, "could not open the audio stream (%d Hz, %d ch)\n", rate, channels);
         expected[ESPLUS_AUDIO] = false;
-        maybe_prepare(e);
+        if (e->configured[ESPLUS_VIDEO])
+            maybe_prepare(e);
+        else if (!atomic_load(&e->failed))
+            teardown(e);
         goto done;
     }
-    if (!set_audio(e, rate, channels)) {
-        bool late = e->preparing || e->prepared;
-        MP_WARN(e, "set_audio_stream_info failed (%d Hz, %d ch)%s\n", rate, channels,
-                late ? ", setting the player up again" : "");
-        if (!late || !reopen(e) || !set_audio(e, rate, channels)) {
-            MP_ERR(e, "the TV did not take the audio track, playing without it\n");
-            expected[ESPLUS_AUDIO] = false;
-            maybe_prepare(e);
-            goto done;
-        }
-    } else if (e->prepared && fn.activate) {
-        int rc = fn.activate(e->h, ESPLUS_AUDIO);
-        MP_INFO(e, "activate audio -> %d\n", rc);
-        if (rc)
-            MP_ERR(e, "could not activate the audio stream\n");
-    }
+    e->audio_rate = rate;
+    e->audio_channels = channels;
     e->configured[ESPLUS_AUDIO] = true;
     ok = true;
     maybe_prepare(e);
@@ -674,9 +710,10 @@ void esplus_close(struct esplus *e, enum esplus_stream type)
     if (e->configured[type]) {
         e->configured[type] = false;
         if (e->configured[!type] && e->prepared) {
-            if (fn.deactivate)
-                MP_INFO(e, "deactivate %s -> %d\n", type ? "video" : "audio",
-                        fn.deactivate(e->h, type));
+            int rc = fn.deactivate ? fn.deactivate(e->h, type) : -1;
+            MP_INFO(e, "deactivate %s -> %d\n", type ? "video" : "audio", rc);
+            if (type == ESPLUS_AUDIO)
+                e->audio_needs_reopen = !fn.deactivate || bad(rc);
         } else if (!e->configured[!type]) {
             teardown(e);
         }
@@ -707,23 +744,17 @@ static void report(struct esplus *e)
             atomic_load(&e->ready[0]), atomic_load(&e->ready[1]),
             e->submitted[0], e->submitted[1], e->streak[0], e->streak[1],
             (unsigned long long)ms, rc, e->seeks);
-    if (e->seek_at && now - e->seek_at > MP_TIME_S_TO_NS(2)) {
-        for (int n = 0; n < 2; n++) {
-            if (e->configured[n] && !e->seek_ready_seen[n] && !atomic_load(&e->ready[n]))
-                MP_WARN(e, "no ready to seek for %s %.1f s after the seek\n",
-                        n ? "video" : "audio", (now - e->seek_at) / 1e9);
-        }
-    }
 }
 
 static void advance(struct esplus *e)
 {
-    if (!e->h)
+    if (!e->h || atomic_load(&e->failed))
         return;
     apply_roi(e);
     report(e);
     if (e->preparing && !e->prepared && atomic_load(&e->prepare_result) > 0) {
         MP_INFO(e, "prepared (state %s)\n", state_name(state_of(e->h)));
+        e->preparing = false;
         e->prepared = true;
     }
     bool play = e->play || !e->configured[ESPLUS_AUDIO];
@@ -759,16 +790,19 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
     maybe_prepare(e);
     advance(e);
     if (e->seek_pending && e->prepared) {
-        uint64_t ms = pts > 0 ? llrint(pts * 1e3) : 0;
-        MP_INFO(e, "seek to %.3f from a %s packet (state %s, a%d v%d submitted)\n", ms / 1e3,
-                type ? "video" : "audio", state_name(state_of(e->h)),
+        if (e->seek_target == MP_NOPTS_VALUE)
+            e->seek_target = pts == MP_NOPTS_VALUE ? 0 : pts;
+        uint64_t ms = llrint(MPMAX(0, e->seek_target) * 1e3);
+        MP_INFO(e, "seek to %.3f (state %s, a%d v%d submitted)\n", ms / 1e3,
+                state_name(state_of(e->h)),
                 e->submitted[0], e->submitted[1]);
         atomic_store(&e->ready[0], false);
         atomic_store(&e->ready[1], false);
-        e->seek_ready_seen[0] = e->seek_ready_seen[1] = false;
         e->submitted[0] = e->submitted[1] = 0;
         e->streak[0] = e->streak[1] = 0;
-        e->seek_at = mp_time_ns();
+        int64_t now = mp_time_ns();
+        atomic_store(&e->seek_at, now);
+        e->seek_deadline = now + MP_TIME_S_TO_NS(SEEK_TIMEOUT_S);
         e->seeks++;
         int rc = fn.seek(e->h, ms);
         MP_INFO(e, "seek -> %d (state %s)\n", rc, state_name(state_of(e->h)));
@@ -783,7 +817,11 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
     if (!atomic_load(&e->ready[type]))
         goto done;
     void *h = e->h;
+    unsigned generation = e->generation;
     int count = e->submitted[type]++;
+    mp_mutex_lock(&e->submit_lock);
+    e->submitting++;
+    mp_mutex_unlock(&e->submit_lock);
     mp_mutex_unlock(&lock);
 
     double unit = legacy ? 1e9 : 1e3;
@@ -797,19 +835,27 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
     int64_t t0 = mp_time_ns();
     int r = fn.submit_packet(h, &pkt);
     int64_t took = mp_time_ns() - t0;
+    mp_mutex_lock(&e->submit_lock);
+    if (!--e->submitting)
+        mp_cond_signal(&e->submit_idle);
+    mp_mutex_unlock(&e->submit_lock);
+    mp_mutex_lock(&lock);
+    if (generation != e->generation)
+        goto done;
     if (count < 3 || took > MP_TIME_MS_TO_NS(100) || r != e->last_res[type])
         MP_INFO(e, "submit %s %d bytes pts %.3f -> %d in %.1f ms (#%d)\n",
                 type ? "video" : "audio", len, pts, r, took / 1e6, count);
     e->last_res[type] = r;
     if (r == SUBMIT_SUCCESS) {
         e->streak[type] = 0;
-        return ESPLUS_OK;
+        res = ESPLUS_OK;
+    } else {
+        e->streak[type]++;
+        if (r != SUBMIT_FULL && r != 0) {
+            MP_ERR(e, "submit_packet(%s) -> %d\n", type ? "video" : "audio", r);
+            res = ESPLUS_ERROR;
+        }
     }
-    e->streak[type]++;
-    if (r == SUBMIT_FULL || r == 0)
-        return ESPLUS_AGAIN;
-    MP_ERR(e, "submit_packet(%s) -> %d\n", type ? "video" : "audio", r);
-    return ESPLUS_ERROR;
 done:
     mp_mutex_unlock(&lock);
     return res;
@@ -829,9 +875,81 @@ void esplus_flush(struct esplus *e, enum esplus_stream type)
     MP_INFO(e, "flush %s (h %d, prepared %d, preparing %d, started %d, state %s)%s\n",
             type ? "video" : "audio", !!e->h, e->prepared, e->preparing, e->started,
             state_name(state_of(e->h)), e->h && e->prepared ? "" : ", no seek will follow");
-    if (e->h && e->prepared)
+    if (e->h && e->prepared) {
         e->seek_pending = true;
+        e->seek_target = MP_NOPTS_VALUE;
+        e->seek_deadline = 0;
+        e->seek_restarting = false;
+    }
     mp_mutex_unlock(&lock);
+}
+
+void esplus_seek(double target, bool retry)
+{
+    mp_mutex_lock(&lock);
+    struct esplus *e = session;
+    if (!e || !e->h || (!e->configured[0] && !e->configured[1]))
+        goto done;
+
+    if (!retry) {
+        e->seek_target = target;
+        e->seek_pending = true;
+        e->seek_restarting = false;
+        e->seek_deadline = 0;
+        goto done;
+    }
+
+    bool audio = e->configured[ESPLUS_AUDIO];
+    if (!reopen(e) || (audio && !set_audio(e, e->audio_rate, e->audio_channels))) {
+        MP_ERR(e, "could not rebuild the player after the seek stalled\n");
+        atomic_store(&e->failed, true);
+        goto done;
+    }
+    e->configured[ESPLUS_AUDIO] = audio;
+
+    // Modern players accept a resume position in Idle without seeking the renderer.
+    if (!legacy && bad(fn.seek(e->h, llrint(MPMAX(0, target) * 1e3)))) {
+        MP_ERR(e, "could not set the resume position on the rebuilt player\n");
+        atomic_store(&e->failed, true);
+        goto done;
+    }
+
+    e->seek_pending = false;
+    e->seek_restarting = true;
+    e->seek_deadline = mp_time_ns() + MP_TIME_S_TO_NS(SEEK_TIMEOUT_S);
+    maybe_prepare(e);
+done:
+    mp_mutex_unlock(&lock);
+}
+
+bool esplus_check_playback(double *timeout, double *retry_target)
+{
+    mp_mutex_lock(&lock);
+    struct esplus *e = session;
+    if (e && e->seek_deadline && !atomic_load(&e->failed)) {
+        bool ready = !e->seek_restarting || e->prepared;
+        for (int n = 0; n < 2; n++)
+            ready &= !e->configured[n] || atomic_load(&e->ready[n]);
+
+        if (ready) {
+            e->seek_deadline = 0;
+        } else {
+            *timeout = MP_TIME_NS_TO_S(e->seek_deadline - mp_time_ns());
+            if (*timeout <= 0) {
+                e->seek_deadline = 0;
+                if (e->seek_restarting) {
+                    MP_ERR(e, "seek recovery timed out\n");
+                    atomic_store(&e->failed, true);
+                } else {
+                    MP_WARN(e, "seek readiness timed out, rebuilding the player\n");
+                    *retry_target = e->seek_target;
+                }
+            }
+        }
+    }
+    bool ok = !e || !atomic_load(&e->failed);
+    mp_mutex_unlock(&lock);
+    return ok;
 }
 
 void esplus_play(struct esplus *e, bool play)

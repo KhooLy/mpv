@@ -54,6 +54,8 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
 void esplus_submit_eos(struct esplus *e, enum esplus_stream type);
 
 void esplus_flush(struct esplus *e, enum esplus_stream type);
+void esplus_seek(double target, bool retry);
+bool esplus_check_playback(double *timeout, double *retry_target);
 void esplus_play(struct esplus *e, bool play);
 void esplus_pause(struct esplus *e, bool paused);
 void esplus_poll(struct esplus *e);
