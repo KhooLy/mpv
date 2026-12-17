@@ -465,7 +465,6 @@ jobs:
       matrix:
         target: [tizen, webos]
     env:
-      SDK_TAG: 2026.08-webos
       SDK_DIR: ${{ github.workspace }}/webos-toolchain
     steps:
       - uses: actions/checkout@v4
@@ -479,14 +478,22 @@ jobs:
           rustup target add armv7-unknown-linux-gnueabi
           cargo install cargo-c --locked
 
+      - name: Find the latest toolchain release
+        id: sdk
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "tag=$(gh api repos/openlgtv/buildroot-nc4/releases/latest --jq .tag_name)" >> "$GITHUB_OUTPUT"
+
       - uses: actions/cache@v4
         id: sdk_cache
         with:
           path: webos-toolchain
-          key: webos-toolchain-${{ env.SDK_TAG }}
+          key: webos-toolchain-${{ steps.sdk.outputs.tag }}
 
       - name: Fetch the cross toolchain
         if: steps.sdk_cache.outputs.cache-hit != 'true'
+        env:
+          SDK_TAG: ${{ steps.sdk.outputs.tag }}
         run: |
           mkdir -p "$SDK_DIR"
           curl -fsSL "https://github.com/openlgtv/buildroot-nc4/releases/download/$SDK_TAG/arm-webos-linux-gnueabi_sdk-buildroot-x86_64.tar.gz" |
@@ -496,7 +503,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ${{ matrix.target }}-build
-          key: ${{ matrix.target }}-${{ env.SDK_TAG }}-${{ hashFiles('ci/tizen/build.sh', 'ci/webos/build.sh', 'third_party/*.patch') }}
+          key: ${{ matrix.target }}-${{ steps.sdk.outputs.tag }}-${{ hashFiles('ci/tizen/build.sh', 'ci/webos/build.sh', 'third_party/*.patch') }}
 
       - name: Build libmpv
         env:
