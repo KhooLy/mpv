@@ -1472,7 +1472,7 @@ done:
     int64_t now = mp_time_ns();
     if (now - ctx->stat_time > 2000000000LL) {
         if (ctx->stat_time)
-            MP_VERBOSE(sd, "subtitle stats: %d hits, %d misses, sync %.1f ms, async %.1f ms, scale %.2f\n",
+            MP_INFO(sd, "subtitle stats: %d hits, %d misses, sync %.1f ms, async %.1f ms, scale %.2f\n",
                        ctx->stat_hits, ctx->stat_misses, ctx->sync_ema * 1000,
                        ctx->async_ema * 1000, rs);
         ctx->stat_hits = ctx->stat_misses = 0;
