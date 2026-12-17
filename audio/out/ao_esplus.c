@@ -114,6 +114,9 @@ static void start(struct ao *ao)
     struct priv *p = ao->priv;
 
     p->playing = true;
+    // ao_reset() clears mpv's hardware pause bookkeeping, but esplus stays paused.
+    // The push AO only calls start once playback is unpaused.
+    esplus_pause(p->esplus, false);
     esplus_play(p->esplus, true);
 }
 
