@@ -869,13 +869,16 @@ static int64_t slot_budget(void)
     return MPCLAMP(ram / 32, 32 * 1024 * 1024, 128 * 1024 * 1024);
 }
 
+static bool is_remote(const char *url)
+{
+    return !strncmp(url, "http://", 7) || !strncmp(url, "https://", 8);
+}
+
 static int auto_workers(const char *url, int nsegs)
 {
-    int cpus = av_cpu_count();
-    bool remote = !strncmp(url, "http://", 7) || !strncmp(url, "https://", 8);
-    if (remote)
-        return nsegs ? MPCLAMP(cpus * 2, 4, 12) : MPCLAMP(cpus, 4, 8);
-    return MPCLAMP(cpus / 4, 1, 4);
+    if (is_remote(url))
+        return nsegs ? 2 : 1;
+    return MPCLAMP(av_cpu_count() / 4, 1, 4);
 }
 
 static void setup(struct thumbnailer *t, double duration, struct sh_stream *sh)
@@ -955,6 +958,7 @@ struct worker {
     AVFrame *frame;
     int hwdec;
     bool hw_ok;
+    int failures;
 };
 
 static struct demuxer *open_demux(struct thumbnailer *t, struct sh_stream **sh_out)
@@ -1023,6 +1027,13 @@ static void evict(struct thumbnailer *t, int keep)
     t->state[victim] = SLOT_EMPTY;
     t->resident--;
     t->done--;
+}
+
+static void backoff(struct thumbnailer *t, int level)
+{
+    int64_t until = mp_time_ns() + MP_TIME_S_TO_NS(1 << level);
+    while (!t->quit && !mp_cond_timedwait_until(&t->cond, &t->lock, until))
+        ;
 }
 
 static void work(struct thumbnailer *t, struct worker *w)
@@ -1098,6 +1109,10 @@ static void work(struct thumbnailer *t, struct worker *w)
         } else {
             pending = true;
         }
+        if (buf)
+            w->failures = 0;
+        else if (is_remote(t->url) && ++w->failures > 1)
+            backoff(t, MPMIN(w->failures - 2, 4));
     }
     mp_mutex_unlock(&t->lock);
 }
