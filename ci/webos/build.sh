@@ -56,7 +56,7 @@ ffmpeg=$work/ffmpeg
 if [ ! -f "$ffmpeg/.done" ]; then
     if [ ! -d "$ffmpeg/src" ]; then
         git init -q "$ffmpeg/src"
-        git -C "$ffmpeg/src" fetch -q --depth 1 https://github.com/FFmpeg/FFmpeg.git n9.0.1
+        git -C "$ffmpeg/src" fetch -q --depth 1 https://github.com/FFmpeg/FFmpeg.git master
         git -C "$ffmpeg/src" checkout -q FETCH_HEAD
     fi
     mkdir -p "$ffmpeg/build"

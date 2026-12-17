@@ -89,7 +89,7 @@ cmake_dep libxml2 -DLIBXML2_WITH_PYTHON=OFF -DLIBXML2_WITH_ICONV=OFF \
     -DLIBXML2_WITH_LZMA=OFF -DLIBXML2_WITH_ZLIB=OFF -DLIBXML2_WITH_TESTS=OFF \
     -DLIBXML2_WITH_PROGRAMS=OFF -DLIBXML2_WITH_ICU=OFF
 
-fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git n9.0.1
+fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git master
 if [ ! -f "$work/ffmpeg/.done" ]; then
     mkdir -p "$work/ffmpeg/build"
     (cd "$work/ffmpeg/build" &&

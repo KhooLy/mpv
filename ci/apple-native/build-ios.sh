@@ -66,7 +66,7 @@ meson_dep() {
     touch "$work/$name/.done"
 }
 
-fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git n9.0.1
+fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git master
 if [ ! -f "$work/ffmpeg/.done" ]; then
     mkdir -p "$work/ffmpeg/build"
     cd "$work/ffmpeg/build"
