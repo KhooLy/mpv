@@ -148,6 +148,10 @@ struct sd_ass_priv {
     double applied_scale;
     int64_t scale_changed;
     int stat_hits, stat_misses;
+    // hits split by kind: the frame for this time, an older one, the last
+    // frame drawn now (held); and the slowest frame drawn now.
+    int stat_exact, stat_late, stat_held;
+    double stat_sync_max;
     int64_t stat_time;
     uint64_t serial;
     struct render_entry queue[MAX_QUEUE];
@@ -1544,6 +1548,7 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
             best_score = score;
         }
     }
+    bool late_pick = false;
     if (best < 0) {
         double newest = 0;
         for (int n = 0; n < ctx->num_queue; n++) {
@@ -1553,6 +1558,7 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
         {
                 best = n;
                 newest = lag;
+                late_pick = true;
             }
         }
     }
@@ -1565,6 +1571,10 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
         ctx->last_kind = 1;
         ctx->last_val = e->serial;
         *hit = true;
+        if (late_pick)
+            ctx->stat_late++;
+        else
+            ctx->stat_exact++;
     } else if (best < 0 && ctx->hold_valid && ctx->busy) {
         double age = pts - ctx->hold_pts;
         if (age >= 0 && age <= late_window(sd)) {
@@ -1573,6 +1583,7 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
                 res->change_id = ctx->last_kind != 2 && ctx->last_kind != 3;
             ctx->last_kind = 3;
             *hit = true;
+            ctx->stat_held++;
         }
     }
     mp_cond_broadcast(&ctx->cv);
@@ -1690,7 +1701,6 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
         bool hit;
         struct sub_bitmaps *r = async_lookup(sd, &cfg, pts, find_timestamp(sd, pts), &hit);
         ctx->stat_hits += hit;
-        ctx->stat_misses += !hit;
         if (hit) {
             if (r && !converted)
                 mangle_colors(sd, r);
@@ -1749,6 +1759,8 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
 rendered:;
 #endif
     double took = (mp_time_ns() - t0) / 1e9;
+    ctx->stat_sync_max = MPMAX(ctx->stat_sync_max, took);
+    ctx->stat_misses++;
     ctx->sync_ema = ctx->sync_ema > 0 ? ctx->sync_ema * 0.9 + took * 0.1 : took;
     if (ctx->last_kind != 2)
         res->change_id = 1;
@@ -1774,10 +1786,14 @@ done:
     int64_t now = mp_time_ns();
     if (now - ctx->stat_time > 2000000000LL) {
         if (ctx->stat_time)
-            MP_INFO(sd, "subtitle stats: %d hits, %d misses, sync %.1f ms, async %.1f ms, scale %.2f\n",
-                       ctx->stat_hits, ctx->stat_misses, ctx->sync_ema * 1000,
-                       ctx->async_ema * 1000, rs);
+            MP_INFO(sd, "subtitle stats: %d on time, %d late, %d held, %d drawn now "
+                    "(slowest %.0f ms) | sync %.1f ms, async %.1f ms, %d threads, scale %.2f\n",
+                    ctx->stat_exact, ctx->stat_late, ctx->stat_held, ctx->stat_misses,
+                    ctx->stat_sync_max * 1000, ctx->sync_ema * 1000,
+                    ctx->async_ema * 1000, ctx->num_workers, rs);
         ctx->stat_hits = ctx->stat_misses = 0;
+        ctx->stat_exact = ctx->stat_late = ctx->stat_held = 0;
+        ctx->stat_sync_max = 0;
         ctx->stat_time = now;
     }
 #ifdef HAVE_NV_ENGINE
@@ -1785,7 +1801,7 @@ done:
         struct nv_stats st;
         nv_rigid_cache_take_stats(ctx->nv_cache, &st);
         if (ctx->nv_stat_time && st.frames)
-            MP_VERBOSE(sd, "nv engine 10s: %ld frames | lines %.1f/frame, libass got %.1f | "
+            MP_INFO(sd, "nv engine 10s: %ld frames | lines %.1f/frame, libass got %.1f | "
                        "signs from cache %ld, stored %ld, refused %ld | libass %.1f ms/frame, "
                        "engine %.1f ms/frame | sign cache %.1f MB (peak %.1f) in %d\n",
                        st.frames, (double)st.lines / st.frames,
