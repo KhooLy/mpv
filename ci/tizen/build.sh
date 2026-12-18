@@ -154,10 +154,16 @@ fi
 # the patch like FFmpeg.
 lapatch=libass-nv-6dc26f5d55.patch
 lakey=$(sha256sum "$src/third_party/$lapatch" | cut -c1-16)
+# LIBASS_REPO/LIBASS_REF: a libass that already has the patch (and more).
+[ -z "${LIBASS_REPO:-}" ] || lakey="$LIBASS_REPO ${LIBASS_REF:-}"
 if [ "$(cat "$work/libass/.key" 2>/dev/null)" != "$lakey" ]; then
     rm -rf "$work/libass"
 fi
-fetch libass https://github.com/Laskco/mpvNova-libass.git 6dc26f5d55be50c23ad2fac714b3cff865a1e922 "$lapatch"
+if [ -n "${LIBASS_REPO:-}" ]; then
+    fetch libass "$LIBASS_REPO" "${LIBASS_REF:-HEAD}"
+else
+    fetch libass https://github.com/Laskco/mpvNova-libass.git 6dc26f5d55be50c23ad2fac714b3cff865a1e922 "$lapatch"
+fi
 echo "$lakey" > "$work/libass/.key"
 meson_dep libass -Dfontconfig=disabled -Ddirectwrite=disabled -Dcoretext=disabled \
     -Dlibunibreak=enabled -Dasm=disabled -Dtest=disabled -Dcompare=disabled -Dprofile=disabled \
