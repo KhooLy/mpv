@@ -56,6 +56,7 @@ struct priv {
     int header_len;
 
     int fd;
+    int dev;
     uint8_t *pool;
     size_t pool_len;
     uint8_t *stage;
@@ -64,7 +65,9 @@ struct priv {
     bool need_header;
     bool queued;
 
-    pthread_t thread;
+    pthread_t feed_thread, recv_thread;
+    atomic_bool eos_sent;
+    _Atomic int64_t last_out;
     bool running;
     atomic_bool stop;
     pthread_mutex_t mu;
@@ -155,6 +158,7 @@ static bool open_device(struct priv *p)
         if (init_device(p, fd)) {
             MP_VERBOSE(p, "using %s\n", path);
             p->fd = fd;
+            p->dev = n;
             return true;
         }
         close(fd);
@@ -184,10 +188,8 @@ static int feed(struct priv *p, const uint8_t *data, int len, int64_t pts_us)
         .type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
         .memory = V4L2_MEMORY_USERPTR,
     };
-    if (ioctl(p->fd, VIDIOC_DQBUF, &db) == 0)
-        p->queued = false;
-    if (p->queued)
-        return -EAGAIN;
+    ioctl(p->fd, VIDIOC_DQBUF, &db);
+    p->queued = false;
     memcpy(p->stage, data, len);
     struct v4l2_buffer ib = {
         .type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
@@ -198,8 +200,12 @@ static int feed(struct priv *p, const uint8_t *data, int len, int64_t pts_us)
     ib.m.userptr = (unsigned long)p->stage;
     ib.timestamp.tv_sec = pts_us / 1000000;
     ib.timestamp.tv_usec = pts_us % 1000000;
-    if (ioctl(p->fd, VIDIOC_QBUF, &ib) < 0)
-        return errno == EAGAIN ? -EAGAIN : -errno;
+    if (ioctl(p->fd, VIDIOC_QBUF, &ib) < 0) {
+        int err = errno;
+        MP_ERR(p, "qbuf failed on video%d: %s, %d bytes, pts %lld us, queued %d, head %02x %02x %02x %02x %02x\n",
+               p->dev, strerror(err), len, (long long)pts_us, p->queued, data[0], data[1], data[2], data[3], data[4]);
+        return -err;
+    }
     p->queued = true;
     return 0;
 }
@@ -333,93 +339,96 @@ static void fail(struct priv *p)
     mp_filter_wakeup(p->filter);
 }
 
-static void *worker(void *arg)
+static void *feeder(void *arg)
 {
     struct priv *p = arg;
-    bool have_pkt = false;
-    size_t pkt_len = 0;
-    int64_t pkt_pts = 0;
     bool eos_sent = false;
-    int64_t last_out = now_ms();
+    size_t last_len = 0;
 
     while (!atomic_load(&p->stop)) {
-        bool busy = false;
+        struct demux_packet *pkt = NULL;
+        bool want_eos = false;
+        pthread_mutex_lock(&p->mu);
+        if (p->in_n) {
+            pkt = p->in[0];
+            memmove(p->in, p->in + 1, sizeof(p->in[0]) * --p->in_n);
+        } else {
+            want_eos = p->eos_req && !eos_sent;
+        }
+        pthread_mutex_unlock(&p->mu);
 
+        int res = 0;
+        if (pkt) {
+            mp_filter_wakeup(p->filter);
+            size_t len = build(p, pkt);
+            double pts = pkt->pts != MP_NOPTS_VALUE ? pkt->pts : pkt->dts;
+            int64_t pts_us = pts == MP_NOPTS_VALUE || pts < 0 ? 0 : (int64_t)(pts * 1e6);
+            talloc_free(pkt);
+            last_len = len;
+            res = feed(p, p->buf, len, pts_us);
+        } else if (want_eos) {
+            res = feed(p, p->stage, 0, 0);
+            eos_sent = true;
+            atomic_store(&p->eos_sent, true);
+            atomic_store(&p->last_out, now_ms());
+        } else {
+            struct timespec nap = {.tv_nsec = 1000000};
+            nanosleep(&nap, NULL);
+        }
+        if (res < 0 && !atomic_load(&p->stop)) {
+            MP_ERR(p, "feeding a packet failed: %s (%d bytes)\n", strerror(-res), (int)last_len);
+            fail(p);
+            break;
+        }
+        pthread_mutex_lock(&p->mu);
+        if (!p->eos_req)
+            eos_sent = false;
+        pthread_mutex_unlock(&p->mu);
+    }
+    return NULL;
+}
+
+static void *receiver(void *arg)
+{
+    struct priv *p = arg;
+
+    while (!atomic_load(&p->stop)) {
         pthread_mutex_lock(&p->mu);
         bool room = p->out_n < OUT_MAX;
         pthread_mutex_unlock(&p->mu);
+
         if (room) {
             struct frame fr = {0};
             int r = receive(p, &fr);
             if (r < 0) {
-                fail(p);
+                if (!atomic_load(&p->stop))
+                    fail(p);
                 break;
             }
             if (r > 0) {
                 struct mp_image *mpi = to_image(p, &fr);
                 release(p, fr.index);
-                last_out = now_ms();
+                atomic_store(&p->last_out, now_ms());
                 if (mpi) {
                     pthread_mutex_lock(&p->mu);
                     p->out[p->out_n++] = mpi;
                     pthread_mutex_unlock(&p->mu);
                     mp_filter_wakeup(p->filter);
                 }
-                busy = true;
+                continue;
             }
         }
 
-        if (!have_pkt) {
-            struct demux_packet *pkt = NULL;
-            pthread_mutex_lock(&p->mu);
-            if (p->in_n) {
-                pkt = p->in[0];
-                memmove(p->in, p->in + 1, sizeof(p->in[0]) * --p->in_n);
-            }
-            pthread_mutex_unlock(&p->mu);
-            if (pkt) {
-                pkt_len = build(p, pkt);
-                double pts = pkt->pts != MP_NOPTS_VALUE ? pkt->pts : pkt->dts;
-                pkt_pts = pts == MP_NOPTS_VALUE || pts < 0 ? 0 : (int64_t)(pts * 1e6);
-                talloc_free(pkt);
-                have_pkt = true;
-                mp_filter_wakeup(p->filter);
-            }
-        }
-
-        if (have_pkt) {
-            int res = feed(p, p->buf, pkt_len, pkt_pts);
-            if (res != -EAGAIN) {
-                have_pkt = false;
-                busy = true;
-                if (res < 0) {
-                    MP_ERR(p, "feeding a packet failed: %s\n", strerror(-res));
-                    fail(p);
-                    break;
-                }
-            }
-        } else {
-            pthread_mutex_lock(&p->mu);
-            bool want_eos = p->eos_req && !eos_sent;
-            pthread_mutex_unlock(&p->mu);
-            if (want_eos && feed(p, p->stage, 0, 0) == 0) {
-                eos_sent = true;
-                last_out = now_ms();
-            }
-        }
-
-        if (eos_sent && now_ms() - last_out >= DRAIN_MS) {
+        if (atomic_load(&p->eos_sent) && now_ms() - atomic_load(&p->last_out) >= DRAIN_MS) {
+            atomic_store(&p->eos_sent, false);
             pthread_mutex_lock(&p->mu);
             p->drained = true;
             pthread_mutex_unlock(&p->mu);
             mp_filter_wakeup(p->filter);
-            eos_sent = false;
         }
 
-        if (!busy) {
-            struct pollfd pfd = {.fd = p->fd, .events = POLLIN | POLLOUT | POLLPRI};
-            poll(&pfd, 1, 2);
-        }
+        struct pollfd pfd = {.fd = p->fd, .events = POLLIN | POLLPRI};
+        poll(&pfd, 1, 2);
     }
     return NULL;
 }
@@ -427,9 +436,18 @@ static void *worker(void *arg)
 static bool start_worker(struct priv *p)
 {
     atomic_store(&p->stop, false);
+    atomic_store(&p->eos_sent, false);
+    atomic_store(&p->last_out, now_ms());
     p->need_header = true;
     p->queued = false;
-    p->running = pthread_create(&p->thread, NULL, worker, p) == 0;
+    p->running = pthread_create(&p->feed_thread, NULL, feeder, p) == 0;
+    if (p->running && pthread_create(&p->recv_thread, NULL, receiver, p) != 0) {
+        atomic_store(&p->stop, true);
+        int type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+        ioctl(p->fd, VIDIOC_STREAMOFF, &type);
+        pthread_join(p->feed_thread, NULL);
+        p->running = false;
+    }
     return p->running;
 }
 
@@ -438,7 +456,10 @@ static void stop_worker(struct priv *p)
     if (!p->running)
         return;
     atomic_store(&p->stop, true);
-    pthread_join(p->thread, NULL);
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    ioctl(p->fd, VIDIOC_STREAMOFF, &type);
+    pthread_join(p->feed_thread, NULL);
+    pthread_join(p->recv_thread, NULL);
     p->running = false;
 }
 
