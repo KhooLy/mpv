@@ -127,6 +127,7 @@ struct sd_ass_priv {
     mp_cond cv;
     struct sub_worker *workers;
     int num_workers;
+    int planned_workers;    // how many workers start: they share the cores
     bool stop;
     int busy;
     int paused;
@@ -384,13 +385,17 @@ static void filters_init(struct sd *sd)
 static void set_frame_threads(ASS_Renderer *renderer, struct sd *sd, bool main)
 {
 #if HAVE_ASS_THREADS
+    struct sd_ass_priv *ctx = sd->priv;
     int n = sd->opts->ass_frame_threads;
     if (n < 0) {
         int cpus = 1;
 #if HAVE_POSIX && defined(_SC_NPROCESSORS_ONLN)
         cpus = sysconf(_SC_NPROCESSORS_ONLN);
 #endif
-        n = main ? MPCLAMP(cpus, 1, 4) : 1;
+        // The render-ahead workers share the cores: one gets them all (as
+        // libass's own automatic pool), three get one thread each.
+        n = main ? MPCLAMP(cpus, 1, 4)
+                 : MPCLAMP(cpus / MPMAX(ctx->planned_workers, 1), 1, 4);
     }
     ass_set_threads(renderer, n);
 #endif
@@ -1413,6 +1418,7 @@ static void workers_start(struct sd *sd)
     want = MPMIN(want, MAX_WORKERS);
     if (want <= 0)
         return;
+    ctx->planned_workers = want;
     ctx->workers = talloc_zero_array(ctx, struct sub_worker, want);
     for (int n = 0; n < want; n++) {
         ctx->workers[n].sd = sd;
