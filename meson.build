@@ -1476,6 +1476,7 @@ features += {'tizen-esplus': tizen_esplus.allowed()}
 if features['tizen-esplus']
     sources += files('audio/out/ao_esplus.c',
                      'video/decode/vd_esplus.c',
+                     'video/decode/vd_mfc.c',
                      'video/out/hwdec/hwdec_esplus.c',
                      'video/out/tizen_esplus.c',
                      'video/out/tizen_dlog_tap.c')
