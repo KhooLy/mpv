@@ -23,6 +23,7 @@ enum {
     PCM_S16LE = 8,
     PCM_S16LE_LEGACY = 9,
     SEEK_TIMEOUT_S = 2,
+    PREPARE_TIMEOUT_S = 8,
 };
 
 typedef struct {
@@ -105,6 +106,7 @@ struct esplus {
     bool seek_pending, seek_restarting;
     double seek_target;
     int64_t seek_deadline;
+    int64_t prepare_deadline;
     int audio_rate, audio_channels;
     bool audio_needs_reopen;
     int submitted[2];
@@ -381,6 +383,7 @@ static void teardown(struct esplus *e)
     e->seek_restarting = e->audio_needs_reopen = false;
     e->seek_target = MP_NOPTS_VALUE;
     e->seek_deadline = 0;
+    e->prepare_deadline = 0;
     atomic_store(&e->seek_at, 0);
     e->configured[0] = e->configured[1] = false;
     atomic_store(&e->ready[0], false);
@@ -589,6 +592,7 @@ static void maybe_prepare(struct esplus *e)
         return;
     }
     e->preparing = true;
+    e->prepare_deadline = mp_time_ns() + MP_TIME_S_TO_NS(PREPARE_TIMEOUT_S);
 }
 
 static bool set_video(struct esplus *e, const struct esplus_video_info *info)
@@ -853,6 +857,8 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
         e->streak[type]++;
         if (r != SUBMIT_FULL && r != 0) {
             MP_ERR(e, "submit_packet(%s) -> %d\n", type ? "video" : "audio", r);
+            if (type == ESPLUS_VIDEO)
+                atomic_store(&e->failed, true);
             res = ESPLUS_ERROR;
         }
     }
@@ -928,10 +934,21 @@ done:
     mp_mutex_unlock(&lock);
 }
 
-bool esplus_check_playback(double *timeout, double *retry_target)
+bool esplus_check_playback(double *timeout, double *retry_target,
+                           bool *started_video)
 {
     mp_mutex_lock(&lock);
     struct esplus *e = session;
+    *started_video = e && e->started && e->configured[ESPLUS_VIDEO];
+    if (e && e->configured[ESPLUS_VIDEO] && !*started_video) {
+        *timeout = MPMIN(*timeout, 0.25);
+        if (e->preparing && atomic_load(&e->prepare_result) == 0 &&
+            mp_time_ns() >= e->prepare_deadline)
+        {
+            MP_ERR(e, "hardware video preparation timed out\n");
+            atomic_store(&e->failed, true);
+        }
+    }
     if (e && e->seek_deadline && !atomic_load(&e->failed)) {
         bool ready = !e->seek_restarting || e->prepared;
         for (int n = 0; n < 2; n++)

@@ -1634,6 +1634,44 @@ static void update_watch_progress(struct MPContext *mpctx)
     }
 }
 
+#if HAVE_TIZEN_ESPLUS
+static bool recover_esplus_video(struct MPContext *mpctx, bool started_video)
+{
+    struct track *track = mpctx->current_track[0][STREAM_VIDEO];
+    if (!track || !track->stream || !mpctx->vo_chain)
+        return false;
+    struct mp_codec_params *codec = track->stream->codec;
+    const char *decoder = codec->decoder;
+    if (!decoder || strcmp(decoder, "esplus") != 0 || codec->esplus_failed)
+        return false;
+
+    double position = started_video ? get_current_time(mpctx) : mpctx->last_seek_pts;
+    const char *name = codec->codec;
+    MP_WARN(mpctx, "Tizen hardware decoding failed for %s; reopening with FFmpeg.\n",
+            name ? name : "video");
+    codec->esplus_failed = true;
+    bool restore_audio = mpctx->ao_chain != NULL;
+    if (restore_audio) {
+        uninit_audio_chain(mpctx);
+        uninit_audio_out(mpctx);
+    }
+    uninit_video_chain(mpctx);
+    reinit_video_chain(mpctx);
+    if (restore_audio)
+        reinit_audio_chain(mpctx);
+    if (!mpctx->vo_chain)
+        return false;
+    if (mpctx->demuxer && mpctx->demuxer->seekable) {
+        if (position == MP_NOPTS_VALUE)
+            position = get_start_time(mpctx, mpctx->play_dir);
+        queue_seek(mpctx, MPSEEK_ABSOLUTE, position, MPSEEK_EXACT, 0);
+        execute_queued_seek(mpctx);
+    }
+    mp_set_timeout(mpctx, 0);
+    return true;
+}
+#endif
+
 void run_playloop(struct MPContext *mpctx)
 {
     error_report_update(mpctx);
@@ -1657,6 +1695,30 @@ void run_playloop(struct MPContext *mpctx)
 
     if (mpctx->lavfi && mp_filter_has_failed(mpctx->lavfi))
         mpctx->stop_play = AT_END_OF_FILE;
+
+#if HAVE_TIZEN_ESPLUS
+    if (!mpctx->stop_play) {
+        double timeout = INFINITY;
+        double retry_target = MP_NOPTS_VALUE;
+        bool started_video = false;
+        if (!esplus_check_playback(&timeout, &retry_target, &started_video)) {
+            if (!recover_esplus_video(mpctx, started_video))
+                mpctx->stop_play = PT_ERROR;
+        } else if (!mpctx->seek.type && retry_target != MP_NOPTS_VALUE) {
+            mp_seek(mpctx, (struct seek_params){
+                .type = MPSEEK_ABSOLUTE,
+                .amount = retry_target,
+                .exact = MPSEEK_EXACT,
+                .flags = MPSEEK_FLAG_ESPLUS_RETRY,
+            });
+            mp_set_timeout(mpctx, 0);
+        } else if (!mpctx->seek.type) {
+            mp_set_timeout(mpctx, timeout);
+        }
+    }
+    if (mpctx->stop_play)
+        return;
+#endif
 
     fill_audio_out_buffers(mpctx);
     write_video(mpctx);
@@ -1692,26 +1754,6 @@ void run_playloop(struct MPContext *mpctx)
     update_core_idle_state(mpctx);
 
     execute_queued_seek(mpctx);
-
-#if HAVE_TIZEN_ESPLUS
-    if (!mpctx->stop_play && !mpctx->seek.type) {
-        double timeout = INFINITY;
-        double retry_target = MP_NOPTS_VALUE;
-        if (!esplus_check_playback(&timeout, &retry_target)) {
-            mpctx->stop_play = PT_ERROR;
-        } else if (retry_target != MP_NOPTS_VALUE) {
-            mp_seek(mpctx, (struct seek_params){
-                .type = MPSEEK_ABSOLUTE,
-                .amount = retry_target,
-                .exact = MPSEEK_EXACT,
-                .flags = MPSEEK_FLAG_ESPLUS_RETRY,
-            });
-            mp_set_timeout(mpctx, 0);
-        } else {
-            mp_set_timeout(mpctx, timeout);
-        }
-    }
-#endif
 
     if (mpctx->stop_play)
         return;

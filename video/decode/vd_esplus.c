@@ -37,13 +37,20 @@ static const struct {
     int mime;
     const char *bsf;
 } codecs[] = {
+    {"h263", 1, NULL},
+    {"h263p", 1, NULL},
     {"h264", 2, "h264_mp4toannexb"},
     {"hevc", 3, "hevc_mp4toannexb"},
+    {"mpeg1video", 4, NULL},
     {"mpeg2video", 5, NULL},
     {"mpeg4", 6, NULL},
     {"vp8", 7, NULL},
     {"vp9", 8, NULL},
+    {"wmv3", 9, NULL},
+    {"vc1", 9, NULL},
     {"av1", 10, NULL},
+    {"mjpeg", 11, NULL},
+    {"vvc", 12, "vvc_mp4toannexb"},
 };
 
 static void wakeup(void *ctx)

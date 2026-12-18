@@ -574,7 +574,16 @@ static bool reinit_decoder(struct priv *p)
 
 #if HAVE_TIZEN_ESPLUS
     if (p->codec->type == STREAM_VIDEO && !list) {
-        p->decoder = vd_esplus.create(p->decf, p->codec, "esplus");
+        p->decoder = vd_mfc.create(p->decf, p->codec, "mfc");
+        if (p->decoder) {
+            p->codec->decoder = talloc_strdup(p->codec, "mfc");
+            p->codec->decoder_desc = talloc_strdup(p->codec, "Tizen MFC hardware decoder");
+            MP_VERBOSE(p, "Selected decoder: mfc\n");
+            update_cached_values(p);
+            return true;
+        }
+        if (!p->decoder && !p->codec->esplus_failed)
+            p->decoder = vd_esplus.create(p->decf, p->codec, "esplus");
         if (p->decoder) {
             p->codec->decoder = talloc_strdup(p->codec, "esplus");
             p->codec->decoder_desc = talloc_strdup(p->codec, "Tizen hardware video plane");
