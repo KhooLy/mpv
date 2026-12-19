@@ -491,8 +491,15 @@ void reselect_demux_stream(struct MPContext *mpctx, struct track *track,
     double pts = get_current_time(mpctx);
     if (pts != MP_NOPTS_VALUE) {
         pts += get_track_seek_offset(mpctx, track);
-        if (track->type == STREAM_SUB)
-            pts -= 10.0;
+        if (track->type == STREAM_SUB) {
+            // How far back to read a newly picked subtitle track (default 10 s),
+            // for lines already on screen. The demuxer drops what it read ahead
+            // and reads again from there, so a long look-back stalls playback
+            // while a network stream downloads it again (MPV_SUB_SWITCH_LOOKBACK).
+            const char *back = getenv("MPV_SUB_SWITCH_LOOKBACK");
+            double lookback = back ? atof(back) : 10.0;
+            pts -= lookback >= 0 && lookback <= 60 ? lookback : 10.0;
+        }
     }
     if (refresh_only) {
         demuxer_refresh_track(track->demuxer, track->stream, pts);
