@@ -1597,6 +1597,42 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
     return res;
 }
 
+// Every 2 s (and the Nuvio engine every 10 s), also on frames the render-ahead
+// workers drew, so the counts cover all frames.
+static void log_stats(struct sd *sd, double rs)
+{
+    struct sd_ass_priv *ctx = sd->priv;
+    int64_t now = mp_time_ns();
+    if (now - ctx->stat_time > 2000000000LL) {
+        if (ctx->stat_time)
+            MP_INFO(sd, "subtitle stats: %d on time, %d late, %d held, %d drawn now "
+                    "(slowest %.0f ms) | sync %.1f ms, async %.1f ms, %d threads, scale %.2f\n",
+                    ctx->stat_exact, ctx->stat_late, ctx->stat_held, ctx->stat_misses,
+                    ctx->stat_sync_max * 1000, ctx->sync_ema * 1000,
+                    ctx->async_ema * 1000, ctx->num_workers, rs);
+        ctx->stat_hits = ctx->stat_misses = 0;
+        ctx->stat_exact = ctx->stat_late = ctx->stat_held = 0;
+        ctx->stat_sync_max = 0;
+        ctx->stat_time = now;
+    }
+#ifdef HAVE_NV_ENGINE
+    if (ctx->nv_cache && now - ctx->nv_stat_time > 10000000000LL) {
+        struct nv_stats st;
+        nv_rigid_cache_take_stats(ctx->nv_cache, &st);
+        if (ctx->nv_stat_time && st.frames)
+            MP_INFO(sd, "nv engine 10s: %ld frames | lines %.1f/frame, libass got %.1f | "
+                       "signs from cache %ld, stored %ld, refused %ld | libass %.1f ms/frame, "
+                       "engine %.1f ms/frame | sign cache %.1f MB (peak %.1f) in %d\n",
+                       st.frames, (double)st.lines / st.frames,
+                       (double)st.snapshot / st.frames, st.sign_hits, st.sign_stored,
+                       st.sign_refused, st.libass_ms / st.frames, st.total_ms / st.frames,
+                       st.cache_bytes / 1048576.0, st.cache_peak / 1048576.0,
+                       st.cache_entries);
+        ctx->nv_stat_time = now;
+    }
+#endif
+}
+
 static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
                                        int format, double pts)
 {
@@ -1710,6 +1746,7 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
         if (hit) {
             if (r && !converted)
                 mangle_colors(sd, r);
+            log_stats(sd, rs);
             return r;
         }
     }
@@ -1789,35 +1826,7 @@ done:
     if (!converted && res)
         mangle_colors(sd, res);
 
-    int64_t now = mp_time_ns();
-    if (now - ctx->stat_time > 2000000000LL) {
-        if (ctx->stat_time)
-            MP_INFO(sd, "subtitle stats: %d on time, %d late, %d held, %d drawn now "
-                    "(slowest %.0f ms) | sync %.1f ms, async %.1f ms, %d threads, scale %.2f\n",
-                    ctx->stat_exact, ctx->stat_late, ctx->stat_held, ctx->stat_misses,
-                    ctx->stat_sync_max * 1000, ctx->sync_ema * 1000,
-                    ctx->async_ema * 1000, ctx->num_workers, rs);
-        ctx->stat_hits = ctx->stat_misses = 0;
-        ctx->stat_exact = ctx->stat_late = ctx->stat_held = 0;
-        ctx->stat_sync_max = 0;
-        ctx->stat_time = now;
-    }
-#ifdef HAVE_NV_ENGINE
-    if (ctx->nv_cache && now - ctx->nv_stat_time > 10000000000LL) {
-        struct nv_stats st;
-        nv_rigid_cache_take_stats(ctx->nv_cache, &st);
-        if (ctx->nv_stat_time && st.frames)
-            MP_INFO(sd, "nv engine 10s: %ld frames | lines %.1f/frame, libass got %.1f | "
-                       "signs from cache %ld, stored %ld, refused %ld | libass %.1f ms/frame, "
-                       "engine %.1f ms/frame | sign cache %.1f MB (peak %.1f) in %d\n",
-                       st.frames, (double)st.lines / st.frames,
-                       (double)st.snapshot / st.frames, st.sign_hits, st.sign_stored,
-                       st.sign_refused, st.libass_ms / st.frames, st.total_ms / st.frames,
-                       st.cache_bytes / 1048576.0, st.cache_peak / 1048576.0,
-                       st.cache_entries);
-        ctx->nv_stat_time = now;
-    }
-#endif
+    log_stats(sd, rs);
 
     return res;
 }
