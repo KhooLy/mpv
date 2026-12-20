@@ -422,10 +422,12 @@ static void upscale_parts(struct sub_bitmaps *bm, double s)
         return;
     for (int n = 0; n < bm->num_parts; n++) {
         struct sub_bitmap *b = &bm->parts[n];
+        // dw/dh, not w/h: the Nuvio split's soft parts are already drawn
+        // NV_SPLIT_K times their bitmap size.
         int x0 = floor(b->x / s);
         int y0 = floor(b->y / s);
-        int x1 = ceil((b->x + b->w) / s);
-        int y1 = ceil((b->y + b->h) / s);
+        int x1 = ceil((b->x + b->dw) / s);
+        int y1 = ceil((b->y + b->dh) / s);
         b->x = x0;
         b->y = y0;
         b->dw = x1 - x0;

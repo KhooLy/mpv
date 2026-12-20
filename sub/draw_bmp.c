@@ -322,12 +322,51 @@ static void draw_ass_rgba(uint8_t *dst, ptrdiff_t dst_stride,
     }
 }
 
+// A libass part drawn at another size than its bitmap (dw/dh != w/h; the
+// Nuvio split render's soft pass, or a lowered sub-ass-render-scale): scale
+// the coverage bilinearly with edge clamping, as the GPU OSD samples it.
+static void render_ass_scaled(struct mp_draw_sub_cache *p, struct sub_bitmap *s)
+{
+    int x0 = MPMAX(s->x, 0), y0 = MPMAX(s->y, 0);
+    int x1 = MPMIN(s->x + s->dw, p->w), y1 = MPMIN(s->y + s->dh, p->h);
+    if (x1 <= x0 || y1 <= y0 || s->w < 1 || s->h < 1)
+        return;
+    int w = x1 - x0, h = y1 - y0;
+    uint8_t *tmp = talloc_size(NULL, (size_t)w * h);
+    double fx = s->w / (double)s->dw, fy = s->h / (double)s->dh;
+    for (int y = 0; y < h; y++) {
+        double sy = (y + y0 - s->y + 0.5) * fy - 0.5;
+        int iy = floor(sy);
+        double ty = sy - iy;
+        const uint8_t *r0 = (uint8_t *)s->bitmap + s->stride * MPCLAMP(iy, 0, s->h - 1);
+        const uint8_t *r1 = (uint8_t *)s->bitmap + s->stride * MPCLAMP(iy + 1, 0, s->h - 1);
+        for (int x = 0; x < w; x++) {
+            double sx = (x + x0 - s->x + 0.5) * fx - 0.5;
+            int ix = floor(sx);
+            double tx = sx - ix;
+            int c0 = MPCLAMP(ix, 0, s->w - 1), c1 = MPCLAMP(ix + 1, 0, s->w - 1);
+            double v = (r0[c0] * (1 - tx) + r0[c1] * tx) * (1 - ty) +
+                       (r1[c0] * (1 - tx) + r1[c1] * tx) * ty;
+            tmp[y * w + x] = MPCLAMP(lrint(v), 0, 255);
+        }
+    }
+    draw_ass_rgba(mp_image_pixel_ptr(p->rgba_overlay, 0, x0, y0),
+                  p->rgba_overlay->stride[0], tmp, w, w, h, s->libass.color);
+    talloc_free(tmp);
+    mark_rect(p, x0, y0, x1, y1);
+}
+
 static void render_ass(struct mp_draw_sub_cache *p, struct sub_bitmaps *sb)
 {
     mp_assert(sb->format == SUBBITMAP_LIBASS);
 
     for (int i = 0; i < sb->num_parts; i++) {
         struct sub_bitmap *s = &sb->parts[i];
+
+        if (s->dw != s->w || s->dh != s->h) {
+            render_ass_scaled(p, s);
+            continue;
+        }
 
         draw_ass_rgba(mp_image_pixel_ptr(p->rgba_overlay, 0, s->x, s->y),
                       p->rgba_overlay->stride[0], s->bitmap, s->stride,
