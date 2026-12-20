@@ -293,6 +293,7 @@ void reset_playback_state(struct MPContext *mpctx)
     mpctx->ab_loop_clip = true;
     mpctx->restart_complete = false;
     end_rebuffer(mpctx);
+    mpctx->restart_lead_since = -1;
     mpctx->paused_for_cache = false;
     mpctx->cache_buffer = 100;
     mpctx->cache_update_pts = MP_NOPTS_VALUE;
@@ -1376,6 +1377,34 @@ static void handle_playback_restart(struct MPContext *mpctx)
     if (mpctx->audio_status < STATUS_READY ||
         mpctx->video_status < STATUS_READY)
         return;
+
+    // Fluxa (Tizen): before playback starts after a seek or at the start,
+    // let the decoder queue MPV_RESTART_LEAD decoded frames (waiting 1 s at
+    // most), so a busy stretch decoded on the CPU does not drop the first
+    // second while the decoder has no lead.
+    if (mpctx->video_status == STATUS_READY && mpctx->vo_chain &&
+        mpctx->vo_chain->track && mpctx->vo_chain->track->dec)
+    {
+        const char *env = getenv("MPV_RESTART_LEAD");
+        int lead = env ? atoi(env) : 0;
+        struct mp_decoder_wrapper *dec = mpctx->vo_chain->track->dec;
+        int queued = lead > 0 ? mp_decoder_wrapper_get_queued_frames(dec) : -1;
+        if (queued >= 0) {
+            double now = mp_time_sec();
+            if (mpctx->restart_lead_since < 0)
+                mpctx->restart_lead_since = now;
+            double waited = now - mpctx->restart_lead_since;
+            if (queued < lead && waited < 1.0 &&
+                !mp_decoder_wrapper_queue_full(dec))
+            {
+                mp_set_timeout(mpctx, 0.005);
+                return;
+            }
+            MP_INFO(mpctx, "restart lead: %d decoded frames after %.0f ms\n",
+                    queued, waited * 1000);
+            mpctx->restart_lead_since = -1;
+        }
+    }
 
     handle_update_cache(mpctx);
 

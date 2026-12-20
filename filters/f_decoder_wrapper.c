@@ -746,6 +746,22 @@ int mp_decoder_wrapper_get_frames_dropped(struct mp_decoder_wrapper *d)
     return res;
 }
 
+// Decoded frames waiting in the output queue (vd-queue), or -1 without one.
+int mp_decoder_wrapper_get_queued_frames(struct mp_decoder_wrapper *d)
+{
+    struct priv *p = d->f->priv;
+    if (!p->queue)
+        return -1;
+    return mp_async_queue_get_frames(p->queue);
+}
+
+// Whether the output queue is full (vd-queue), so waiting gains nothing.
+bool mp_decoder_wrapper_queue_full(struct mp_decoder_wrapper *d)
+{
+    struct priv *p = d->f->priv;
+    return p->queue && mp_async_queue_is_full(p->queue);
+}
+
 double mp_decoder_wrapper_get_container_fps(struct mp_decoder_wrapper *d)
 {
     struct priv *p = d->f->priv;

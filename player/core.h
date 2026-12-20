@@ -356,6 +356,8 @@ typedef struct MPContext {
 
     enum playback_status video_status, audio_status;
     bool restart_complete;
+    // When the decoder started building its lead after a seek (Fluxa).
+    double restart_lead_since;
     int play_dir;
     // Factors to multiply with opts->playback_speed to get the total audio or
     // video speed (usually 1.0, but can be set to by the sync code).
