@@ -21,6 +21,7 @@
  */
 
 #include <dlfcn.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -127,29 +128,46 @@ bool tbm_dr_enabled(void)
     return env && strcmp(env, "1") == 0;
 }
 
-struct tbm_dr *tbm_dr_alloc(void *ta_parent, struct mp_log *log, size_t size)
+struct tbm_dr *tbm_dr_alloc(void *ta_parent, struct mp_log *log,
+                            int row_texels, int rows)
 {
     if (!load(log))
         return NULL;
-    // 1024 texels a row; the surface's own stride decides the real row size.
-    int row_texels = 1024;
-    int rows = (size + row_texels * 4 - 1) / (row_texels * 4) + 1;
-    TRACE("alloc %zu bytes: %dx%d\n", size, row_texels, rows);
-    void *surface = fn.create(row_texels, rows, TBM_FORMAT_ARGB8888);
-    TRACE("surface %p\n", surface);
-    if (!surface) {
-        mp_warn(log, "tbm zero-copy: surface %dx%d not created\n", row_texels, rows);
+    if (row_texels <= 0 || rows <= 0)
         return NULL;
-    }
+    // The texture is row_texels wide, so the bytes after them in a padded
+    // row are out of its reach: if the surface pads its rows, ask again for
+    // a surface as wide as its stride.
+    void *surface;
     tbm_info info;
-    memset(&info, 0xA5, sizeof(info));
-    if (fn.map(surface, 3, &info) || !info.planes[0].ptr ||
-        (info.planes[0].stride & 3) ||
-        (size_t)info.planes[0].stride * rows < size)
-    {
-        mp_warn(log, "tbm zero-copy: map failed\n");
+    for (int attempt = 0; ; attempt++) {
+        TRACE("alloc %dx%d\n", row_texels, rows);
+        surface = fn.create(row_texels, rows, TBM_FORMAT_ARGB8888);
+        TRACE("surface %p\n", surface);
+        if (!surface) {
+            mp_warn(log, "tbm zero-copy: surface %dx%d not created\n", row_texels, rows);
+            return NULL;
+        }
+        memset(&info, 0xA5, sizeof(info));
+        if (fn.map(surface, 3, &info) || !info.planes[0].ptr ||
+            (info.planes[0].stride & 3) ||
+            info.planes[0].stride < (uint32_t)row_texels * 4 ||
+            info.planes[0].stride / 4 > INT_MAX)
+        {
+            mp_warn(log, "tbm zero-copy: map failed\n");
+            fn.destroy(surface);
+            return NULL;
+        }
+        if (info.planes[0].stride == (uint32_t)row_texels * 4)
+            break;
+        TRACE("stride %u for %d texels\n", info.planes[0].stride, row_texels);
+        fn.unmap(surface);
         fn.destroy(surface);
-        return NULL;
+        if (attempt) {
+            mp_warn(log, "tbm zero-copy: surface rows padded\n");
+            return NULL;
+        }
+        row_texels = info.planes[0].stride / 4;
     }
     TRACE("mapped at %p stride %u; the library wrote %d bytes of info (header: %d)\n",
           (void *)info.planes[0].ptr, info.planes[0].stride, info_written(&info),

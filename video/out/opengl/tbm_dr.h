@@ -24,7 +24,11 @@ struct tbm_dr {
 };
 
 bool tbm_dr_enabled(void);
-struct tbm_dr *tbm_dr_alloc(void *ta_parent, struct mp_log *log, size_t size);
+// A surface of rows x row_texels RGBA8 texels whose stride is exactly
+// row_texels * 4 (if the first one pads its rows, a wider one: row_texels
+// then holds the real width).
+struct tbm_dr *tbm_dr_alloc(void *ta_parent, struct mp_log *log,
+                            int row_texels, int rows);
 // Makes the CPU's writes visible to the GPU (after decoding finished).
 bool tbm_dr_flush(struct tbm_dr *dr, struct mp_log *log);
 // Puts a GPU fence after the drawing just issued that read this buffer (GL

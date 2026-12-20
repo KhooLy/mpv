@@ -106,6 +106,7 @@ struct image {
     bool bytes16; // 16 bit samples as low/high bytes in an rg8 texture
     bool linear16; // bytes16 read linearly from a packed buffer (tbm_dr)
     int lin_off, lin_stride, lin_row;
+    bool exact; // bytes16 read 1:1 by the pass (see image_reads_1to1)
 };
 
 // A named image, for user scripting purposes
@@ -1534,6 +1535,97 @@ static const char *get_tex_swizzle(struct image *img)
     return img->tex->params.format->ordered ? "rgba" : "bgra";
 }
 
+// Tizen zero-copy (linear16): where a plane's rows sit in the RGBA8 texture.
+// Aligned: every m-th plane row (m a power of two) starts a texture row and
+// the rows between follow it at fixed columns, so sample (x, y) is in texel
+// (x / 2 + (y % m) * stride / 4, base + y / m), with no carry from one part
+// into the other. gl_video_get_image() lays the planes out so.
+struct lin16_layout {
+    int base;   // texture row of the plane's first row
+    int mask;   // m - 1
+    int shift;  // log2(m)
+    int cols;   // texels per plane row (stride / 4)
+};
+
+static bool lin16_aligned(const struct image *img, struct lin16_layout *out)
+{
+    int rb = img->lin_row * 4; // bytes per texture row
+    int s = img->lin_stride;
+    if (rb <= 0 || s <= 0 || s % 4 || rb % s || img->lin_off % rb)
+        return false;
+    int m = rb / s, shift = 0;
+    while ((1 << shift) < m)
+        shift++;
+    if ((1 << shift) != m)
+        return false;
+    *out = (struct lin16_layout){
+        .base = img->lin_off / rb,
+        .mask = m - 1,
+        .shift = shift,
+        .cols = s / 4,
+    };
+    return true;
+}
+
+// Sets the float var (declared by the caller) to the 16 bit sample of a
+// linear16 image at ivec2 q (already clamped to the plane).
+static void fetch_bytes16(struct gl_video *p, const struct image *img, int id,
+                          const struct lin16_layout *lay, const char *var,
+                          const char *q)
+{
+    const double k0 = 255.0 / 65535.0, k1 = 65280.0 / 65535.0;
+    // Tizen zero-copy: the plane is the decoder's own buffer, two samples per
+    // RGBA8 texel (bytes b, g = first; r, a = second). Byte offsets reach
+    // millions: highp, or a 16 bit mediump int (Mali) wraps and reads the
+    // wrong bytes.
+    if (lay) {
+        if (lay->mask) {
+            GLSLF("{ highp vec4 tx = texelFetch(texture%d, ivec2((%s.x >> 1) + "
+                  "(%s.y & %d) * %d, %d + (%s.y >> %d)), 0);\n",
+                  id, q, q, lay->mask, lay->cols, lay->base, q, lay->shift);
+        } else {
+            GLSLF("{ highp vec4 tx = texelFetch(texture%d, ivec2(%s.x >> 1, "
+                  "%d + %s.y), 0);\n", id, q, lay->base, q);
+        }
+        GLSLF("%s = dot((%s.x & 1) == 0 ? tx.bg : tx.ra, vec2(%f, %f)); }\n",
+              var, q, k0, k1);
+        return;
+    }
+    GLSLF("{ highp int o = %d + %s.y * %d + %s.x * 2; highp int ti = o >> 2;\n",
+          img->lin_off, q, img->lin_stride, q);
+    int row = img->lin_row, shift = 0;
+    while ((1 << shift) < row)
+        shift++;
+    if ((1 << shift) == row) {
+        GLSLF("highp vec4 tx = texelFetch(texture%d, ivec2(ti & %d, ti >> %d), 0);\n",
+              id, row - 1, shift);
+    } else {
+        GLSLF("highp vec4 tx = texelFetch(texture%d, ivec2(ti %% %d, ti / %d), 0);\n",
+              id, row, row);
+    }
+    GLSLF("%s = dot((o & 2) == 0 ? tx.bg : tx.ra, vec2(%f, %f)); }\n",
+          var, k0, k1);
+}
+
+// Whether a pass drawing w x h pixels reads img 1:1: the center of every
+// output pixel lands on the center of one sample (the transform only flips,
+// turns by 90 degrees and moves by whole samples).
+static bool image_reads_1to1(struct image img, int w, int h)
+{
+    if (!img.tex || img.w != w || img.h != h)
+        return false;
+    for (int i = 0; i < 2; i++) {
+        if (img.transform.t[i] != roundf(img.transform.t[i]))
+            return false;
+        for (int j = 0; j < 2; j++) {
+            float m = img.transform.m[i][j];
+            if (m != 0 && m != 1 && m != -1)
+                return false;
+        }
+    }
+    return true;
+}
+
 // Copy a texture to the vec4 color, while increasing offset. Also applies
 // the texture multiplier to the sampled color
 static void copy_image(struct gl_video *p, unsigned int *offset, struct image img)
@@ -1565,46 +1657,73 @@ static void copy_image(struct gl_video *p, unsigned int *offset, struct image im
         // breaks the high byte where values cross a multiple of 256, so fetch
         // the four texels exactly and blend the rebuilt values here.
         mp_assert(count == 1);
+        struct lin16_layout lay;
+        bool aligned = img.linear16 && lin16_aligned(&img, &lay);
         GLSLF("{\n");
         if (img.linear16)
             GLSLF("highp vec2 bsz = texture_size%d;\n", id);
         else
             GLSLF("highp vec2 bsz = vec2(textureSize(texture%d, 0));\n", id);
+        if (img.exact && img.linear16) {
+            // Read 1:1: the pixel center is the sample's center, so the
+            // sample itself, no taps to blend. (Only for zero-copy: with
+            // RG8 textures, mediump rounding of the fetch makes this differ
+            // from the 4 taps in the last bits, so they stay as they were.)
+            GLSL(highp ivec2 bmax = ivec2(bsz) - ivec2(1);)
+            GLSLF("highp ivec2 bi = clamp(ivec2(texcoord%d * bsz), ivec2(0), bmax);\n",
+                  id);
+            GLSL(highp float b00;)
+            fetch_bytes16(p, &img, id, aligned ? &lay : NULL, "b00", "bi");
+            GLSLF("color.%s = %f * b00;\n", dst, img.multiplier);
+            GLSLF("}\n");
+            *offset += count;
+            return;
+        }
         GLSLF("highp vec2 bp = texcoord%d * bsz - vec2(0.5);\n", id);
         GLSL(highp vec2 bfl = floor(bp);)
         GLSL(highp vec2 bf = bp - bfl;)
         GLSL(highp ivec2 bi = ivec2(bfl);)
         GLSL(highp ivec2 bmax = ivec2(bsz) - ivec2(1);)
         const char *taps[4] = {"b00", "b10", "b01", "b11"};
-        for (int t = 0; t < 4; t++) {
-            if (img.linear16) {
-                // Tizen zero-copy: the plane is the decoder's own buffer, two
-                // samples per RGBA8 texel (bytes b, g = first; r, a = second).
+        if (aligned) {
+            // The texel column (and which half) of each sample column, the
+            // texel row (and column offset) of each sample row, once.
+            GLSL(highp ivec2 q0 = clamp(bi, ivec2(0), bmax);)
+            GLSL(highp ivec2 q1 = clamp(bi + ivec2(1), ivec2(0), bmax);)
+            GLSL(highp ivec2 qx = ivec2(q0.x, q1.x);)
+            GLSL(highp ivec2 cx = qx >> 1;)
+            GLSL(bvec2 lo = equal(qx & 1, ivec2(0));)
+            for (int r = 0; r < 2; r++) {
+                if (lay.mask) {
+                    GLSLF("highp ivec2 r%d = ivec2((q%d.y & %d) * %d, %d + (q%d.y >> %d));\n",
+                          r, r, lay.mask, lay.cols, lay.base, r, lay.shift);
+                } else {
+                    GLSLF("highp ivec2 r%d = ivec2(0, %d + q%d.y);\n", r, lay.base, r);
+                }
+            }
+            for (int t = 0; t < 4; t++) {
+                char c = "xy"[t & 1];
+                GLSLF("highp float %s; { highp vec4 tx = texelFetch(texture%d, "
+                      "ivec2(cx.%c + r%d.x, r%d.y), 0);\n",
+                      taps[t], id, c, t >> 1, t >> 1);
+                GLSLF("%s = dot(lo.%c ? tx.bg : tx.ra, vec2(%f, %f)); }\n",
+                      taps[t], c, 255.0 / 65535.0, 65280.0 / 65535.0);
+            }
+        } else if (img.linear16) {
+            for (int t = 0; t < 4; t++) {
                 GLSLF("highp float %s;\n", taps[t]);
-                // Byte offsets reach millions: highp, or a 16 bit mediump int
-                // (Mali) wraps and reads the wrong bytes.
                 GLSLF("{ highp ivec2 q = clamp(bi + ivec2(%d, %d), ivec2(0), bmax);\n",
                       t & 1, t >> 1);
-                GLSLF("highp int o = %d + q.y * %d + q.x * 2; highp int ti = o >> 2;\n",
-                      img.lin_off, img.lin_stride);
-                int row = img.lin_row, shift = 0;
-                while ((1 << shift) < row)
-                    shift++;
-                if ((1 << shift) == row) {
-                    GLSLF("highp vec4 tx = texelFetch(texture%d, ivec2(ti & %d, ti >> %d), 0);\n",
-                          id, row - 1, shift);
-                } else {
-                    GLSLF("highp vec4 tx = texelFetch(texture%d, ivec2(ti %% %d, ti / %d), 0);\n",
-                          id, row, row);
-                }
-                GLSLF("%s = dot((o & 2) == 0 ? tx.bg : tx.ra, vec2(%f, %f)); }\n",
-                      taps[t], 255.0 / 65535.0, 65280.0 / 65535.0);
-                continue;
+                fetch_bytes16(p, &img, id, NULL, taps[t], "q");
+                GLSLF("}\n");
             }
-            GLSLF("highp float %s = dot(texelFetch(texture%d, clamp(bi + "
-                  "ivec2(%d, %d), ivec2(0), bmax), 0).rg, vec2(%f, %f));\n",
-                  taps[t], id, t & 1, t >> 1, 255.0 / 65535.0,
-                  65280.0 / 65535.0);
+        } else {
+            for (int t = 0; t < 4; t++) {
+                GLSLF("highp float %s = dot(texelFetch(texture%d, clamp(bi + "
+                      "ivec2(%d, %d), ivec2(0), bmax), 0).rg, vec2(%f, %f));\n",
+                      taps[t], id, t & 1, t >> 1, 255.0 / 65535.0,
+                      65280.0 / 65535.0);
+            }
         }
         GLSLF("color.%s = %f * mix(mix(b00, b10, bf.x), mix(b01, b11, bf.x), "
               "bf.y);\n", dst, img.multiplier);
@@ -2547,6 +2666,7 @@ static void pass_read_video(struct gl_video *p)
     for (int n = 0; n < 4; n++) {
         if (img[n].tex && img[n].bytes16 && !bytes_direct) {
             GLSLF("// byte pair fix for plane %d\n", n);
+            img[n].exact = image_reads_1to1(img[n], img[n].w, img[n].h);
             copy_image(p, &(int){0}, img[n]);
             pass_describe(p, "byte pair fix");
             finish_pass_tex(p, &p->integer_tex[n], img[n].w, img[n].h);
@@ -2725,8 +2845,13 @@ static void pass_read_video(struct gl_video *p)
     pass_describe(p, "combining planes");
     int coord = 0;
     for (int i = 0; i < 4; i++) {
-        if (img[i].type != PLANE_NONE)
-            copy_image(p, &coord, img[i]);
+        if (img[i].type == PLANE_NONE)
+            continue;
+        // This pass draws texture_w x texture_h (finished by the next hook
+        // point or the main scaler): luma (every plane of 4:4:4) is read
+        // 1:1, subsampled chroma is scaled up.
+        img[i].exact = image_reads_1to1(img[i], p->texture_w, p->texture_h);
+        copy_image(p, &coord, img[i]);
     }
     p->components = coord;
 }
@@ -4764,6 +4889,64 @@ static void gl_video_dr_free_buffer(void *opaque, uint8_t *data)
     MP_ASSERT_UNREACHABLE();
 }
 
+#if HAVE_TIZEN_ESPLUS
+// Tizen zero-copy buffer layout for texture rows of row_bytes: each plane's
+// stride is row_bytes divided by a power of two m (1 for luma, 2 for 4:2:0
+// chroma), at least the plane's row and a multiple of align, and each plane
+// starts on a texture row. copy_image() then finds a sample's texel with
+// shifts and masks (see lin16_aligned). Plane sizes as in mp_image_layout().
+// Returns the texture rows used, or -1 if row_bytes does not work.
+static int zc_layout(int imgfmt, int w, int h, int align, int row_bytes,
+                     int stride[MP_MAX_PLANES], int offset[MP_MAX_PLANES])
+{
+    struct mp_imgfmt_desc desc = mp_imgfmt_get_desc(imgfmt);
+    if (row_bytes <= 0 || row_bytes % align || desc.num_planes < 1)
+        return -1;
+    w = MP_ALIGN_UP(w, desc.align_x);
+    h = MP_ALIGN_UP(h, desc.align_y);
+    int64_t rows = 0;
+    for (int n = 0; n < MP_MAX_PLANES; n++) {
+        stride[n] = 0;
+        offset[n] = -1;
+        if (n >= desc.num_planes)
+            continue;
+        int alloc_w = mp_chroma_div_up(w, desc.xs[n]);
+        int alloc_h = MP_ALIGN_UP(h, 32) >> desc.ys[n];
+        int line = (alloc_w * desc.bpp[n] + 7) / 8;
+        int s = row_bytes, m = 1;
+        while (s % 2 == 0 && s / 2 >= line && (s / 2) % align == 0) {
+            s /= 2;
+            m *= 2;
+        }
+        if (s < line)
+            return -1;
+        if (rows * row_bytes > INT_MAX)
+            return -1;
+        stride[n] = s;
+        offset[n] = rows * row_bytes;
+        rows += (alloc_h + m - 1) / m;
+    }
+    return rows * row_bytes > INT_MAX ? -1 : rows;
+}
+
+// Texture row size for zc_layout(): the widest plane row, chroma counted at
+// luma width, so that 4:2:0 chroma rows fit two to a texture row.
+static int zc_row_bytes(int imgfmt, int w, int h, int align)
+{
+    struct mp_imgfmt_desc desc = mp_imgfmt_get_desc(imgfmt);
+    w = MP_ALIGN_UP(w, desc.align_x);
+    int row = 0;
+    for (int n = 0; n < desc.num_planes; n++) {
+        int line = (mp_chroma_div_up(w, desc.xs[n]) * desc.bpp[n] + 7) / 8;
+        int64_t r = (int64_t)MP_ALIGN_NPOT(line, align) << desc.xs[n];
+        if (r > INT_MAX / 2)
+            return -1;
+        row = MPMAX(row, (int)r);
+    }
+    return row;
+}
+#endif
+
 struct mp_image *gl_video_get_image(struct gl_video *p, int imgfmt, int w, int h,
                                     int stride_align, int flags)
 {
@@ -4778,17 +4961,45 @@ struct mp_image *gl_video_get_image(struct gl_video *p, int imgfmt, int w, int h
         // so the pool reuses them instead of growing (also while paused).
         gc_pending_dr_fences(p, false);
         int zsize = mp_image_get_alloc_size(imgfmt, w, h, stride_align);
-        fprintf(stderr, "tbm-dr: get_image %dx%d align %d size %d\n", w, h, stride_align, zsize);
-        struct tbm_dr *zc = zsize > 0 ? tbm_dr_alloc(p, p->log, zsize + stride_align) : NULL;
+        int zalign = mp_lcm(stride_align, 4);
+        int zstride[MP_MAX_PLANES], zoff[MP_MAX_PLANES];
+        int zrow = zc_row_bytes(imgfmt, w, h, zalign);
+        int zrows = zrow > 0 ? zc_layout(imgfmt, w, h, zalign, zrow, zstride, zoff) : -1;
+        // Unaligned fallback: the old 1024 texel rows, planes packed.
+        if (zrows < 0) {
+            zrow = 4096;
+            zrows = zsize > 0 ? (zsize + stride_align + zrow - 1) / zrow : -1;
+        }
+        fprintf(stderr, "tbm-dr: get_image %dx%d align %d size %d, rows of %d bytes\n",
+                w, h, stride_align, zsize, zrow);
+        // One spare row, as before (room to align the start).
+        struct tbm_dr *zc = zsize > 0 && zrows > 0 ?
+            tbm_dr_alloc(p, p->log, zrow / 4, zrows + 1) : NULL;
         if (zc) {
+            // The surface's own stride sets the real row size: lay the
+            // planes out for it, or pack them as before (the shader handles
+            // both, see lin16_aligned).
+            int used = zc_layout(imgfmt, w, h, zalign, zc->row_texels * 4,
+                                 zstride, zoff);
+            bool aligned = (uintptr_t)zc->data % zalign == 0 && used >= 0 &&
+                           used < zc->rows;
+            size_t bsize = aligned ? zc->size : (size_t)zsize + stride_align;
             // Import it now (this is the GL thread), not when first shown.
             tbm_dr_texture(zc, p->ra, p->log);
             MP_TARRAY_GROW(p, p->dr_buffers, p->num_dr_buffers);
             p->dr_buffers[p->num_dr_buffers++] = (struct dr_buffer){ .tbm = zc };
-            struct mp_image *res = mp_image_from_buffer(imgfmt, w, h, stride_align,
-                                                        zc->data, zsize + stride_align,
-                                                        p, gl_video_dr_free_buffer);
-            fprintf(stderr, "tbm-dr: image %p\n", (void *)res);
+            struct mp_image *res = bsize <= zc->size && bsize <= INT_MAX ?
+                mp_image_from_buffer(imgfmt, w, h, stride_align, zc->data, bsize,
+                                     p, gl_video_dr_free_buffer) : NULL;
+            if (res && aligned) {
+                for (int n = 0; n < MP_MAX_PLANES; n++) {
+                    res->planes[n] = zoff[n] >= 0 ? zc->data + zoff[n] : NULL;
+                    res->stride[n] = zstride[n];
+                }
+            }
+            fprintf(stderr, "tbm-dr: image %p, %s layout, strides %d %d\n",
+                    (void *)res, aligned ? "row aligned" : "packed",
+                    res ? res->stride[0] : 0, res ? res->stride[1] : 0);
             if (!res)
                 gl_video_dr_free_buffer(p, zc->data);
             return res;
