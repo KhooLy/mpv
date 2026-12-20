@@ -1047,3 +1047,15 @@ double esplus_time(struct esplus *e)
     mp_mutex_unlock(&lock);
     return t;
 }
+
+double esplus_time_nowait(struct esplus *e)
+{
+    double t = MP_NOPTS_VALUE;
+    if (mp_mutex_trylock(&lock))
+        return t;
+    uint64_t ms;
+    if (e->h && e->started && !bad(fn.get_playing_time(e->h, &ms)))
+        t = ms / 1e3;
+    mp_mutex_unlock(&lock);
+    return t;
+}

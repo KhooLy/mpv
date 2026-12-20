@@ -47,6 +47,7 @@
 #if HAVE_TIZEN_ESPLUS
 #include <stdio.h>
 #include "video/out/opengl/tbm_dr.h"
+#include "video/out/tizen_esplus.h"
 #endif
 
 // must be sorted, and terminated with 0
@@ -205,6 +206,10 @@ struct gl_video {
     int zc_check;          // MPV_TBM_CHECK=1: -1 unknown, 0 off, 1 on
     int64_t zc_stat_time;
     int zc_pics, zc_read, zc_read_bad, zc_texels_bad, zc_changed;
+    // Subtitles over Samsung's video plane (esplus_sub_pts).
+    bool esplus_lead_read, esplus_lead_on;
+    int esplus_lead_ms;     // MPV_ESPLUS_SUB_LEAD
+    int64_t esplus_log_at;
 
     bool using_dr_path;
 
@@ -3861,6 +3866,71 @@ static void gl_video_interpolate_frame(struct gl_video *p, struct vo_frame *t,
     p->frames_drawn += 1;
 }
 
+#if HAVE_TIZEN_ESPLUS
+// Subtitles drawn over Samsung's video plane (hwdec esplus). The plane shows
+// a frame when the TV's clock reaches its pts, plus the TV's own picture
+// processing (the TV holds the audio back for it: "Set AudioDelayInformation
+// v_res [1920 x 1080]" only when it has video). What mpv draws reaches the
+// panel later, through Fluxa's frame, the compositor and the graphics plane,
+// and vo.c draws each frame ahead of its time (video-timing-offset, at most
+// one frame: 42 ms at 24 fps, 17 ms at 60 fps). Hi10P never sees this: its
+// video goes the same way as its subtitles.
+// MPV_ESPLUS_SUB_LEAD=ms: how much later the graphics plane shows a picture
+// than the video plane shows the frame due at the clock. The subtitles drawn
+// now are then those of the frame on the video plane when they appear, on the
+// frame grid (signs that move frame by frame stay exact). Unset or "off": the
+// frame's own pts, as before.
+static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
+{
+    struct mp_image *img = frame->current;
+    double pts = img->pts;
+    if (img->imgfmt != IMGFMT_ESPLUS || pts == MP_NOPTS_VALUE)
+        return pts;
+    if (!p->esplus_lead_read) {
+        p->esplus_lead_read = true;
+        const char *env = getenv("MPV_ESPLUS_SUB_LEAD");
+        p->esplus_lead_on = env && env[0] && strcmp(env, "off") != 0;
+        p->esplus_lead_ms = p->esplus_lead_on ? atoi(env) : 0;
+        if (p->esplus_lead_on) {
+            MP_INFO(p, "esplus subtitles: graphics %d ms behind the video plane\n",
+                    p->esplus_lead_ms);
+        } else {
+            MP_INFO(p, "esplus subtitles: at the frame's pts (MPV_ESPLUS_SUB_LEAD off)\n");
+        }
+    }
+    // The player's clock now: this frame was due at frame->pts (realtime),
+    // which the player took from the audio clock, that is the TV's clock.
+    // Redraws while paused have no due time and keep the frame's pts.
+    int64_t now = mp_time_ns();
+    double clock = frame->pts > 0 && !frame->still
+                   ? pts + MP_TIME_NS_TO_S(now - frame->pts) : MP_NOPTS_VALUE;
+    double out = pts;
+    if (p->esplus_lead_on && clock != MP_NOPTS_VALUE) {
+        double target = clock + p->esplus_lead_ms / 1e3;
+        double dur = frame->duration > 0 ? MP_TIME_NS_TO_S(frame->duration) : 0;
+        if (fabs(target - pts) > 1.0) {
+            out = pts;      // not running at this frame's time (seek, start)
+        } else if (dur > 0.001) {
+            out = pts + floor((target - pts) / dur + 0.02) * dur;
+        } else {
+            out = target;
+        }
+    }
+    if (clock != MP_NOPTS_VALUE && now - p->esplus_log_at > MP_TIME_S_TO_NS(5)) {
+        p->esplus_log_at = now;
+        double tv = img->planes[3] ? esplus_time_nowait((void *)img->planes[3])
+                                   : MP_NOPTS_VALUE;
+        char tvs[48] = "busy";
+        if (tv != MP_NOPTS_VALUE)
+            snprintf(tvs, sizeof(tvs), "%.3f (%+.0f ms)", tv, (tv - clock) * 1e3);
+        MP_INFO(p, "esplus subtitles: frame %.3f drawn %.0f ms before it is due, "
+                "player clock %.3f, TV clock %s, subtitles for %.3f (%+.0f ms)\n",
+                pts, (pts - clock) * 1e3, clock, tvs, out, (out - pts) * 1e3);
+    }
+    return out;
+}
+#endif
+
 void gl_video_render_frame(struct gl_video *p, struct vo_frame *frame,
                            const struct ra_fbo *fbo, int flags)
 {
@@ -3889,8 +3959,12 @@ void gl_video_render_frame(struct gl_video *p, struct vo_frame *frame,
                                                 &p->src_rect, &p->dst_rect,
                                                 frame->frame_id != p->image.id);
 
-        if (frame->current)
+        if (frame->current) {
             p->osd_pts = frame->current->pts;
+#if HAVE_TIZEN_ESPLUS
+            p->osd_pts = esplus_sub_pts(p, frame);
+#endif
+        }
 
         // Disable GL rendering
         has_frame = false;

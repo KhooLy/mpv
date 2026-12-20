@@ -67,3 +67,6 @@ void esplus_pause(struct esplus *e, bool paused);
 void esplus_poll(struct esplus *e);
 bool esplus_started(struct esplus *e);
 double esplus_time(struct esplus *e);
+// esplus_time() for the render thread: MP_NOPTS_VALUE instead of waiting
+// while the session is busy (opening, seeking).
+double esplus_time_nowait(struct esplus *e);
