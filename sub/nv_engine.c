@@ -935,6 +935,10 @@ bool nv_engine_render(struct nv_engine *e, ASS_Track *track, long long ts,
     e->snap->events = e->ev;
     e->snap->n_events = n;
     e->snap->max_events = e->ev_cap;
+#ifdef ASS_NV_API_EVENTS_CHANGED
+    // New lines in the same track: libass must rebuild its time index.
+    ass_nv_track_events_changed(e->snap);
+#endif
     ASS_Image *im_a = ass_render_frame(a, e->snap, ts, &ch_a);
     ASS_Image *im_b = b ? ass_render_frame(b, e->snap, ts, &ch_b) : NULL;
     libass_ms += now_ms() - l0;
