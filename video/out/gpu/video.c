@@ -45,6 +45,7 @@
 #include "video/out/dither.h"
 #include "video/out/vo.h"
 #if HAVE_TIZEN_ESPLUS
+#include <stdio.h>
 #include "video/out/opengl/tbm_dr.h"
 #endif
 
@@ -4018,6 +4019,12 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
 #if HAVE_TIZEN_ESPLUS
         struct dr_buffer *zc = gl_find_dr_buffer(p, mpi->planes[n]);
         if (zc && zc->tbm) {
+            static int traced;
+            if (traced < 6) {
+                traced++;
+                fprintf(stderr, "tbm-dr: upload plane %d off %d stride %d\n", n,
+                        (int)(mpi->planes[n] - zc->tbm->data), mpi->stride[n]);
+            }
             if (zc->flushed_id != id) {
                 if (!tbm_dr_flush(zc->tbm, p->log)) {
                     timer_pool_stop(p->upload_timer);
@@ -4632,6 +4639,7 @@ struct mp_image *gl_video_get_image(struct gl_video *p, int imgfmt, int w, int h
         ra_get_imgfmt_desc(p->ra, imgfmt, &zdesc) && zdesc.bytes16)
     {
         int zsize = mp_image_get_alloc_size(imgfmt, w, h, stride_align);
+        fprintf(stderr, "tbm-dr: get_image %dx%d align %d size %d\n", w, h, stride_align, zsize);
         struct tbm_dr *zc = zsize > 0 ? tbm_dr_alloc(p, p->log, zsize + stride_align) : NULL;
         if (zc) {
             MP_TARRAY_GROW(p, p->dr_buffers, p->num_dr_buffers);
@@ -4639,6 +4647,7 @@ struct mp_image *gl_video_get_image(struct gl_video *p, int imgfmt, int w, int h
             struct mp_image *res = mp_image_from_buffer(imgfmt, w, h, stride_align,
                                                         zc->data, zsize + stride_align,
                                                         p, gl_video_dr_free_buffer);
+            fprintf(stderr, "tbm-dr: image %p\n", (void *)res);
             if (!res)
                 gl_video_dr_free_buffer(p, zc->data);
             return res;

@@ -26,6 +26,10 @@
 #include "ra_gl.h"
 #include "tbm_dr.h"
 
+#include <stdio.h>
+// Synchronous trace (mpv's log is delivered later; a crash loses it).
+#define TRACE(...) do { fprintf(stderr, "tbm-dr: " __VA_ARGS__); fflush(stderr); } while (0)
+
 #define TBM_FORMAT_ARGB8888 0x34325241 // "AR24"
 #define EGL_NATIVE_SURFACE_TIZEN 0x32A1
 #define EGL_IMAGE_PRESERVED_KHR 0x30D2
@@ -64,6 +68,7 @@ static bool load(struct mp_log *log)
     mp_mutex_lock(&load_lock);
     if (!fn.tried) {
         fn.tried = true;
+        TRACE("loading libtbm and EGL\n");
         void *tbm = dlopen("libtbm.so.1", RTLD_NOW);
         void *egl = dlopen("libEGL.so.1", RTLD_NOW);
         if (!egl)
@@ -85,8 +90,10 @@ static bool load(struct mp_log *log)
         fn.ok = fn.bufmgr_init && fn.create && fn.map && fn.unmap &&
                 fn.destroy && fn.get_display && fn.create_image &&
                 fn.destroy_image && fn.target_texture;
+        TRACE("functions %s\n", fn.ok ? "found" : "missing");
         if (fn.ok)
             fn.bufmgr_init(-1);
+        TRACE("bufmgr ready\n");
         mp_info(log, "tbm zero-copy: %s\n", fn.ok ? "available" : "not available");
     }
     bool ok = fn.ok;
@@ -107,7 +114,9 @@ struct tbm_dr *tbm_dr_alloc(void *ta_parent, struct mp_log *log, size_t size)
     // 1024 texels a row; the surface's own stride decides the real row size.
     int row_texels = 1024;
     int rows = (size + row_texels * 4 - 1) / (row_texels * 4) + 1;
+    TRACE("alloc %zu bytes: %dx%d\n", size, row_texels, rows);
     void *surface = fn.create(row_texels, rows, TBM_FORMAT_ARGB8888);
+    TRACE("surface %p\n", surface);
     if (!surface) {
         mp_warn(log, "tbm zero-copy: surface %dx%d not created\n", row_texels, rows);
         return NULL;
@@ -121,6 +130,7 @@ struct tbm_dr *tbm_dr_alloc(void *ta_parent, struct mp_log *log, size_t size)
         fn.destroy(surface);
         return NULL;
     }
+    TRACE("mapped at %p stride %u\n", (void *)info.planes[0].ptr, info.planes[0].stride);
     struct tbm_dr *dr = talloc_zero(ta_parent, struct tbm_dr);
     dr->surface = surface;
     dr->data = info.planes[0].ptr;
@@ -148,6 +158,7 @@ bool tbm_dr_texture(struct tbm_dr *dr, struct ra *ra, struct mp_log *log)
         return true;
     GL *gl = ra_gl_get(ra);
     void *display = fn.get_display();
+    TRACE("import: display %p\n", display);
     const int attributes[] = {EGL_IMAGE_PRESERVED_KHR, 1, EGL_NONE};
     dr->image = fn.create_image(display, NULL, EGL_NATIVE_SURFACE_TIZEN,
                                 dr->surface, attributes);
@@ -155,6 +166,7 @@ bool tbm_dr_texture(struct tbm_dr *dr, struct ra *ra, struct mp_log *log)
         mp_err(log, "tbm zero-copy: eglCreateImageKHR failed\n");
         return false;
     }
+    TRACE("import: image %p\n", dr->image);
     gl->GenTextures(1, &dr->gl_texture);
     gl->BindTexture(GL_TEXTURE_2D, dr->gl_texture);
     fn.target_texture(GL_TEXTURE_2D, dr->image);
@@ -162,6 +174,7 @@ bool tbm_dr_texture(struct tbm_dr *dr, struct ra *ra, struct mp_log *log)
     gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    TRACE("import: texture %u\n", (unsigned)dr->gl_texture);
     gl->BindTexture(GL_TEXTURE_2D, 0);
     return true;
 }
