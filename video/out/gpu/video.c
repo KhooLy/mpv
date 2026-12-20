@@ -95,6 +95,7 @@ struct image {
     int w, h; // logical size (after transformation)
     struct gl_transform transform; // rendering transformation
     int padding; // number of leading padding components (e.g. 2 = rg is padding)
+    bool bytes16; // 16 bit samples as low/high bytes in an rg8 texture
 };
 
 // A named image, for user scripting purposes
@@ -907,6 +908,7 @@ static void pass_get_images(struct gl_video *p, struct video_image *vimg,
             .w = t->w,
             .h = t->h,
             .padding = padding,
+            .bytes16 = p->ra_format.bytes16,
         };
 
         for (int i = 0; i < 4; i++)
@@ -990,6 +992,8 @@ static void init_video(struct gl_video *p)
 
     p->ra_format = (struct ra_imgfmt_desc){0};
     ra_get_imgfmt_desc(p->ra, p->image_params.imgfmt, &p->ra_format);
+    if (p->ra_format.bytes16)
+        MP_INFO(p, "16 bit planes uploaded as byte pairs (rg8)\n");
 
     p->plane_count = p->ra_format.num_planes;
 
@@ -1445,8 +1449,17 @@ static void copy_image(struct gl_video *p, unsigned int *offset, struct image im
         img.multiplier *= 1.0 / (tex_max - 1);
     }
 
-    GLSLF("color.%s = %f * vec4(texture(texture%d, texcoord%d)).%s;\n",
+    if (img.bytes16) {
+        // Low byte in r, high byte in g: value = (r * 255 + g * 65280) / 65535,
+        // which is linear, so bilinear sampling of the bytes stays exact.
+        mp_assert(count == 1);
+        GLSLF("color.%s = %f * dot(vec4(texture(texture%d, texcoord%d)).rg, "
+              "vec2(%f, %f));\n", dst, img.multiplier, id, id,
+              255.0 / 65535.0, 65280.0 / 65535.0);
+    } else {
+        GLSLF("color.%s = %f * vec4(texture(texture%d, texcoord%d)).%s;\n",
           dst, img.multiplier, id, id, src);
+    }
 
     *offset += count;
 }
@@ -2061,6 +2074,7 @@ static void pass_sample(struct gl_video *p, struct image img,
 static bool image_equiv(struct image a, struct image b)
 {
     return a.type == b.type &&
+           !a.bytes16 && !b.bytes16 &&
            a.components == b.components &&
            a.multiplier == b.multiplier &&
            a.tex->params.format == b.tex->params.format &&
@@ -2365,6 +2379,26 @@ static void pass_read_video(struct gl_video *p)
             finish_pass_tex(p, &p->merge_tex[n], img[n].w, img[n].h);
             img[first] = image_wrap(p->merge_tex[n], img[n].type, num);
             img[n] = (struct image){0};
+        }
+    }
+
+    // Byte-pair planes can only be read by copy_image(): with hooks or a chroma
+    // scaler other than bilinear (GPU sampling), convert them first.
+    bool bytes_direct = p->num_tex_hooks == 0;
+    {
+        struct scaler_config cconf = p->opts.scaler[SCALER_CSCALE];
+        if (cconf.kernel.function == SCALER_INHERIT)
+            scaler_conf_merge(&cconf, &p->opts.scaler[SCALER_SCALE], SCALER_CSCALE);
+        bytes_direct &= cconf.kernel.function == SCALER_BILINEAR;
+    }
+    for (int n = 0; n < 4; n++) {
+        if (img[n].tex && img[n].bytes16 && !bytes_direct) {
+            GLSLF("// byte pair fix for plane %d\n", n);
+            copy_image(p, &(int){0}, img[n]);
+            pass_describe(p, "byte pair fix");
+            finish_pass_tex(p, &p->integer_tex[n], img[n].w, img[n].h);
+            img[n] = image_wrap(p->integer_tex[n], img[n].type,
+                                img[n].components);
         }
     }
 
