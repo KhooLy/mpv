@@ -258,6 +258,12 @@ struct priv {
     bool attached_picture;
     bool pts_reset;
     int attempt_framedrops; // try dropping this many frames
+    // Catch-up skipping (MPV_CATCHUP_SKIP=1, Fluxa): while the output queue
+    // (vd-queue) has run dry, skip decoding pictures nothing refers to.
+    bool catchup_skip;
+    int catchup_out;          // pictures output since the last reset
+    int catchup_skipped;      // packets skipped in the current run
+    int64_t framedrop_logged; // last log of mpv's own decoder framedrop
     int dropped_frames; // total frames _probably_ dropped
     int extra_hw_frames; // extra surfaces retained outside the decoder
 
@@ -368,6 +374,9 @@ static void decf_reset(struct mp_filter *f)
     mp_mutex_lock(&p->cache_lock);
     p->pts_reset = false;
     p->attempt_framedrops = 0;
+    p->catchup_skip = false;
+    p->catchup_out = 0;
+    p->catchup_skipped = 0;
     p->dropped_frames = 0;
     mp_mutex_unlock(&p->cache_lock);
 
@@ -1108,6 +1117,8 @@ static void correct_audio_pts(struct priv *p, struct mp_aframe *aframe)
 
 static void process_output_frame(struct priv *p, struct mp_frame frame)
 {
+    if (frame.type == MP_FRAME_VIDEO)
+        p->catchup_out++;
     if (frame.type == MP_FRAME_VIDEO) {
         struct mp_image *mpi = frame.data;
 
@@ -1200,9 +1211,35 @@ static void feed_packet(struct priv *p)
         int framedrop_type = 0;
 
         mp_mutex_lock(&p->cache_lock);
-        if (p->attempt_framedrops)
-            framedrop_type = 1;
+        int attempt = p->attempt_framedrops;
         mp_mutex_unlock(&p->cache_lock);
+        if (attempt) {
+            framedrop_type = 1;
+            int64_t now = mp_time_ns();
+            if (now - p->framedrop_logged > MP_TIME_S_TO_NS(5)) {
+                MP_INFO(p, "decoder framedrop requested: %d behind\n", attempt);
+                p->framedrop_logged = now;
+            }
+        }
+
+        const char *catchup_env = getenv("MPV_CATCHUP_SKIP");
+        bool catchup = catchup_env && strcmp(catchup_env, "1") == 0 &&
+                       p->header && p->header->type == STREAM_VIDEO;
+        if (catchup && p->queue && packet && framedrop_type == 0) {
+            int queued = mp_async_queue_get_frames(p->queue);
+            if (p->catchup_skip && queued >= 6) {
+                MP_INFO(p, "catch-up over after %d pictures (non-reference ones skipped), %d queued\n",
+                        p->catchup_skipped, queued);
+                p->catchup_skip = false;
+            } else if (!p->catchup_skip && queued < 2 && p->catchup_out >= 24) {
+                p->catchup_skip = true;
+                p->catchup_skipped = 0;
+            }
+            if (p->catchup_skip) {
+                framedrop_type = 1;
+                p->catchup_skipped++;
+            }
+        }
 
         if (start_pts != MP_NOPTS_VALUE && packet && p->play_dir > 0 &&
             packet->pts < start_pts - .005 && !p->has_broken_packet_pts)
