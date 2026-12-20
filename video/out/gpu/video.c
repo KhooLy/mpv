@@ -1497,20 +1497,30 @@ static void copy_image(struct gl_video *p, unsigned int *offset, struct image im
         GLSLF("highp vec2 bp = texcoord%d * bsz - vec2(0.5);\n", id);
         GLSL(highp vec2 bfl = floor(bp);)
         GLSL(highp vec2 bf = bp - bfl;)
-        GLSL(ivec2 bi = ivec2(bfl);)
-        GLSL(ivec2 bmax = ivec2(bsz) - ivec2(1);)
+        GLSL(highp ivec2 bi = ivec2(bfl);)
+        GLSL(highp ivec2 bmax = ivec2(bsz) - ivec2(1);)
         const char *taps[4] = {"b00", "b10", "b01", "b11"};
         for (int t = 0; t < 4; t++) {
             if (img.linear16) {
                 // Tizen zero-copy: the plane is the decoder's own buffer, two
                 // samples per RGBA8 texel (bytes b, g = first; r, a = second).
                 GLSLF("highp float %s;\n", taps[t]);
-                GLSLF("{ ivec2 q = clamp(bi + ivec2(%d, %d), ivec2(0), bmax);\n",
+                // Byte offsets reach millions: highp, or a 16 bit mediump int
+                // (Mali) wraps and reads the wrong bytes.
+                GLSLF("{ highp ivec2 q = clamp(bi + ivec2(%d, %d), ivec2(0), bmax);\n",
                       t & 1, t >> 1);
-                GLSLF("int o = %d + q.y * %d + q.x * 2; int ti = o >> 2;\n",
+                GLSLF("highp int o = %d + q.y * %d + q.x * 2; highp int ti = o >> 2;\n",
                       img.lin_off, img.lin_stride);
-                GLSLF("highp vec4 tx = texelFetch(texture%d, ivec2(ti %% %d, ti / %d), 0);\n",
-                      id, img.lin_row, img.lin_row);
+                int row = img.lin_row, shift = 0;
+                while ((1 << shift) < row)
+                    shift++;
+                if ((1 << shift) == row) {
+                    GLSLF("highp vec4 tx = texelFetch(texture%d, ivec2(ti & %d, ti >> %d), 0);\n",
+                          id, row - 1, shift);
+                } else {
+                    GLSLF("highp vec4 tx = texelFetch(texture%d, ivec2(ti %% %d, ti / %d), 0);\n",
+                          id, row, row);
+                }
                 GLSLF("%s = dot((o & 2) == 0 ? tx.bg : tx.ra, vec2(%f, %f)); }\n",
                       taps[t], 255.0 / 65535.0, 65280.0 / 65535.0);
                 continue;
