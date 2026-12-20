@@ -22,8 +22,17 @@ enum {
     BUFFER_UNDERRUN = 0,
     PCM_S16LE = 8,
     PCM_S16LE_LEGACY = 9,
+    // esplusplayer_audio_mime_type (checked in the S95C's libesplusplayer:
+    // 24-bit audio unpacked in 32 bits).
+    PCM_S32LE = 16,
     SEEK_TIMEOUT_S = 2,
 };
+
+// Multichannel PCM ladder: each step is tried until the TV prepares with it.
+static const struct { int ch, bits; } audio_ladder[] = {
+    {8, 32}, {6, 32}, {6, 16}, {2, 16},
+};
+static atomic_int audio_level;   // for the life of the process
 
 typedef struct {
     uint32_t type;
@@ -106,7 +115,7 @@ struct esplus {
     double seek_target;
     int64_t seek_deadline;
     bool audio_kept;
-    int audio_rate, audio_channels;
+    int audio_rate, audio_channels, audio_bits;
     bool audio_needs_reopen;
     int submitted[2];
     _Atomic(int64_t) seek_at;
@@ -310,9 +319,25 @@ static void on_prepared(bool ok, void *ud)
 {
     struct esplus *e = ud;
     mp_info(e->log, "callback: prepare done ok=%d\n", ok);
+    if (ok && e->configured[ESPLUS_AUDIO])
+        mp_info(e->log, "audio to the TV: %d channels, %d-bit PCM, %d Hz\n",
+                e->audio_channels, e->audio_bits, e->audio_rate);
     atomic_store(&e->prepare_result, ok ? 1 : -1);
     if (!ok) {
-        mp_err(e->log, "prepare failed\n");
+        if (e->configured[ESPLUS_AUDIO] && (e->audio_channels > 2 || e->audio_bits != 16)) {
+            // More than stereo S16: step the audio down before blaming the video.
+            int lv = atomic_load(&audio_level);
+            int n = MP_ARRAY_SIZE(audio_ladder);
+            while (lv < n - 1 && audio_ladder[lv].ch >= e->audio_channels &&
+                   audio_ladder[lv].bits >= e->audio_bits)
+                lv++;
+            atomic_store(&audio_level, lv);
+            mp_err(e->log, "prepare failed: the TV refused this audio (%d channels, %d-bit, %d Hz); "
+                   "next: up to %d channels, %d-bit\n", e->audio_channels, e->audio_bits,
+                   e->audio_rate, audio_ladder[lv].ch, audio_ladder[lv].bits);
+        } else {
+            mp_err(e->log, "prepare failed\n");
+        }
         atomic_store(&e->failed, true);
     }
     wake(e, -1);
@@ -637,12 +662,12 @@ done:
     return ok;
 }
 
-static bool set_audio(struct esplus *e, int rate, int channels)
+static bool set_audio(struct esplus *e, int rate, int channels, int bits)
 {
     int rc;
     es_audio_info ai = {
-        .mime_type = legacy ? PCM_S16LE_LEGACY : PCM_S16LE,
-        .bitrate = rate * channels * 16,
+        .mime_type = bits == 32 ? PCM_S32LE : legacy ? PCM_S16LE_LEGACY : PCM_S16LE,
+        .bitrate = rate * channels * bits,
         .channels = channels,
         .sample_rate = rate,
     };
@@ -666,13 +691,21 @@ static bool reopen(struct esplus *e)
     return true;
 }
 
-bool esplus_audio_open(struct esplus *e, int rate, int channels)
+void esplus_audio_limits(int *max_channels, int *bits)
+{
+    int lv = atomic_load(&audio_level);
+    *max_channels = audio_ladder[lv].ch;
+    *bits = audio_ladder[lv].bits;
+}
+
+bool esplus_audio_open(struct esplus *e, int rate, int channels, int bits)
 {
     mp_mutex_lock(&lock);
     bool ok = false;
     if (!ensure_open(e))
         goto done;
-    if (e->audio_kept && e->audio_rate == rate && e->audio_channels == channels) {
+    if (e->audio_kept && e->audio_rate == rate && e->audio_channels == channels &&
+        e->audio_bits == bits) {
         MP_INFO(e, "audio track changed while the player prepares, same stream goes on\n");
         e->audio_kept = false;
         e->configured[ESPLUS_AUDIO] = true;
@@ -684,7 +717,7 @@ bool esplus_audio_open(struct esplus *e, int rate, int channels)
     bool rebuild = e->audio_needs_reopen ||
                    (late && (legacy || !e->prepared || !fn.activate));
     if (!rebuild) {
-        ok = set_audio(e, rate, channels);
+        ok = set_audio(e, rate, channels, bits);
         if (ok && e->prepared) {
             int rc = fn.activate(e->h, ESPLUS_AUDIO);
             MP_INFO(e, "activate audio -> %d\n", rc);
@@ -693,7 +726,7 @@ bool esplus_audio_open(struct esplus *e, int rate, int channels)
     }
     if (!ok && (late || rebuild)) {
         MP_WARN(e, "rebuilding the player for the new audio stream\n");
-        ok = reopen(e) && set_audio(e, rate, channels);
+        ok = reopen(e) && set_audio(e, rate, channels, bits);
     }
     if (!ok) {
         MP_ERR(e, "could not open the audio stream (%d Hz, %d ch)\n", rate, channels);
@@ -706,6 +739,9 @@ bool esplus_audio_open(struct esplus *e, int rate, int channels)
     }
     e->audio_rate = rate;
     e->audio_channels = channels;
+    e->audio_bits = bits;
+    if (channels > 2 || bits != 16)
+        MP_INFO(e, "audio: offering the TV %d channels, %d-bit PCM, %d Hz\n", channels, bits, rate);
     e->configured[ESPLUS_AUDIO] = true;
     ok = true;
     maybe_prepare(e);
@@ -920,7 +956,7 @@ void esplus_seek(double target, bool retry)
     }
 
     bool audio = e->configured[ESPLUS_AUDIO];
-    if (!reopen(e) || (audio && !set_audio(e, e->audio_rate, e->audio_channels))) {
+    if (!reopen(e) || (audio && !set_audio(e, e->audio_rate, e->audio_channels, e->audio_bits))) {
         MP_ERR(e, "could not rebuild the player after the seek stalled\n");
         atomic_store(&e->failed, true);
         goto done;
