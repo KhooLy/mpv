@@ -1450,12 +1450,28 @@ static void copy_image(struct gl_video *p, unsigned int *offset, struct image im
     }
 
     if (img.bytes16) {
-        // Low byte in r, high byte in g: value = (r * 255 + g * 65280) / 65535,
-        // which is linear, so bilinear sampling of the bytes stays exact.
+        // Low byte in r, high byte in g: value = (r * 255 + g * 65280) / 65535.
+        // The GPU's bilinear filter rounds each byte channel to 8 bits, which
+        // breaks the high byte where values cross a multiple of 256, so fetch
+        // the four texels exactly and blend the rebuilt values here.
         mp_assert(count == 1);
-        GLSLF("color.%s = %f * dot(vec4(texture(texture%d, texcoord%d)).rg, "
-              "vec2(%f, %f));\n", dst, img.multiplier, id, id,
-              255.0 / 65535.0, 65280.0 / 65535.0);
+        GLSLF("{\n");
+        GLSLF("highp vec2 bsz = vec2(textureSize(texture%d, 0));\n", id);
+        GLSLF("highp vec2 bp = texcoord%d * bsz - vec2(0.5);\n", id);
+        GLSL(highp vec2 bfl = floor(bp);)
+        GLSL(highp vec2 bf = bp - bfl;)
+        GLSL(ivec2 bi = ivec2(bfl);)
+        GLSL(ivec2 bmax = ivec2(bsz) - ivec2(1);)
+        const char *taps[4] = {"b00", "b10", "b01", "b11"};
+        for (int t = 0; t < 4; t++) {
+            GLSLF("highp float %s = dot(texelFetch(texture%d, clamp(bi + "
+                  "ivec2(%d, %d), ivec2(0), bmax), 0).rg, vec2(%f, %f));\n",
+                  taps[t], id, t & 1, t >> 1, 255.0 / 65535.0,
+                  65280.0 / 65535.0);
+        }
+        GLSLF("color.%s = %f * mix(mix(b00, b10, bf.x), mix(b01, b11, bf.x), "
+              "bf.y);\n", dst, img.multiplier);
+        GLSLF("}\n");
     } else {
         GLSLF("color.%s = %f * vec4(texture(texture%d, texcoord%d)).%s;\n",
           dst, img.multiplier, id, id, src);

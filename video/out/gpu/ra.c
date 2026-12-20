@@ -312,7 +312,8 @@ bool ra_get_imgfmt_desc(struct ra *ra, int imgfmt, struct ra_imgfmt_desc *out)
                        regfmt.component_size == 2 &&
                        regfmt.component_type == MP_COMPONENT_TYPE_UINT &&
                        (force || !ra_find_unorm_format(ra, 2, 1)) &&
-                       ra_find_unorm_format(ra, 1, 2);
+                       ra_find_unorm_format(ra, 1, 2) &&
+                       ra->glsl_version >= 130; // texelFetch, textureSize
         for (int n = 0; n < regfmt.num_planes; n++)
             bytes16 &= regfmt.planes[n].num_components == 1;
         if (bytes16) {
