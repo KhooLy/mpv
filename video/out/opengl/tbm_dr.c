@@ -233,3 +233,41 @@ void tbm_dr_free(struct tbm_dr *dr, struct ra *ra)
     fn.destroy(dr->surface);
     talloc_free(dr);
 }
+
+// Test mode (MPV_TBM_CHECK=1): reads n texels at byte offset off back from the
+// GPU and compares them with the CPU's bytes. Returns the texels that differ,
+// or -1 when it could not read. Stalls the GPU, so only for tests.
+int tbm_dr_check(struct tbm_dr *dr, struct ra *ra, size_t off, int n)
+{
+    if (!dr->gl_texture || off + (size_t)n * 4 > dr->size)
+        return -1;
+    size_t ti = off / 4;
+    int x = ti % dr->row_texels, y = ti / dr->row_texels;
+    if (x + n > dr->row_texels)
+        n = dr->row_texels - x;
+    if (n <= 0)
+        return -1;
+    GL *gl = ra_gl_get(ra);
+    GLint old = 0;
+    gl->GetIntegerv(GL_FRAMEBUFFER_BINDING, &old);
+    GLuint fbo = 0;
+    gl->GenFramebuffers(1, &fbo);
+    gl->BindFramebuffer(GL_FRAMEBUFFER, fbo);
+    gl->FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                             dr->gl_texture, 0);
+    int bad = -1;
+    unsigned char px[1024 * 4];
+    if (gl->CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+        gl->ReadPixels(x, y, n, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        const unsigned char *m = dr->data + ti * 4;
+        bad = 0;
+        // Memory bytes 0..3 show in GL as .b .g .r .a.
+        for (int i = 0; i < n; i++) {
+            const unsigned char *p = px + i * 4, *q = m + i * 4;
+            bad += p[0] != q[2] || p[1] != q[1] || p[2] != q[0] || p[3] != q[3];
+        }
+    }
+    gl->BindFramebuffer(GL_FRAMEBUFFER, old);
+    gl->DeleteFramebuffers(1, &fbo);
+    return bad;
+}

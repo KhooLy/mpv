@@ -199,6 +199,10 @@ struct gl_video {
     // does not write into a buffer the GPU may still be reading.
     struct mp_image *zc_hold[4];
     int zc_pos;
+    uint64_t zc_sum[4];
+    int zc_check;          // MPV_TBM_CHECK=1: -1 unknown, 0 off, 1 on
+    int64_t zc_stat_time;
+    int zc_pics, zc_read, zc_read_bad, zc_texels_bad, zc_changed;
 
     bool using_dr_path;
 
@@ -1169,6 +1173,21 @@ static void unmap_overlay(struct gl_video *p)
     if (p->hwdec_overlay)
         p->hwdec_overlay->driver->overlay_frame(p->hwdec_overlay, NULL, NULL, NULL, true);
 }
+
+#if HAVE_TIZEN_ESPLUS
+// Zero-copy test mode: a sum over 8 rows of a picture's first plane, to see
+// whether its buffer was written again while it was still held.
+static uint64_t zc_sum(struct mp_image *mpi)
+{
+    uint64_t h = UINT64_C(1469598103934665603);
+    for (int r = 0; r < 8; r++) {
+        const uint8_t *row = mpi->planes[0] + (size_t)(mpi->h * (2 * r + 1) / 16) * mpi->stride[0];
+        for (int i = 0; i < 512; i += 8)
+            h = (h ^ *(const uint64_t *)(row + i * 4)) * UINT64_C(1099511628211);
+    }
+    return h;
+}
+#endif
 
 static void uninit_video(struct gl_video *p)
 {
@@ -4056,8 +4075,40 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
                 goto error;
             }
             if (n == 0) {
-                talloc_free(p->zc_hold[p->zc_pos]);
+                if (p->zc_check < 0) {
+                    const char *c = getenv("MPV_TBM_CHECK");
+                    p->zc_check = c && c[0] == '1';
+                }
+                struct mp_image *old = p->zc_hold[p->zc_pos];
+                if (p->zc_check && old && zc_sum(old) != p->zc_sum[p->zc_pos])
+                    p->zc_changed++;
+                talloc_free(old);
                 p->zc_hold[p->zc_pos] = mp_image_new_ref(mpi);
+                if (p->zc_check) {
+                    p->zc_sum[p->zc_pos] = zc_sum(mpi);
+                    p->zc_pics++;
+                    if (p->zc_pics % 4 == 0) {
+                        // Five rows spread over the picture, 256 texels each.
+                        for (int r = 0; r < 5; r++) {
+                            size_t row = (size_t)(mpi->h * (2 * r + 1) / 10);
+                            size_t off = mpi->planes[0] - zc->tbm->data + row * mpi->stride[0] + (r * 300 & ~3);
+                            int bad = tbm_dr_check(zc->tbm, p->ra, off, 256);
+                            if (bad >= 0) {
+                                p->zc_read++;
+                                p->zc_read_bad += bad > 0;
+                                p->zc_texels_bad += bad;
+                            }
+                        }
+                    }
+                    int64_t now = mp_time_ns();
+                    if (now - p->zc_stat_time > MP_TIME_S_TO_NS(10)) {
+                        if (p->zc_stat_time)
+                            MP_INFO(p, "zero-copy check 10s: %d pictures, GPU readback %d rows, %d differ (%d texels), %d buffers written while held\n",
+                                    p->zc_pics, p->zc_read, p->zc_read_bad, p->zc_texels_bad, p->zc_changed);
+                        p->zc_stat_time = now;
+                        p->zc_pics = p->zc_read = p->zc_read_bad = p->zc_texels_bad = p->zc_changed = 0;
+                    }
+                }
                 p->zc_pos = (p->zc_pos + 1) % MP_ARRAY_SIZE(p->zc_hold);
             }
             plane->ext_tex = tex;
@@ -4465,6 +4516,7 @@ struct gl_video *gl_video_init(struct ra *ra, struct mp_log *log,
 {
     struct gl_video *p = talloc_ptrtype(NULL, p);
     *p = (struct gl_video) {
+        .zc_check = -1,
         .ra = ra,
         .global = g,
         .log = log,

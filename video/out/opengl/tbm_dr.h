@@ -30,3 +30,5 @@ bool tbm_dr_flush(struct tbm_dr *dr, struct mp_log *log);
 bool tbm_dr_texture(struct tbm_dr *dr, struct ra *ra, struct mp_log *log);
 struct ra_tex *tbm_dr_plane(struct tbm_dr *dr, struct ra *ra, int n, int w, int h);
 void tbm_dr_free(struct tbm_dr *dr, struct ra *ra);
+// Test mode: GPU readback of n texels at byte offset off against the CPU bytes.
+int tbm_dr_check(struct tbm_dr *dr, struct ra *ra, size_t off, int n);
