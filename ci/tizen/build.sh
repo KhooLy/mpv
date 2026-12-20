@@ -53,9 +53,9 @@ fetch() {
     git -C "$work/$1" fetch -q --depth 1 "$2" "$3"
     git -C "$work/$1" checkout -q FETCH_HEAD
     git -C "$work/$1" submodule -q update --init --depth 1
-    if [ -n "${4:-}" ]; then
-        git -C "$work/$1" apply "$src/third_party/$4"
-    fi
+    for patch in ${4:-}; do
+        git -C "$work/$1" apply "$src/third_party/$patch"
+    done
 }
 
 meson_dep() {
@@ -95,7 +95,8 @@ cmake_dep libxml2 -DLIBXML2_WITH_PYTHON=OFF -DLIBXML2_WITH_ICONV=OFF \
 # 32-bit Arm NEON for 10-bit H.264 (Hi10P, decoded on the CPU: the TV's decoder
 # refuses it). FFmpeg has it only for AArch64 and x86. FFmpeg master, pinned to
 # the commit the patch was written for.
-fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git 2fd6d21f76b4419e4c2ae16d9f5b8a6e7d36f036 ffmpeg-arm-h264-10bit.patch
+fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git 2fd6d21f76b4419e4c2ae16d9f5b8a6e7d36f036 \
+    "ffmpeg-arm-h264-10bit.patch ffmpeg-arm-h264-10bit-qpel2d.patch ffmpeg-cabac-residual-inline.patch"
 if [ ! -f "$work/ffmpeg/.done" ]; then
     mkdir -p "$work/ffmpeg/build"
     # Keep libdl for the toolchain's getauxval polyfill used by Mbed TLS.

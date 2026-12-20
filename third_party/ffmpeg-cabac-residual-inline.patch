@@ -1,0 +1,12 @@
+diff --git a/libavcodec/h264_cabac.c b/libavcodec/h264_cabac.c
+index 4d826ca..b419cb9 100644
+--- a/libavcodec/h264_cabac.c
++++ b/libavcodec/h264_cabac.c
+@@ -1644,6 +1644,7 @@ decode_cabac_residual_internal(const H264Context *h, H264SliceContext *sl,
+ 
+ #if !ARCH_X86
+ #define CABAC_ON_STACK
++#define get_cabac get_cabac_inline
+ #endif
+ #ifdef CABAC_ON_STACK
+ #define CC &cc
