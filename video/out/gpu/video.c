@@ -149,9 +149,14 @@ struct pass_info {
 struct dr_buffer {
     struct ra_buf *buf;
     struct tbm_dr *tbm;  // Tizen zero-copy buffer instead of buf
-    uint64_t flushed_id; // last image id made visible to the GPU
+    uint64_t flushed_id; // last image id made visible to the GPU (tbm)
+    // tbm: read by the frame being drawn; gets its fence once it is drawn.
+    bool zc_used;
+    uint64_t zc_sum;     // tbm self-check: picture sum when first referenced
     // The mpi reference will keep the data from being recycled (or from other
     // references gaining write access) while the GPU is accessing the buffer.
+    // For tbm buffers the GPU samples the buffer itself, at every draw of the
+    // picture, so the reference is kept until the fence after the last draw.
     struct mp_image *mpi;
 };
 
@@ -195,11 +200,7 @@ struct gl_video {
 
     struct dr_buffer *dr_buffers;
     int num_dr_buffers;
-    // Tizen zero-copy: the last pictures drawn stay referenced, so the decoder
-    // does not write into a buffer the GPU may still be reading.
-    struct mp_image *zc_hold[4];
-    int zc_pos;
-    uint64_t zc_sum[4];
+    // Tizen zero-copy self-check.
     int zc_check;          // MPV_TBM_CHECK=1: -1 unknown, 0 off, 1 on
     int64_t zc_stat_time;
     int zc_pics, zc_read, zc_read_bad, zc_texels_bad, zc_changed;
@@ -1119,6 +1120,59 @@ static struct dr_buffer *gl_find_dr_buffer(struct gl_video *p, uint8_t *ptr)
     return NULL;
 }
 
+#if HAVE_TIZEN_ESPLUS
+// Zero-copy test mode: a sum over 8 rows of a picture's first plane, to see
+// whether its buffer was written again while it was still held.
+static uint64_t zc_sum(struct mp_image *mpi)
+{
+    uint64_t h = UINT64_C(1469598103934665603);
+    for (int r = 0; r < 8; r++) {
+        const uint8_t *row = mpi->planes[0] + (size_t)(mpi->h * (2 * r + 1) / 16) * mpi->stride[0];
+        for (int i = 0; i < 512; i += 8)
+            h = (h ^ *(const uint64_t *)(row + i * 4)) * UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+// Tizen zero-copy: the GPU reads the buffer of this picture in the frame being
+// drawn. Keeps it referenced (so the decoder does not get it back) until the
+// fence put after this frame (zc_fence_used) has signalled.
+static void zc_mark_used(struct gl_video *p, struct mp_image *mpi)
+{
+    if (!mpi || p->hwdec_active)
+        return;
+    for (int n = 0; n < mpi->num_planes; n++) {
+        struct dr_buffer *b = gl_find_dr_buffer(p, mpi->planes[n]);
+        if (!b || !b->tbm)
+            continue;
+        b->zc_used = true;
+        if (!b->mpi) {
+            b->mpi = mp_image_new_ref(mpi);
+            if (p->zc_check > 0)
+                b->zc_sum = zc_sum(mpi);
+        }
+    }
+}
+
+static void gc_pending_dr_fences(struct gl_video *p, bool force);
+
+// Tizen zero-copy: after drawing a frame, a fence for each buffer it read.
+static void zc_fence_used(struct gl_video *p)
+{
+    bool any = false;
+    for (int n = 0; n < p->num_dr_buffers; n++) {
+        struct dr_buffer *b = &p->dr_buffers[n];
+        if (b->tbm && b->zc_used) {
+            tbm_dr_fence(b->tbm, p->ra);
+            b->zc_used = false;
+            any = true;
+        }
+    }
+    if (any)
+        gc_pending_dr_fences(p, false);
+}
+#endif
+
 static void gc_pending_dr_fences(struct gl_video *p, bool force)
 {
 again:;
@@ -1128,6 +1182,20 @@ again:;
             continue;
 
         bool res = buffer->buf ? p->ra->fns->buf_poll(p->ra, buffer->buf) : true;
+#if HAVE_TIZEN_ESPLUS
+        if (buffer->tbm) {
+            // Still read by the frame being drawn, or by one the GPU has not
+            // finished: keep it from the decoder. (When forced, wait for it.)
+            res = !buffer->zc_used && tbm_dr_poll(buffer->tbm, p->ra, force);
+            if (res || force) {
+                if (p->zc_check > 0 && zc_sum(buffer->mpi) != buffer->zc_sum)
+                    p->zc_changed++;
+                // It may come back with another picture under a reused id.
+                buffer->flushed_id = 0;
+                buffer->zc_used = false;
+            }
+        }
+#endif
         if (res || force) {
             // Unreferencing the image could cause gl_video_dr_free_buffer()
             // to be called by the talloc destructor (if it was the last
@@ -1174,25 +1242,8 @@ static void unmap_overlay(struct gl_video *p)
         p->hwdec_overlay->driver->overlay_frame(p->hwdec_overlay, NULL, NULL, NULL, true);
 }
 
-#if HAVE_TIZEN_ESPLUS
-// Zero-copy test mode: a sum over 8 rows of a picture's first plane, to see
-// whether its buffer was written again while it was still held.
-static uint64_t zc_sum(struct mp_image *mpi)
-{
-    uint64_t h = UINT64_C(1469598103934665603);
-    for (int r = 0; r < 8; r++) {
-        const uint8_t *row = mpi->planes[0] + (size_t)(mpi->h * (2 * r + 1) / 16) * mpi->stride[0];
-        for (int i = 0; i < 512; i += 8)
-            h = (h ^ *(const uint64_t *)(row + i * 4)) * UINT64_C(1099511628211);
-    }
-    return h;
-}
-#endif
-
 static void uninit_video(struct gl_video *p)
 {
-    for (int n = 0; n < MP_ARRAY_SIZE(p->zc_hold); n++)
-        TA_FREEP(&p->zc_hold[n]);
     uninit_rendering(p);
 
     struct video_image *vimg = &p->image;
@@ -3816,6 +3867,12 @@ done:
         p->ra->fns->clear(p->ra, fbo->tex, color, &target_rc);
     }
 
+#if HAVE_TIZEN_ESPLUS
+    // Zero-copy buffers read by this frame go back to the decoder only once
+    // the GPU has drawn it (the caller draws asynchronously).
+    zc_fence_used(p);
+#endif
+
     p->frames_rendered++;
     pass_report_performance(p);
 }
@@ -3988,8 +4045,14 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
 {
     struct video_image *vimg = &p->image;
 
-    if (vimg->id == id)
+    if (vimg->id == id) {
+#if HAVE_TIZEN_ESPLUS
+        // Drawn again (redraw without a cached frame): the GPU reads the
+        // zero-copy buffer once more, so it needs a newer fence.
+        zc_mark_used(p, vimg->mpi);
+#endif
         return true;
+    }
 
     unref_current_image(p);
 
@@ -4074,18 +4137,15 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
                 timer_pool_stop(p->upload_timer);
                 goto error;
             }
+            if (p->zc_check < 0) {
+                const char *c = getenv("MPV_TBM_CHECK");
+                p->zc_check = c && c[0] == '1';
+            }
+            // Referenced from here until the GPU has drawn the last frame
+            // that read it (fence in gl_video_render_frame).
+            zc_mark_used(p, mpi);
             if (n == 0) {
-                if (p->zc_check < 0) {
-                    const char *c = getenv("MPV_TBM_CHECK");
-                    p->zc_check = c && c[0] == '1';
-                }
-                struct mp_image *old = p->zc_hold[p->zc_pos];
-                if (p->zc_check && old && zc_sum(old) != p->zc_sum[p->zc_pos])
-                    p->zc_changed++;
-                talloc_free(old);
-                p->zc_hold[p->zc_pos] = mp_image_new_ref(mpi);
                 if (p->zc_check) {
-                    p->zc_sum[p->zc_pos] = zc_sum(mpi);
                     p->zc_pics++;
                     if (p->zc_pics % 4 == 0) {
                         // Five rows spread over the picture, 256 texels each.
@@ -4102,14 +4162,17 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
                     }
                     int64_t now = mp_time_ns();
                     if (now - p->zc_stat_time > MP_TIME_S_TO_NS(10)) {
+                        int held = 0;
+                        for (int i = 0; i < p->num_dr_buffers; i++)
+                            held += p->dr_buffers[i].tbm && p->dr_buffers[i].mpi;
                         if (p->zc_stat_time)
-                            MP_INFO(p, "zero-copy check 10s: %d pictures, GPU readback %d rows, %d differ (%d texels), %d buffers written while held\n",
-                                    p->zc_pics, p->zc_read, p->zc_read_bad, p->zc_texels_bad, p->zc_changed);
+                            MP_INFO(p, "zero-copy check 10s: %d pictures, GPU readback %d rows, %d differ (%d texels), %d buffers written while held; %d buffers, %d held for the GPU\n",
+                                    p->zc_pics, p->zc_read, p->zc_read_bad, p->zc_texels_bad, p->zc_changed,
+                                    p->num_dr_buffers, held);
                         p->zc_stat_time = now;
                         p->zc_pics = p->zc_read = p->zc_read_bad = p->zc_texels_bad = p->zc_changed = 0;
                     }
                 }
-                p->zc_pos = (p->zc_pos + 1) % MP_ARRAY_SIZE(p->zc_hold);
             }
             plane->ext_tex = tex;
             plane->flipped = false;
@@ -4711,6 +4774,9 @@ struct mp_image *gl_video_get_image(struct gl_video *p, int imgfmt, int w, int h
     if (tbm_dr_enabled() && gl_video_check_format(p, imgfmt) &&
         ra_get_imgfmt_desc(p->ra, imgfmt, &zdesc) && zdesc.bytes16)
     {
+        // The decoder needs a buffer: let go of those the GPU is done with,
+        // so the pool reuses them instead of growing (also while paused).
+        gc_pending_dr_fences(p, false);
         int zsize = mp_image_get_alloc_size(imgfmt, w, h, stride_align);
         fprintf(stderr, "tbm-dr: get_image %dx%d align %d size %d\n", w, h, stride_align, zsize);
         struct tbm_dr *zc = zsize > 0 ? tbm_dr_alloc(p, p->log, zsize + stride_align) : NULL;

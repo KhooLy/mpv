@@ -9,6 +9,11 @@
  * its address, so tbm_dr_flush() unmaps and maps again once a picture is
  * complete, before the GPU reads it.
  *
+ * The GPU reads these buffers long after mpv returns from drawing (Fluxa only
+ * waits on its fence elsewhere), so a buffer returns to the decoder only once
+ * a fence put after the last drawing that read it has signalled
+ * (tbm_dr_fence/tbm_dr_poll, see gc_pending_dr_fences in video.c).
+ *
  * The surface is ARGB8888 used as raw bytes: 16 bit samples sit two per
  * texel, and the renderer rebuilds them from exact texel fetches.
  *
@@ -197,6 +202,36 @@ bool tbm_dr_texture(struct tbm_dr *dr, struct ra *ra, struct mp_log *log)
     return true;
 }
 
+void tbm_dr_fence(struct tbm_dr *dr, struct ra *ra)
+{
+    GL *gl = ra_gl_get(ra);
+    // The new fence comes after every drawing the old one covered.
+    if (dr->fence)
+        gl->DeleteSync(dr->fence);
+    dr->fence = NULL;
+    if (gl->FenceSync)
+        dr->fence = gl->FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (!dr->fence)
+        gl->Finish();
+}
+
+bool tbm_dr_poll(struct tbm_dr *dr, struct ra *ra, bool wait)
+{
+    if (!dr->fence)
+        return true;
+    GL *gl = ra_gl_get(ra);
+    // Flush, so that a fence nobody flushed yet still signals in time.
+    GLenum res = gl->ClientWaitSync(dr->fence, GL_SYNC_FLUSH_COMMANDS_BIT,
+                                    wait ? UINT64_C(1000000000) : 0);
+    if (res == GL_TIMEOUT_EXPIRED && !wait)
+        return false;
+    if (res != GL_ALREADY_SIGNALED && res != GL_CONDITION_SATISFIED)
+        gl->Finish(); // wait failed or took over a second: be sure
+    gl->DeleteSync(dr->fence);
+    dr->fence = NULL;
+    return true;
+}
+
 struct ra_tex *tbm_dr_plane(struct tbm_dr *dr, struct ra *ra, int n, int w, int h)
 {
     if (n < 0 || n >= 4)
@@ -221,6 +256,8 @@ void tbm_dr_free(struct tbm_dr *dr, struct ra *ra)
 {
     if (!dr)
         return;
+    // Never destroy the surface under a drawing the GPU has not done yet.
+    tbm_dr_poll(dr, ra, true);
     for (int n = 0; n < 4; n++)
         ra_tex_free(ra, &dr->planes[n]);
     if (dr->gl_texture) {
