@@ -16,6 +16,7 @@
  */
 
 #include <dlfcn.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -45,7 +46,21 @@ typedef struct {
 typedef struct {
     uint32_t width, height, format, bpp, size, num_planes;
     tbm_plane planes[4];
+    // Room in case the TV's libtbm fills a bigger struct than the public
+    // header (it crashed the caller's stack on the S95C).
+    unsigned char spare[1024];
 } tbm_info;
+
+// How many bytes of info the library wrote (the spare area starts as 0xA5).
+static int info_written(const tbm_info *info)
+{
+    const unsigned char *b = (const unsigned char *)info;
+    int n = sizeof(*info);
+    while (n > 0 && b[n - 1] == 0xA5)
+        n--;
+    return n;
+}
+
 
 static struct {
     bool tried, ok;
@@ -121,7 +136,8 @@ struct tbm_dr *tbm_dr_alloc(void *ta_parent, struct mp_log *log, size_t size)
         mp_warn(log, "tbm zero-copy: surface %dx%d not created\n", row_texels, rows);
         return NULL;
     }
-    tbm_info info = {0};
+    tbm_info info;
+    memset(&info, 0xA5, sizeof(info));
     if (fn.map(surface, 3, &info) || !info.planes[0].ptr ||
         (info.planes[0].stride & 3) ||
         (size_t)info.planes[0].stride * rows < size)
@@ -130,7 +146,9 @@ struct tbm_dr *tbm_dr_alloc(void *ta_parent, struct mp_log *log, size_t size)
         fn.destroy(surface);
         return NULL;
     }
-    TRACE("mapped at %p stride %u\n", (void *)info.planes[0].ptr, info.planes[0].stride);
+    TRACE("mapped at %p stride %u; the library wrote %d bytes of info (header: %d)\n",
+          (void *)info.planes[0].ptr, info.planes[0].stride, info_written(&info),
+          (int)offsetof(tbm_info, spare));
     struct tbm_dr *dr = talloc_zero(ta_parent, struct tbm_dr);
     dr->surface = surface;
     dr->data = info.planes[0].ptr;
