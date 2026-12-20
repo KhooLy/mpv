@@ -44,6 +44,9 @@
 #include "video/out/aspect.h"
 #include "video/out/dither.h"
 #include "video/out/vo.h"
+#if HAVE_TIZEN_ESPLUS
+#include "video/out/opengl/tbm_dr.h"
+#endif
 
 // must be sorted, and terminated with 0
 int filter_sizes[] =
@@ -58,6 +61,10 @@ struct texplane {
     struct ra_tex *tex;
     int w, h;
     bool flipped;
+    // Tizen zero-copy (tbm_dr): this frame's plane is read straight from the
+    // decoder's buffer, 16 bit samples packed two per RGBA8 texel.
+    struct ra_tex *ext_tex;
+    int lin_off, lin_stride, lin_row; // bytes, bytes, texels per row
 };
 
 struct video_image {
@@ -96,6 +103,8 @@ struct image {
     struct gl_transform transform; // rendering transformation
     int padding; // number of leading padding components (e.g. 2 = rg is padding)
     bool bytes16; // 16 bit samples as low/high bytes in an rg8 texture
+    bool linear16; // bytes16 read linearly from a packed buffer (tbm_dr)
+    int lin_off, lin_stride, lin_row;
 };
 
 // A named image, for user scripting purposes
@@ -138,6 +147,8 @@ struct pass_info {
 
 struct dr_buffer {
     struct ra_buf *buf;
+    struct tbm_dr *tbm;  // Tizen zero-copy buffer instead of buf
+    uint64_t flushed_id; // last image id made visible to the GPU
     // The mpi reference will keep the data from being recycled (or from other
     // references gaining write access) while the GPU is accessing the buffer.
     struct mp_image *mpi;
@@ -903,12 +914,16 @@ static void pass_get_images(struct gl_video *p, struct video_image *vimg,
 
         img[n] = (struct image){
             .type = type,
-            .tex = t->tex,
+            .tex = t->ext_tex ? t->ext_tex : t->tex,
             .multiplier = tex_mul,
             .w = t->w,
             .h = t->h,
             .padding = padding,
             .bytes16 = p->ra_format.bytes16,
+            .linear16 = !!t->ext_tex,
+            .lin_off = t->lin_off,
+            .lin_stride = t->lin_stride,
+            .lin_row = t->lin_row,
         };
 
         for (int i = 0; i < 4; i++)
@@ -1064,12 +1079,30 @@ static void init_video(struct gl_video *p)
     gl_video_setup_hooks(p);
 }
 
+static uint8_t *dr_data(struct dr_buffer *b)
+{
+#if HAVE_TIZEN_ESPLUS
+    if (b->tbm)
+        return b->tbm->data;
+#endif
+    return b->buf->data;
+}
+
+static size_t dr_size(struct dr_buffer *b)
+{
+#if HAVE_TIZEN_ESPLUS
+    if (b->tbm)
+        return b->tbm->size;
+#endif
+    return b->buf->params.size;
+}
+
 static struct dr_buffer *gl_find_dr_buffer(struct gl_video *p, uint8_t *ptr)
 {
     for (int i = 0; i < p->num_dr_buffers; i++) {
         struct dr_buffer *buffer = &p->dr_buffers[i];
-        uint8_t *bufptr = buffer->buf->data;
-        size_t size = buffer->buf->params.size;
+        uint8_t *bufptr = dr_data(buffer);
+        size_t size = dr_size(buffer);
         if (ptr >= bufptr && ptr < bufptr + size)
             return buffer;
     }
@@ -1085,7 +1118,7 @@ again:;
         if (!buffer->mpi)
             continue;
 
-        bool res = p->ra->fns->buf_poll(p->ra, buffer->buf);
+        bool res = buffer->buf ? p->ra->fns->buf_poll(p->ra, buffer->buf) : true;
         if (res || force) {
             // Unreferencing the image could cause gl_video_dr_free_buffer()
             // to be called by the talloc destructor (if it was the last
@@ -1456,7 +1489,10 @@ static void copy_image(struct gl_video *p, unsigned int *offset, struct image im
         // the four texels exactly and blend the rebuilt values here.
         mp_assert(count == 1);
         GLSLF("{\n");
-        GLSLF("highp vec2 bsz = vec2(textureSize(texture%d, 0));\n", id);
+        if (img.linear16)
+            GLSLF("highp vec2 bsz = texture_size%d;\n", id);
+        else
+            GLSLF("highp vec2 bsz = vec2(textureSize(texture%d, 0));\n", id);
         GLSLF("highp vec2 bp = texcoord%d * bsz - vec2(0.5);\n", id);
         GLSL(highp vec2 bfl = floor(bp);)
         GLSL(highp vec2 bf = bp - bfl;)
@@ -1464,6 +1500,20 @@ static void copy_image(struct gl_video *p, unsigned int *offset, struct image im
         GLSL(ivec2 bmax = ivec2(bsz) - ivec2(1);)
         const char *taps[4] = {"b00", "b10", "b01", "b11"};
         for (int t = 0; t < 4; t++) {
+            if (img.linear16) {
+                // Tizen zero-copy: the plane is the decoder's own buffer, two
+                // samples per RGBA8 texel (bytes b, g = first; r, a = second).
+                GLSLF("highp float %s;\n", taps[t]);
+                GLSLF("{ ivec2 q = clamp(bi + ivec2(%d, %d), ivec2(0), bmax);\n",
+                      t & 1, t >> 1);
+                GLSLF("int o = %d + q.y * %d + q.x * 2; int ti = o >> 2;\n",
+                      img.lin_off, img.lin_stride);
+                GLSLF("highp vec4 tx = texelFetch(texture%d, ivec2(ti %% %d, ti / %d), 0);\n",
+                      id, img.lin_row, img.lin_row);
+                GLSLF("%s = dot((o & 2) == 0 ? tx.bg : tx.ra, vec2(%f, %f)); }\n",
+                      taps[t], 255.0 / 65535.0, 65280.0 / 65535.0);
+                continue;
+            }
             GLSLF("highp float %s = dot(texelFetch(texture%d, clamp(bi + "
                   "ivec2(%d, %d), ivec2(0), bmax), 0).rg, vec2(%f, %f));\n",
                   taps[t], id, t & 1, t >> 1, 255.0 / 65535.0,
@@ -3964,6 +4014,36 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
             timer_pool_stop(p->upload_timer);
             goto error;
         }
+        plane->ext_tex = NULL;
+#if HAVE_TIZEN_ESPLUS
+        struct dr_buffer *zc = gl_find_dr_buffer(p, mpi->planes[n]);
+        if (zc && zc->tbm) {
+            if (zc->flushed_id != id) {
+                if (!tbm_dr_flush(zc->tbm, p->log)) {
+                    timer_pool_stop(p->upload_timer);
+                    goto error;
+                }
+                zc->flushed_id = id;
+            }
+            struct ra_tex *tex = NULL;
+            if (tbm_dr_texture(zc->tbm, p->ra, p->log))
+                tex = tbm_dr_plane(zc->tbm, p->ra, n, plane->w, plane->h);
+            if (!tex) {
+                timer_pool_stop(p->upload_timer);
+                goto error;
+            }
+            plane->ext_tex = tex;
+            plane->flipped = false;
+            plane->lin_off = mpi->planes[n] - zc->tbm->data;
+            plane->lin_stride = mpi->stride[n];
+            plane->lin_row = zc->tbm->row_texels;
+            if (!p->using_dr_path) {
+                p->using_dr_path = true;
+                MP_INFO(p, "tbm zero-copy: pictures read straight from the decoder\n");
+            }
+            continue;
+        }
+#endif
 
         struct ra_tex_upload_params params = {
             .tex = plane->tex,
@@ -4525,9 +4605,14 @@ static void gl_video_dr_free_buffer(void *opaque, uint8_t *data)
 
     for (int n = 0; n < p->num_dr_buffers; n++) {
         struct dr_buffer *buffer = &p->dr_buffers[n];
-        if (buffer->buf->data == data) {
+        if (dr_data(buffer) == data) {
             mp_assert(!buffer->mpi); // can't be freed while it has a ref
-            ra_buf_free(p->ra, &buffer->buf);
+#if HAVE_TIZEN_ESPLUS
+            if (buffer->tbm)
+                tbm_dr_free(buffer->tbm, p->ra);
+#endif
+            if (buffer->buf)
+                ra_buf_free(p->ra, &buffer->buf);
             MP_TARRAY_REMOVE_AT(p->dr_buffers, p->num_dr_buffers, n);
             return;
         }
@@ -4539,6 +4624,27 @@ static void gl_video_dr_free_buffer(void *opaque, uint8_t *data)
 struct mp_image *gl_video_get_image(struct gl_video *p, int imgfmt, int w, int h,
                                     int stride_align, int flags)
 {
+#if HAVE_TIZEN_ESPLUS
+    // Tizen zero-copy for 16 bit planar video uploaded as byte pairs (Hi10P):
+    // CPU-cached Tizen buffers, so the slow-DR check below does not apply.
+    struct ra_imgfmt_desc zdesc;
+    if (tbm_dr_enabled() && gl_video_check_format(p, imgfmt) &&
+        ra_get_imgfmt_desc(p->ra, imgfmt, &zdesc) && zdesc.bytes16)
+    {
+        int zsize = mp_image_get_alloc_size(imgfmt, w, h, stride_align);
+        struct tbm_dr *zc = zsize > 0 ? tbm_dr_alloc(p, p->log, zsize + stride_align) : NULL;
+        if (zc) {
+            MP_TARRAY_GROW(p, p->dr_buffers, p->num_dr_buffers);
+            p->dr_buffers[p->num_dr_buffers++] = (struct dr_buffer){ .tbm = zc };
+            struct mp_image *res = mp_image_from_buffer(imgfmt, w, h, stride_align,
+                                                        zc->data, zsize + stride_align,
+                                                        p, gl_video_dr_free_buffer);
+            if (!res)
+                gl_video_dr_free_buffer(p, zc->data);
+            return res;
+        }
+    }
+#endif
     if (flags & VO_DR_FLAG_HOST_CACHED) {
         if (p->ra->caps & RA_CAP_SLOW_DR) {
             MP_VERBOSE(p, "DR path suspected slow/uncached, disabling.\n");

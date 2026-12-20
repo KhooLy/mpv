@@ -1,0 +1,204 @@
+/*
+ * Zero-copy direct rendering on Tizen (Fluxa): the decoder writes each
+ * picture into a CPU-cached Tizen buffer (tbm), which the GPU reads as an
+ * imported EGLImage, so no picture is copied for upload.
+ *
+ * On the S95C, GL buffer memory is uncached (the decoder reading reference
+ * pictures from it was very slow), while tbm surfaces are cached. A CPU write
+ * becomes visible to the GPU when the surface is unmapped; the mapping keeps
+ * its address, so tbm_dr_flush() unmaps and maps again once a picture is
+ * complete, before the GPU reads it.
+ *
+ * The surface is ARGB8888 used as raw bytes: 16 bit samples sit two per
+ * texel, and the renderer rebuilds them from exact texel fetches.
+ *
+ * This file is part of mpv. LGPL 2.1 or later.
+ */
+
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "common/msg.h"
+#include "mpv_talloc.h"
+#include "osdep/threads.h"
+#include "video/out/gpu/ra.h"
+#include "ra_gl.h"
+#include "tbm_dr.h"
+
+#define TBM_FORMAT_ARGB8888 0x34325241 // "AR24"
+#define EGL_NATIVE_SURFACE_TIZEN 0x32A1
+#define EGL_IMAGE_PRESERVED_KHR 0x30D2
+#define EGL_NONE 0x3038
+#define GL_TEXTURE_EXTERNAL_OES 0x8D65
+
+typedef struct {
+    unsigned char *ptr;
+    uint32_t size, offset, stride;
+    int reserved[3];
+} tbm_plane;
+
+typedef struct {
+    uint32_t width, height, format, bpp, size, num_planes;
+    tbm_plane planes[4];
+} tbm_info;
+
+static struct {
+    bool tried, ok;
+    void *(*bufmgr_init)(int);
+    void *(*create)(int, int, uint32_t);
+    int (*map)(void *, int, tbm_info *);
+    int (*unmap)(void *);
+    int (*destroy)(void *);
+    void *(*get_display)(void);
+    void *(*get_proc)(const char *);
+    void *(*create_image)(void *, void *, unsigned, void *, const int *);
+    unsigned (*destroy_image)(void *, void *);
+    void (*target_texture)(unsigned, void *);
+} fn;
+
+static mp_static_mutex load_lock = MP_STATIC_MUTEX_INITIALIZER;
+
+static bool load(struct mp_log *log)
+{
+    mp_mutex_lock(&load_lock);
+    if (!fn.tried) {
+        fn.tried = true;
+        void *tbm = dlopen("libtbm.so.1", RTLD_NOW);
+        void *egl = dlopen("libEGL.so.1", RTLD_NOW);
+        if (!egl)
+            egl = dlopen("libEGL.so", RTLD_NOW);
+        if (tbm && egl) {
+            fn.bufmgr_init = dlsym(tbm, "tbm_bufmgr_init");
+            fn.create = dlsym(tbm, "tbm_surface_create");
+            fn.map = dlsym(tbm, "tbm_surface_map");
+            fn.unmap = dlsym(tbm, "tbm_surface_unmap");
+            fn.destroy = dlsym(tbm, "tbm_surface_destroy");
+            fn.get_display = dlsym(egl, "eglGetCurrentDisplay");
+            fn.get_proc = dlsym(egl, "eglGetProcAddress");
+        }
+        if (fn.get_proc) {
+            fn.create_image = fn.get_proc("eglCreateImageKHR");
+            fn.destroy_image = fn.get_proc("eglDestroyImageKHR");
+            fn.target_texture = fn.get_proc("glEGLImageTargetTexture2DOES");
+        }
+        fn.ok = fn.bufmgr_init && fn.create && fn.map && fn.unmap &&
+                fn.destroy && fn.get_display && fn.create_image &&
+                fn.destroy_image && fn.target_texture;
+        if (fn.ok)
+            fn.bufmgr_init(-1);
+        mp_info(log, "tbm zero-copy: %s\n", fn.ok ? "available" : "not available");
+    }
+    bool ok = fn.ok;
+    mp_mutex_unlock(&load_lock);
+    return ok;
+}
+
+bool tbm_dr_enabled(void)
+{
+    const char *env = getenv("MPV_TBM_DR");
+    return env && strcmp(env, "1") == 0;
+}
+
+struct tbm_dr *tbm_dr_alloc(void *ta_parent, struct mp_log *log, size_t size)
+{
+    if (!load(log))
+        return NULL;
+    // 1024 texels a row; the surface's own stride decides the real row size.
+    int row_texels = 1024;
+    int rows = (size + row_texels * 4 - 1) / (row_texels * 4) + 1;
+    void *surface = fn.create(row_texels, rows, TBM_FORMAT_ARGB8888);
+    if (!surface) {
+        mp_warn(log, "tbm zero-copy: surface %dx%d not created\n", row_texels, rows);
+        return NULL;
+    }
+    tbm_info info = {0};
+    if (fn.map(surface, 3, &info) || !info.planes[0].ptr ||
+        (info.planes[0].stride & 3) ||
+        (size_t)info.planes[0].stride * rows < size)
+    {
+        mp_warn(log, "tbm zero-copy: map failed\n");
+        fn.destroy(surface);
+        return NULL;
+    }
+    struct tbm_dr *dr = talloc_zero(ta_parent, struct tbm_dr);
+    dr->surface = surface;
+    dr->data = info.planes[0].ptr;
+    dr->size = (size_t)info.planes[0].stride * rows;
+    dr->row_texels = info.planes[0].stride / 4;
+    dr->rows = rows;
+    return dr;
+}
+
+bool tbm_dr_flush(struct tbm_dr *dr, struct mp_log *log)
+{
+    tbm_info info = {0};
+    fn.unmap(dr->surface);
+    if (fn.map(dr->surface, 3, &info) || info.planes[0].ptr != dr->data) {
+        mp_err(log, "tbm zero-copy: the mapping moved (%p -> %p)\n",
+               (void *)dr->data, (void *)info.planes[0].ptr);
+        return false;
+    }
+    return true;
+}
+
+bool tbm_dr_texture(struct tbm_dr *dr, struct ra *ra, struct mp_log *log)
+{
+    if (dr->gl_texture)
+        return true;
+    GL *gl = ra_gl_get(ra);
+    void *display = fn.get_display();
+    const int attributes[] = {EGL_IMAGE_PRESERVED_KHR, 1, EGL_NONE};
+    dr->image = fn.create_image(display, NULL, EGL_NATIVE_SURFACE_TIZEN,
+                                dr->surface, attributes);
+    if (!dr->image) {
+        mp_err(log, "tbm zero-copy: eglCreateImageKHR failed\n");
+        return false;
+    }
+    gl->GenTextures(1, &dr->gl_texture);
+    gl->BindTexture(GL_TEXTURE_2D, dr->gl_texture);
+    fn.target_texture(GL_TEXTURE_2D, dr->image);
+    gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    gl->BindTexture(GL_TEXTURE_2D, 0);
+    return true;
+}
+
+struct ra_tex *tbm_dr_plane(struct tbm_dr *dr, struct ra *ra, int n, int w, int h)
+{
+    if (n < 0 || n >= 4)
+        return NULL;
+    if (dr->planes[n] && (dr->planes[n]->params.w != w || dr->planes[n]->params.h != h))
+        ra_tex_free(ra, &dr->planes[n]);
+    if (!dr->planes[n]) {
+        struct ra_tex_params params = {
+            .dimensions = 2,
+            .w = w, .h = h, .d = 1,
+            .format = ra_find_unorm_format(ra, 1, 4),
+            .render_src = true,
+        };
+        if (!params.format)
+            return NULL;
+        dr->planes[n] = ra_create_wrapped_tex(ra, &params, dr->gl_texture);
+    }
+    return dr->planes[n];
+}
+
+void tbm_dr_free(struct tbm_dr *dr, struct ra *ra)
+{
+    if (!dr)
+        return;
+    for (int n = 0; n < 4; n++)
+        ra_tex_free(ra, &dr->planes[n]);
+    if (dr->gl_texture) {
+        GL *gl = ra_gl_get(ra);
+        gl->DeleteTextures(1, &dr->gl_texture);
+    }
+    if (dr->image)
+        fn.destroy_image(fn.get_display(), dr->image);
+    fn.unmap(dr->surface);
+    fn.destroy(dr->surface);
+    talloc_free(dr);
+}

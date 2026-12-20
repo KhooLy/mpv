@@ -1479,6 +1479,7 @@ if features['tizen-esplus']
                      'video/decode/vd_esplus.c',
                      'video/out/hwdec/hwdec_esplus.c',
                      'video/out/tizen_esplus.c',
+                     'video/out/opengl/tbm_dr.c',
                      'video/out/tizen_dlog_tap.c')
 endif
 
