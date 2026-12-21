@@ -177,6 +177,7 @@ static void get_state(struct ao *ao, struct mp_pcm_state *state)
 
     drain_queue(ao);
     esplus_poll(p->esplus);
+    ao->cap_written = esplus_video_active(p->esplus);
 
     double queued = 0;
     for (int n = 0; n < p->num_queued; n++)

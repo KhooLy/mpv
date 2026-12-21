@@ -315,9 +315,10 @@ double ao_get_delay(struct ao *ao)
         // write_frames drivers have already taken this frame, and count it in
         // their own delay; it only stays here until the next write. Counting
         // it again made the delay grow with the packet (FLAC 85 ms, AAC 21,
-        // Opus 20). Cap it at an AAC packet, so all codecs get the timing
-        // the TV subtitle delay was tuned with.
-        if (ao->driver->write_frames)
+        // Opus 20). While the TV decodes the video, cap it at an AAC packet,
+        // so all codecs get the timing the TV subtitle delay was tuned with.
+        // Videos mpv draws itself (Hi10P) keep their timing.
+        if (ao->cap_written)
             held = MPMIN(held, (int)(ao->samplerate * 1024LL / 48000));
         pending += held;
     }

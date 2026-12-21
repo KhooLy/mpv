@@ -66,6 +66,8 @@ void esplus_play(struct esplus *e, bool play);
 void esplus_pause(struct esplus *e, bool paused);
 void esplus_poll(struct esplus *e);
 bool esplus_started(struct esplus *e);
+// The TV itself decodes and shows the video of this session.
+bool esplus_video_active(struct esplus *e);
 double esplus_time(struct esplus *e);
 // esplus_time() for the render thread: MP_NOPTS_VALUE instead of waiting
 // while the session is busy (opening, seeking).

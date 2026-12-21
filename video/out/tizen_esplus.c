@@ -1065,6 +1065,14 @@ void esplus_pause(struct esplus *e, bool paused)
     mp_mutex_unlock(&lock);
 }
 
+bool esplus_video_active(struct esplus *e)
+{
+    mp_mutex_lock(&lock);
+    bool active = e->configured[ESPLUS_VIDEO];
+    mp_mutex_unlock(&lock);
+    return active;
+}
+
 bool esplus_started(struct esplus *e)
 {
     mp_mutex_lock(&lock);
