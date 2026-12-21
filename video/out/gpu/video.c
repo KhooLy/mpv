@@ -208,6 +208,7 @@ struct gl_video {
     int zc_pics, zc_read, zc_read_bad, zc_texels_bad, zc_changed;
     // Subtitles over Samsung's video plane (esplus_sub_pts).
     bool esplus_lead_read, esplus_lead_on;
+    void *esplus_lead_for;  // esplus session the "auto" lead was read for
     int esplus_lead_ms;     // MPV_ESPLUS_SUB_LEAD
     int64_t esplus_log_at;
 
@@ -3886,11 +3887,23 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
     double pts = img->pts;
     if (img->imgfmt != IMGFMT_ESPLUS || pts == MP_NOPTS_VALUE)
         return pts;
+    if (p->esplus_lead_read && p->esplus_lead_for != (void *)img->planes[3]) {
+        const char *e2 = getenv("MPV_ESPLUS_SUB_LEAD");
+        if (e2 && strcmp(e2, "auto") == 0)
+            p->esplus_lead_read = false;   // new video: read its delay
+    }
     if (!p->esplus_lead_read) {
+        p->esplus_lead_for = (void *)img->planes[3];
         p->esplus_lead_read = true;
         const char *env = getenv("MPV_ESPLUS_SUB_LEAD");
         p->esplus_lead_on = env && env[0] && strcmp(env, "off") != 0;
         p->esplus_lead_ms = p->esplus_lead_on ? atoi(env) : 0;
+        // "auto": the TV's own delay model of its video plane, read once.
+        if (env && strcmp(env, "auto") == 0) {
+            int d = img->planes[3] ? esplus_display_delay_ms((void *)img->planes[3]) : -1;
+            p->esplus_lead_on = d > 0;
+            p->esplus_lead_ms = d > 0 ? -d : 0;
+        }
         if (p->esplus_lead_on) {
             MP_INFO(p, "esplus subtitles: graphics %d ms behind the video plane\n",
                     p->esplus_lead_ms);

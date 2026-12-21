@@ -1,4 +1,8 @@
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <sys/ioctl.h>
 #include <math.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -135,6 +139,7 @@ struct esplus {
     mp_mutex roi_lock;
     void (*wakeup[2])(void *ctx);
     void *wakeup_ctx[2];
+    int display_delay_ms;   // 0 = not read yet, -1 = unavailable
 };
 
 static mp_static_mutex lock = MP_STATIC_MUTEX_INITIALIZER;
@@ -685,6 +690,7 @@ bool esplus_video_open(struct esplus *e, const struct esplus_video_info *info)
     e->vcodec = info->codec_data_len > 0
         ? talloc_memdup(e, (void *)info->codec_data, info->codec_data_len) : NULL;
     e->vinfo = *info;
+    e->display_delay_ms = 0;   // read again for this frame rate
     e->vinfo.codec_data = e->vcodec;
     ok = set_video(e, &e->vinfo);
 done:
@@ -1088,4 +1094,84 @@ double esplus_time_nowait(struct esplus *e)
         t = ms / 1e3;
     mp_mutex_unlock(&lock);
     return t;
+}
+
+// Samsung display driver (sdp_drm), read-only GET_STATUS queries, found by
+// static analysis of the S95C firmware:
+//  - type 5 (DELAY_INFO): the driver's fixed model of the video plane's
+//    delay for a frame rate (169 ms for 23.976p progressive, select 1);
+//  - type 22 (GVSYNC_INFO): extra frames the motion processing (FRC) holds
+//    video back in the current mode (0-2 output frames).
+// Graphics (Fluxa's window with the subtitles) skip both.
+struct sdp_get_status { uint32_t type, pad; uint64_t in_ptr, out_ptr; };
+struct sdp_delay_in {
+    uint32_t plane_id, rsv0[3];
+    uint16_t fps_x100;
+    uint8_t progressive, rsv1[5];
+    uint8_t select, rsv2[7];
+};
+#define SDP_GET_STATUS 0xC0186459u
+#define DRM_SET_CLIENT_CAP 0x4010640du
+#define DRM_GET_PLANE_RES 0xC01064B5u
+
+static int sdp_ioctl(int fd, uint32_t type, void *in, void *out)
+{
+    struct sdp_get_status req = {.type = type, .in_ptr = (uintptr_t)in,
+                                 .out_ptr = (uintptr_t)out};
+    int r;
+    do {
+        r = ioctl(fd, SDP_GET_STATUS, &req);
+    } while (r == -1 && (errno == EINTR || errno == EAGAIN));
+    return r ? -errno : 0;
+}
+
+int esplus_display_delay_ms(struct esplus *e)
+{
+    if (!e)
+        return -1;
+    if (e->display_delay_ms)
+        return e->display_delay_ms;
+    e->display_delay_ms = -1;
+    unsigned num = e->vinfo.framerate_num, den = e->vinfo.framerate_den;
+    unsigned fps_x100 = den ? (unsigned)((num * 100ull + den / 2) / den) : 0;
+    if (fps_x100 < 1000 || fps_x100 > 12000) {
+        MP_WARN(e, "display delay: no frame rate (%u/%u)\n", num, den);
+        return -1;
+    }
+    int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        MP_WARN(e, "display delay: /dev/dri/card0: %s\n", mp_strerror(errno));
+        return -1;
+    }
+    uint64_t cap[2] = {2 /* universal planes */, 1};
+    ioctl(fd, DRM_SET_CLIENT_CAP, cap);
+    uint32_t planes[64];
+    struct { uint64_t ptr; uint32_t count, pad; } res = {(uintptr_t)planes, 64, 0};
+    int nplanes = 0;
+    if (ioctl(fd, DRM_GET_PLANE_RES, &res) == 0)
+        nplanes = MPMIN(res.count, 64);
+    uint64_t model = 0;
+    int plane = -1, err = -ENODEV;
+    for (int i = 0; i < nplanes && plane < 0; i++) {
+        struct sdp_delay_in in = {.plane_id = planes[i], .fps_x100 = fps_x100,
+                                  .progressive = 1, .select = 1};
+        err = sdp_ioctl(fd, 5, &in, &model);
+        if (!err)
+            plane = planes[i];
+    }
+    uint32_t gap[2] = {0};
+    int gap_err = sdp_ioctl(fd, 22, NULL, gap);
+    close(fd);
+    if (plane < 0 || model == 0 || model > 1000) {
+        MP_WARN(e, "display delay: model query failed (%d planes, error %d)\n",
+                nplanes, err);
+        return -1;
+    }
+    unsigned gap_frames = gap_err ? 0 : MPMIN(gap[0], 4);
+    e->display_delay_ms = (int)model + (int)lrint(gap_frames * 1000.0 / 60);
+    MP_INFO(e, "display delay: TV model %d ms for %.3f fps (plane %d), motion "
+            "processing %u frames%s, video %d ms behind graphics\n", (int)model,
+            fps_x100 / 100.0, plane, gap_frames, gap_err ? " (query failed)" : "",
+            e->display_delay_ms);
+    return e->display_delay_ms;
 }

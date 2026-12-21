@@ -70,3 +70,6 @@ double esplus_time(struct esplus *e);
 // esplus_time() for the render thread: MP_NOPTS_VALUE instead of waiting
 // while the session is busy (opening, seeking).
 double esplus_time_nowait(struct esplus *e);
+// The TV's own model of how much later its video plane reaches the screen
+// than the graphics plane, in ms (read-only display-driver queries), or -1.
+int esplus_display_delay_ms(struct esplus *e);
