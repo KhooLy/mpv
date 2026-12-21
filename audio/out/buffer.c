@@ -310,8 +310,17 @@ double ao_get_delay(struct ao *ao)
     }
 
     int64_t pending = mp_async_queue_get_samples(p->queue);
-    if (p->pending)
-        pending += mp_aframe_get_size(p->pending);
+    if (p->pending) {
+        int held = mp_aframe_get_size(p->pending);
+        // write_frames drivers have already taken this frame, and count it in
+        // their own delay; it only stays here until the next write. Counting
+        // it again made the delay grow with the packet (FLAC 85 ms, AAC 21,
+        // Opus 20). Cap it at an AAC packet, so all codecs get the timing
+        // the TV subtitle delay was tuned with.
+        if (ao->driver->write_frames)
+            held = MPMIN(held, (int)(ao->samplerate * 1024LL / 48000));
+        pending += held;
+    }
 
     mp_mutex_unlock(&p->lock);
     return driver_delay + pending / (double)ao->samplerate;
