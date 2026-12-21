@@ -212,11 +212,6 @@ struct gl_video {
     void *esplus_lead_for;  // esplus session the "auto" lead was read for
     int esplus_lead_ms;     // MPV_ESPLUS_SUB_LEAD
     int64_t esplus_log_at;
-    double esplus_tvoff[9]; // recent TV clock minus player clock, s
-    int esplus_tvoff_n, esplus_tvoff_i;
-    long esplus_lead_frames; // whole frames the subtitles are shifted by
-    bool esplus_lead_locked; // shift fixed for this video
-    int64_t esplus_tvoff_at;
 
     bool using_dr_path;
 
@@ -3891,10 +3886,6 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
 {
     struct mp_image *img = frame->current;
     double pts = img->pts;
-    if (img->imgfmt != IMGFMT_ESPLUS) {
-        esplus_present_ahead_us = 0;
-        esplus_slot_frames = 0;
-    }
     if (img->imgfmt != IMGFMT_ESPLUS || pts == MP_NOPTS_VALUE)
         return pts;
     if (p->esplus_lead_read && p->esplus_lead_for != (void *)img->planes[3]) {
@@ -3909,9 +3900,6 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
         p->esplus_lead_on = env && env[0] && strcmp(env, "off") != 0;
         p->esplus_lead_ms = p->esplus_lead_on ? atoi(env) : 0;
         p->esplus_lead_auto = false;
-        p->esplus_tvoff_n = p->esplus_tvoff_i = 0;
-        p->esplus_lead_locked = false;
-        esplus_slot_frames = 0;
         // "auto": the TV's own delay model of its video plane, read once.
         if (env && strcmp(env, "auto") == 0) {
             int d = img->planes[3] ? esplus_display_delay_ms((void *)img->planes[3]) : -1;
@@ -3933,71 +3921,12 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
     double clock = frame->pts > 0 && !frame->still
                    ? pts + MP_TIME_NS_TO_S(now - frame->pts) : MP_NOPTS_VALUE;
     double out = pts;
-    if (p->esplus_lead_auto && !p->esplus_lead_locked && clock != MP_NOPTS_VALUE &&
-        img->planes[3] &&
-        now - p->esplus_tvoff_at > MP_TIME_MS_TO_NS(250)) {
-        // How far the TV's own playback clock runs ahead of the player's:
-        // about 20 ms for HEVC, 85 ms for H.264 on an S95C. Sampled live,
-        // the median of the last 9 readings, so seeks and stray reads pass.
-        p->esplus_tvoff_at = now;
-        double tv = esplus_time_nowait((void *)img->planes[3]);
-        if (tv != MP_NOPTS_VALUE && fabs(tv - clock) < 0.4) {
-            p->esplus_tvoff[p->esplus_tvoff_i] = tv - clock;
-            p->esplus_tvoff_i = (p->esplus_tvoff_i + 1) % 9;
-            if (p->esplus_tvoff_n < 9)
-                p->esplus_tvoff_n++;
-        }
-    }
     if (p->esplus_lead_auto && frame->duration > 0) {
-        // Fluxa's picture reaches the screen about when this frame is due;
-        // the TV shows its video esplus_lead_ms later, at its own clock, which
-        // runs tvoff ahead of the player's: draw the subtitles of the frame
-        // on screen then, in whole frames, nearest.
+        // Fluxa's picture reaches the screen about when this frame is due, and
+        // the TV shows the frame itself esplus_lead_ms later: draw the
+        // subtitles of the frame shown then, in whole frames, nearest.
         double dur = MP_TIME_NS_TO_S(frame->duration);
-        double off = 0, spread = 1;
-        if (p->esplus_tvoff_n >= 3) {
-            double s[9];
-            int n = p->esplus_tvoff_n;
-            memcpy(s, p->esplus_tvoff, sizeof(s));
-            for (int a = 1; a < n; a++)
-                for (int b = a; b > 0 && s[b - 1] > s[b]; b--)
-                    MPSWAP(double, s[b - 1], s[b]);
-            off = s[n / 2];
-            spread = s[n - 1] - s[0];
-        }
-        // Whole frames, the frame at or before the ideal time (Kaguya, HEVC:
-        // 5 frames; Dress-Up Darling, H.264: 3, both filmed right). Decided
-        // in the first ~2 s of a video, then fixed: changing it while
-        // playing moved signs off their cuts.
-        if (!p->esplus_lead_locked) {
-            double total = p->esplus_lead_ms / 1e3 + off;
-            p->esplus_lead_frames = lrint(floor(total / dur + 1e-3));
-            esplus_present_ahead_us = 0;
-            // Refresh slots: each picture is handed over in the refresh slot
-            // of the video frame whose subtitles it carries (vo_libmpv asks
-            // esplus_slot_target), about 15 ms before it is due; draw the
-            // subtitles of that frame.
-            int64_t vb, per;
-            if (esplus_vblank(&vb, &per)) {
-                double rp = per / 1e9;
-                long s = lrint((esplus_slot_refreshes() * rp - off - rp / 2 + 0.018) / dur);
-                if (s > 0) {
-                    p->esplus_lead_frames = -s;
-                    esplus_slot_tvoff_us = (int)lrint(off * 1e6);
-                    esplus_slot_frames = (int)s;
-                }
-            }
-            // Lock only once the last 9 readings agree: right after a start
-            // the TV clock can read 140 ms off for a while (Kaguya locked at
-            // 2 frames instead of 5 from +158 ms).
-            if (p->esplus_tvoff_n >= 9 && spread < 0.012) {
-                p->esplus_lead_locked = true;
-                MP_INFO(p, "esplus subtitles: shift fixed at %ld frames, refresh slots %s (TV clock %+.0f ms spread %.0f ms, %d refreshes)\n",
-                        -p->esplus_lead_frames, esplus_slot_frames ? "on" : "off (no vblank)",
-                        off * 1e3, spread * 1e3, esplus_slot_refreshes());
-            }
-        }
-        out = pts + p->esplus_lead_frames * dur;
+        out = pts + lrint(p->esplus_lead_ms / 1e3 / dur) * dur;
     } else     if (p->esplus_lead_on && clock != MP_NOPTS_VALUE) {
         double target = clock + p->esplus_lead_ms / 1e3;
         double dur = frame->duration > 0 ? MP_TIME_NS_TO_S(frame->duration) : 0;
@@ -4016,20 +3945,9 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
         char tvs[48] = "busy";
         if (tv != MP_NOPTS_VALUE)
             snprintf(tvs, sizeof(tvs), "%.3f (%+.0f ms)", tv, (tv - clock) * 1e3);
-        char slot[64] = "";
-        int64_t vb2, per2;
-        if (esplus_slot_frames && frame->duration > 0 && esplus_vblank(&vb2, &per2)) {
-            int64_t pick = frame->pts - esplus_slot_frames * frame->duration -
-                           (int64_t)esplus_slot_tvoff_us * 1000;
-            int64_t ph = (pick - vb2) % per2;
-            if (ph < 0)
-                ph += per2;
-            snprintf(slot, sizeof(slot), ", pick %.1f ms into a %.3f ms refresh",
-                     ph / 1e6, per2 / 1e6);
-        }
         MP_INFO(p, "esplus subtitles: frame %.3f drawn %.0f ms before it is due, "
-                "player clock %.3f, TV clock %s, subtitles for %.3f (%+.0f ms)%s\n",
-                pts, (pts - clock) * 1e3, clock, tvs, out, (out - pts) * 1e3, slot);
+                "player clock %.3f, TV clock %s, subtitles for %.3f (%+.0f ms)\n",
+                pts, (pts - clock) * 1e3, clock, tvs, out, (out - pts) * 1e3);
     }
     return out;
 }

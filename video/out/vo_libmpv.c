@@ -26,9 +26,6 @@
 #include "player/client.h"
 
 #include "libmpv.h"
-#if HAVE_TIZEN_ESPLUS
-#include "tizen_esplus.h"
-#endif
 
 #if HAVE_MACOS_COCOA_CB
 #include "osdep/mac/app_bridge.h"
@@ -500,13 +497,6 @@ int mpv_render_context_get_info(mpv_render_context *ctx,
                 (frame->display_synced && !frame->redraw ?
                     MPV_RENDER_FRAME_INFO_BLOCK_VSYNC : 0);
             info->target_time = frame->pts;
-#if HAVE_TIZEN_ESPLUS
-        // Subtitles over the TV's video plane: the refresh slot of the
-        // video frame whose subtitles this picture carries.
-        int64_t slot = esplus_slot_target(frame->pts, frame->duration);
-        if (slot)
-            info->target_time = slot;
-#endif
         }
         res = 0;
         break;
