@@ -3899,6 +3899,7 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
         const char *env = getenv("MPV_ESPLUS_SUB_LEAD");
         p->esplus_lead_on = env && env[0] && strcmp(env, "off") != 0;
         p->esplus_lead_ms = p->esplus_lead_on ? atoi(env) : 0;
+        p->esplus_lead_auto = false;
         // "auto": the TV's own delay model of its video plane, read once.
         if (env && strcmp(env, "auto") == 0) {
             int d = img->planes[3] ? esplus_display_delay_ms((void *)img->planes[3]) : -1;
