@@ -20,6 +20,7 @@
 #include <limits.h>
 
 #include "common/common.h"
+#include "osdep/timer.h"
 #include "common/msg.h"
 #include "video/csputils.h"
 #include "video/mp_image.h"
@@ -50,7 +51,12 @@ static const struct ra_renderpass_input vertex_vao[] = {
 struct mpgl_osd_part {
     enum sub_bitmap_format format;
     int change_id;
-    struct ra_tex *texture;
+    // Bitmaps of animated subtitles change every frame. Writing over the
+    // texture the GPU still draws the last picture with makes the driver wait
+    // for it or copy it, so changes go round robin.
+    struct ra_tex *texture;     // the one to draw with, in ring[]
+    struct ra_tex *ring[3];
+    int next;
     int w, h;
     int num_subparts;
     struct sub_bitmap *subparts;
@@ -101,7 +107,8 @@ void mpgl_osd_destroy(struct mpgl_osd *ctx)
 
     for (int n = 0; n < MAX_OSD_PARTS; n++) {
         struct mpgl_osd_part *p = ctx->parts[n];
-        ra_tex_free(ctx->ra, &p->texture);
+        for (int i = 0; i < MP_ARRAY_SIZE(p->ring); i++)
+            ra_tex_free(ctx->ra, &p->ring[i]);
     }
     talloc_free(ctx);
 }
@@ -132,7 +139,9 @@ static bool upload_osd(struct mpgl_osd *ctx, struct mpgl_osd_part *osd,
     if (!osd->texture || req_w > osd->w || req_h > osd->h ||
         osd->format != imgs->format)
     {
-        ra_tex_free(ra, &osd->texture);
+        for (int i = 0; i < MP_ARRAY_SIZE(osd->ring); i++)
+            ra_tex_free(ra, &osd->ring[i]);
+        osd->texture = NULL;
 
         osd->format = imgs->format;
         osd->w = MPMAX(32, req_w);
@@ -146,7 +155,12 @@ static bool upload_osd(struct mpgl_osd *ctx, struct mpgl_osd_part *osd,
                    ra->max_texture_wh);
             goto done;
         }
+    }
 
+    struct ra_tex **slot = &osd->ring[osd->next];
+    osd->next = (osd->next + 1) % MP_ARRAY_SIZE(osd->ring);
+    osd->texture = NULL;
+    if (!*slot) {
         struct ra_tex_params params = {
             .dimensions = 2,
             .w = osd->w,
@@ -157,20 +171,40 @@ static bool upload_osd(struct mpgl_osd *ctx, struct mpgl_osd_part *osd,
             .src_linear = true,
             .host_mutable = true,
         };
-        osd->texture = ra_tex_create(ra, &params);
-        if (!osd->texture)
+        *slot = ra_tex_create(ra, &params);
+        if (!*slot)
             goto done;
     }
 
     struct ra_tex_upload_params params = {
-        .tex = osd->texture,
+        .tex = *slot,
         .src = imgs->packed->planes[0],
         .invalidate = true,
         .rc = &(struct mp_rect){0, 0, imgs->packed_w, imgs->packed_h},
         .stride = imgs->packed->stride[0],
     };
 
+    int64_t start = mp_time_ns();
     ok = ra->fns->tex_upload(ra, &params);
+    osd->texture = *slot;
+
+    // How much of the drawing time goes into subtitle bitmaps, every 10 s.
+    static struct { int64_t since, sum, max; double mb; int n; } up;
+    int64_t now = mp_time_ns();
+    up.n++;
+    up.sum += now - start;
+    up.max = MPMAX(up.max, now - start);
+    up.mb += params.stride * (double)imgs->packed_h / 1e6;
+    if (!up.since)
+        up.since = now;
+    if (now - up.since > MP_TIME_S_TO_NS(10)) {
+        MP_INFO(ctx, "subtitle upload 10s: %d uploads, avg %.1f ms, max %.1f "
+                "ms, avg %.2f MB, texture %dx%d\n", up.n, up.sum / 1e6 / up.n,
+                up.max / 1e6, up.mb / up.n, osd->w, osd->h);
+        up.since = now;
+        up.sum = up.max = up.n = 0;
+        up.mb = 0;
+    }
 
 done:
     return ok;
