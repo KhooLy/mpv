@@ -3949,7 +3949,7 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
         // The TV's motion processing gap can change after a seek or pause:
         // read its delay again every 3 s while playing.
         if (p->esplus_delay_at) {
-            int d = esplus_display_delay_ms((void *)img->planes[3]);
+            int d = esplus_display_delay_reread((void *)img->planes[3]);
             if (d > 0 && -d != p->esplus_lead_ms) {
                 MP_INFO(p, "esplus subtitles: TV delay now %d ms (was %d)\n", d, -p->esplus_lead_ms);
                 p->esplus_lead_ms = -d;
@@ -3976,7 +3976,9 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
         // Only change the shift once the ideal is 0.2 frames past halfway, so
         // a delay near half a frame (HEVC on an S95C: 4.5 frames) does not
         // flip back and forth with clock noise.
-        double want = (p->esplus_lead_ms / 1e3 + off) / dur;
+        // Fluxa's window reaches the screen about one refresh (60 Hz) after
+        // the picture is handed over, so the video is that much less behind.
+        double want = (p->esplus_lead_ms / 1e3 + off - 1 / 60.0) / dur;
         if (!p->esplus_lead_frames_set || fabs(want - p->esplus_lead_frames) > 0.7) {
             p->esplus_lead_frames = lrint(want);
             p->esplus_lead_frames_set = true;
