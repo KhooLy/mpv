@@ -505,10 +505,40 @@ static void apply_roi(struct esplus *e)
     memcpy(e->applied_roi, roi, sizeof(roi));
 }
 
+// Test (MPV_ESPLUS_VIDEO_SYNC=1): give the window a synced video subsurface
+// before the player takes it. trackrenderer then uses that surface and the
+// display server may hold the graphics plane to the video plane (GV Sync),
+// so subtitles drawn in the window meet the TV's picture-processing delay.
+static void video_surface_sync(struct esplus *e)
+{
+    static void *done_for;
+    const char *env = getenv("MPV_ESPLUS_VIDEO_SYNC");
+    if (!env || strcmp(env, "1") != 0 || done_for == e->window)
+        return;
+    done_for = e->window;
+    void *lib = dlopen("libecore_wl2.so.1", RTLD_NOW | RTLD_GLOBAL);
+    if (!lib) {
+        MP_WARN(e, "video sync: libecore_wl2 not loadable\n");
+        return;
+    }
+    int (*create)(void *) = dlsym(lib, "ecore_wl2_window_video_surface_create");
+    void (*sync_set)(void *, int) = dlsym(lib, "ecore_wl2_window_video_surface_sync_set");
+    void *(*get)(void *) = dlsym(lib, "ecore_wl2_window_video_surface_get");
+    if (!create || !sync_set || !get) {
+        MP_WARN(e, "video sync: ecore_wl2 video surface functions missing\n");
+        return;
+    }
+    int created = create(e->window);
+    sync_set(e->window, 1);
+    MP_INFO(e, "video sync: video surface create %d, surface %p, sync on\n",
+            created, get(e->window));
+}
+
 static void setup_display(struct esplus *e)
 {
     if (!e->window)
         return;
+    video_surface_sync(e);
     if (bad(fn.set_ecore_display(e->h, DISPLAY_OVERLAY, e->window, 0, 0, e->win_w, e->win_h)))
         MP_ERR(e, "set_ecore_display failed\n");
     if (bad(fn.set_display_mode(e->h, MODE_DST_ROI)))
