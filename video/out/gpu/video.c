@@ -3891,8 +3891,10 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
 {
     struct mp_image *img = frame->current;
     double pts = img->pts;
-    if (img->imgfmt != IMGFMT_ESPLUS)
+    if (img->imgfmt != IMGFMT_ESPLUS) {
         esplus_present_ahead_us = 0;
+        esplus_slot_frames = 0;
+    }
     if (img->imgfmt != IMGFMT_ESPLUS || pts == MP_NOPTS_VALUE)
         return pts;
     if (p->esplus_lead_read && p->esplus_lead_for != (void *)img->planes[3]) {
@@ -3909,6 +3911,7 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
         p->esplus_lead_auto = false;
         p->esplus_tvoff_n = p->esplus_tvoff_i = 0;
         p->esplus_lead_locked = false;
+        esplus_slot_frames = 0;
         // "auto": the TV's own delay model of its video plane, read once.
         if (env && strcmp(env, "auto") == 0) {
             int d = img->planes[3] ? esplus_display_delay_ms((void *)img->planes[3]) : -1;
@@ -3968,15 +3971,26 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
         if (!p->esplus_lead_locked) {
             double total = p->esplus_lead_ms / 1e3 + off;
             p->esplus_lead_frames = lrint(floor(total / dur + 1e-3));
-            // What whole frames leave over, less 13 ms, from an earlier
-            // handover (the window only carries subtitles here): Kaguya
-            // filmed a frame late with none and a frame early with all 26.
-            double rest = total - p->esplus_lead_frames * dur - 0.013;
-            esplus_present_ahead_us = (int)lrint(MPCLAMP(rest, 0, 0.030) * 1e6);
+            esplus_present_ahead_us = 0;
+            // Refresh slots: each picture is handed over in the refresh slot
+            // of the video frame whose subtitles it carries (vo_libmpv asks
+            // esplus_slot_target), about 15 ms before it is due; draw the
+            // subtitles of that frame.
+            int64_t vb, per;
+            if (esplus_vblank(&vb, &per)) {
+                double rp = per / 1e9;
+                long s = lrint((esplus_slot_refreshes() * rp - off - rp / 2 + 0.018) / dur);
+                if (s > 0) {
+                    p->esplus_lead_frames = -s;
+                    esplus_slot_tvoff_us = (int)lrint(off * 1e6);
+                    esplus_slot_frames = (int)s;
+                }
+            }
             if (p->esplus_tvoff_n >= 9) {
                 p->esplus_lead_locked = true;
-                MP_INFO(p, "esplus subtitles: shift fixed at %ld frames, shown %d ms early (TV clock %+.0f ms)\n",
-                        -p->esplus_lead_frames, esplus_present_ahead_us / 1000, off * 1e3);
+                MP_INFO(p, "esplus subtitles: shift fixed at %ld frames, refresh slots %s (TV clock %+.0f ms, %d refreshes)\n",
+                        -p->esplus_lead_frames, esplus_slot_frames ? "on" : "off (no vblank)",
+                        off * 1e3, esplus_slot_refreshes());
             }
         }
         out = pts + p->esplus_lead_frames * dur;
@@ -3998,9 +4012,20 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
         char tvs[48] = "busy";
         if (tv != MP_NOPTS_VALUE)
             snprintf(tvs, sizeof(tvs), "%.3f (%+.0f ms)", tv, (tv - clock) * 1e3);
+        char slot[64] = "";
+        int64_t vb2, per2;
+        if (esplus_slot_frames && frame->duration > 0 && esplus_vblank(&vb2, &per2)) {
+            int64_t pick = frame->pts - esplus_slot_frames * frame->duration -
+                           (int64_t)esplus_slot_tvoff_us * 1000;
+            int64_t ph = (pick - vb2) % per2;
+            if (ph < 0)
+                ph += per2;
+            snprintf(slot, sizeof(slot), ", pick %.1f ms into a %.3f ms refresh",
+                     ph / 1e6, per2 / 1e6);
+        }
         MP_INFO(p, "esplus subtitles: frame %.3f drawn %.0f ms before it is due, "
-                "player clock %.3f, TV clock %s, subtitles for %.3f (%+.0f ms)\n",
-                pts, (pts - clock) * 1e3, clock, tvs, out, (out - pts) * 1e3);
+                "player clock %.3f, TV clock %s, subtitles for %.3f (%+.0f ms)%s\n",
+                pts, (pts - clock) * 1e3, clock, tvs, out, (out - pts) * 1e3, slot);
     }
     return out;
 }

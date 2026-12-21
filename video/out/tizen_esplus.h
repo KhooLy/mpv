@@ -78,3 +78,13 @@ int esplus_display_delay_ms(struct esplus *e);
 // (us): set while subtitles are drawn over the TV's video plane, 0 otherwise.
 // vo_libmpv moves MPV_RENDER_PARAM_NEXT_FRAME_INFO's target_time by it.
 extern _Atomic int esplus_present_ahead_us;
+
+// Refresh-slot timing for subtitles over the TV's video plane: content frames
+// the subtitles are drawn back by (0 = off) and the TV clock's lead.
+extern _Atomic int esplus_slot_frames;
+extern _Atomic int esplus_slot_tvoff_us;
+bool esplus_vblank(int64_t *last_ns, int64_t *period_ns);
+int esplus_slot_refreshes(void);
+// When the app should be told a frame is due so that it hands the picture over
+// in the refresh slot of the matching video frame; 0 when not in use.
+int64_t esplus_slot_target(int64_t due_ns, int64_t dur_ns);

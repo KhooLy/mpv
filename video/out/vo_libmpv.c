@@ -501,9 +501,11 @@ int mpv_render_context_get_info(mpv_render_context *ctx,
                     MPV_RENDER_FRAME_INFO_BLOCK_VSYNC : 0);
             info->target_time = frame->pts;
 #if HAVE_TIZEN_ESPLUS
-        // Subtitles over the TV's video plane: show the picture earlier by
-        // the part of a frame the subtitle shift could not cover.
-        info->target_time -= (int64_t)esplus_present_ahead_us * 1000;
+        // Subtitles over the TV's video plane: the refresh slot of the
+        // video frame whose subtitles this picture carries.
+        int64_t slot = esplus_slot_target(frame->pts, frame->duration);
+        if (slot)
+            info->target_time = slot;
 #endif
         }
         res = 0;

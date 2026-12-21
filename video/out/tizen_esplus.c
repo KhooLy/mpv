@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <time.h>
 #include <sys/ioctl.h>
 #include <math.h>
 #include <signal.h>
@@ -1183,3 +1184,78 @@ int esplus_display_delay_ms(struct esplus *e)
 }
 
 _Atomic int esplus_present_ahead_us;
+
+_Atomic int esplus_slot_frames;
+_Atomic int esplus_slot_tvoff_us;
+
+// The last panel refresh on mpv's clock (ns) and the refresh period, from the
+// display driver's vblank counter (DRM_IOCTL_WAIT_VBLANK, relative 0, which
+// only reads it). Render thread only.
+bool esplus_vblank(int64_t *last_ns, int64_t *period_ns)
+{
+    static int fd = -2;
+    static uint32_t seq0;
+    static int64_t t0, period = 16666667;
+    if (fd == -2)
+        fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    union {
+        struct { uint32_t type, sequence; unsigned long signal; } req;
+        struct { uint32_t type, sequence; long sec, usec; } rep;
+    } vbl = {.req = {.type = 0x1 /* _DRM_VBLANK_RELATIVE */, .sequence = 0}};
+    if (ioctl(fd, _IOWR('d', 0x3a, vbl), &vbl) != 0)
+        return false;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t mono = ts.tv_sec * INT64_C(1000000000) + ts.tv_nsec;
+    int64_t vb = vbl.rep.sec * INT64_C(1000000000) + vbl.rep.usec * INT64_C(1000);
+    if (vb <= 0 || mono < vb || mono - vb > INT64_C(100000000))
+        return false;
+    uint32_t n = vbl.rep.sequence - seq0;
+    if (!t0 || n > 7200) {
+        t0 = vb;
+        seq0 = vbl.rep.sequence;
+    } else if (n >= 120) {
+        int64_t p = (vb - t0) / n;
+        if (p > 6000000 && p < 45000000)
+            period = p;
+        else
+            t0 = 0;
+    }
+    *last_ns = mp_time_ns() - (mono - vb);
+    *period_ns = period;
+    return true;
+}
+
+static int64_t ceil_div64(int64_t a, int64_t b)
+{
+    return a >= 0 ? (a + b - 1) / b : -((-a) / b);
+}
+
+// Refreshes from the TV picking a video frame (its clock reaching the pts) to
+// Fluxa's picture of the same moment being latched for the screen: 13 on an
+// S95C (from Kaguya filmed at 0, 13 and 26 ms early).
+int esplus_slot_refreshes(void)
+{
+    const char *env = getenv("MPV_ESPLUS_SLOT_REFRESHES");
+    int k = env ? atoi(env) : 0;
+    return k > 0 && k < 40 ? k : 13;
+}
+
+int64_t esplus_slot_target(int64_t due_ns, int64_t dur_ns)
+{
+    int s = esplus_slot_frames;
+    if (s <= 0 || dur_ns <= 0)
+        return 0;
+    int64_t vb, p;
+    if (!esplus_vblank(&vb, &p))
+        return 0;
+    // The TV shows content frame (this - s) from the first refresh at which
+    // its clock has reached that frame's pts, plus its own processing.
+    int64_t pick = due_ns - s * dur_ns - (int64_t)esplus_slot_tvoff_us * 1000;
+    int64_t latch = vb + ceil_div64(pick - vb, p) * p + esplus_slot_refreshes() * p;
+    // Hand the picture over just after the refresh before (2 ms in), and add
+    // Fluxa's 16 ms picture lead, which it takes off again.
+    return latch - p + INT64_C(2000000) + INT64_C(16000000);
+}
