@@ -101,6 +101,10 @@ static struct {
     int (*set_prepare_async_done_cb)(void *, void *, void *);
     int (*set_ready_to_seek_cb)(void *, void *, void *);
     int (*set_seek_done_cb)(void *, void *, void *);
+    // Decoded pictures for the app instead of the TV's video plane.
+    int (*set_video_frame_buffer_type)(void *, int);
+    int (*set_media_packet_video_decoded_cb)(void *, void *, void *);
+    int (*decoded_buffer_destroy)(void *, void *);
 } fn;
 
 struct esplus {
@@ -219,6 +223,8 @@ static bool load(struct mp_log *log)
         return false; \
     }
 #define OPT(name) *(void **)&fn.name = dlsym(lib, "esplusplayer_" #name);
+    OPT(set_video_frame_buffer_type) OPT(set_media_packet_video_decoded_cb)
+    OPT(decoded_buffer_destroy)
     SYM(create) SYM(open) SYM(close) SYM(prepare_async)
     SYM(start) SYM(stop) SYM(pause) SYM(resume) SYM(seek) SYM(get_playing_time)
     SYM(set_ecore_display) SYM(set_display_mode) SYM(set_display_roi)
@@ -517,7 +523,7 @@ static void apply_roi(struct esplus *e)
 static void video_surface_sync(struct esplus *e)
 {
     static void *done_for;
-    const char *env = getenv("MPV_ESPLUS_VIDEO_SYNC");
+    const char *env = getenv("MPV_ESPLUS_VIDEO_SURFACE"); // black on the S95C
     if (!env || strcmp(env, "1") != 0 || done_for == e->window)
         return;
     done_for = e->window;
@@ -583,6 +589,127 @@ void esplus_expect(enum esplus_stream type, bool on)
     mp_mutex_unlock(&lock);
 }
 
+// esplusplayer_decoded_video_packet, read from the TV's library. The pointer
+// itself is the key for giving a picture back.
+struct es_picture {
+    uint64_t pts, duration;     // ms
+    void *surface;              // tbm_surface_h
+    const void *priv;
+};
+
+// tbm_surface_info_s
+struct tbm_info {
+    uint32_t width, height, format, bpp, size, num_planes;
+    struct { void *ptr; uint32_t size, offset, stride; void *reserved[3]; } planes[4];
+    void *reserved[4];
+};
+
+// First step of drawing the TV's pictures ourselves (MPV_ESPLUS_VIDEO_SYNC=1):
+// ask for them and log what comes and when, nothing is drawn. Each video opened
+// tries the next buffer type: 2 = reference, 1 = copy, 4 = copy on request.
+static struct {
+    mp_static_mutex lock;
+    struct es_picture *held[2];
+    int type, count, gave_back, bad_return;
+    int64_t since, last, longest_gap;
+    double ahead_min, ahead_max;
+} frames = {.lock = MP_STATIC_MUTEX_INITIALIZER};
+
+static void on_picture(const struct es_picture *pic, void *ctx)
+{
+    struct esplus *e = ctx;
+    if (!pic)
+        return;
+    static int (*get_info)(void *, struct tbm_info *);
+    static int (*num_bos)(void *);
+    static bool looked;
+    if (!looked) {
+        looked = true;
+        void *lib = dlopen("libtbm.so.1", RTLD_NOW);
+        if (lib) {
+            *(void **)&get_info = dlsym(lib, "tbm_surface_get_info");
+            *(void **)&num_bos = dlsym(lib, "tbm_surface_internal_get_num_bos");
+        }
+    }
+    int64_t now = mp_time_ns();
+    // No session lock here: this is the player's streaming thread.
+    uint64_t clock = 0;
+    double ahead = NAN;
+    if (e->h && !bad(fn.get_playing_time(e->h, &clock)))
+        ahead = (double)pic->pts - (double)clock;
+    mp_mutex_lock(&frames.lock);
+    int n = frames.count++;
+    if (n < 3 || n == 100) {
+        struct tbm_info i = {0};
+        int rc = pic->surface && get_info ? get_info(pic->surface, &i) : -1;
+        char f[5] = {i.format & 0xFF, (i.format >> 8) & 0xFF, (i.format >> 16) & 0xFF,
+                     (i.format >> 24) & 0xFF, 0};
+        MP_INFO(e, "TV picture %d: pts %.3f, length %d ms, %.0f ms ahead of the "
+                "clock | surface %p info %d: %ux%u %s bpp %u size %u, %u planes in %d "
+                "buffers: stride %u/%u/%u offset %u/%u/%u size %u/%u/%u\n",
+                n, pic->pts / 1e3, (int)pic->duration, ahead, pic->surface, rc,
+                i.width, i.height, i.format ? f : "?", i.bpp, i.size, i.num_planes,
+                pic->surface && num_bos ? num_bos(pic->surface) : -1,
+                i.planes[0].stride, i.planes[1].stride, i.planes[2].stride,
+                i.planes[0].offset, i.planes[1].offset, i.planes[2].offset,
+                i.planes[0].size, i.planes[1].size, i.planes[2].size);
+    }
+    if (!frames.since) {
+        frames.since = now;
+        frames.ahead_min = INFINITY;
+        frames.ahead_max = -INFINITY;
+    }
+    if (frames.last)
+        frames.longest_gap = MPMAX(frames.longest_gap, now - frames.last);
+    frames.last = now;
+    if (!isnan(ahead)) {
+        frames.ahead_min = MPMIN(frames.ahead_min, ahead);
+        frames.ahead_max = MPMAX(frames.ahead_max, ahead);
+    }
+    // Hold two like a renderer would, give the oldest back.
+    struct es_picture *old = frames.held[1];
+    frames.held[1] = frames.held[0];
+    frames.held[0] = (struct es_picture *)pic;
+    if (now - frames.since > MP_TIME_S_TO_NS(10)) {
+        MP_INFO(e, "TV pictures 10s: type %d, %d so far, longest gap %.0f ms, %.0f to "
+                "%.0f ms ahead of the clock, given back %d (%d refused)\n",
+                frames.type, frames.count, frames.longest_gap / 1e6, frames.ahead_min,
+                frames.ahead_max, frames.gave_back, frames.bad_return);
+        frames.since = 0;
+        frames.longest_gap = 0;
+    }
+    mp_mutex_unlock(&frames.lock);
+    if (old) {
+        int rc = fn.decoded_buffer_destroy(e->h, old);
+        frames.gave_back++;
+        if (bad(rc))
+            frames.bad_return++;
+    }
+}
+
+static bool want_pictures(void)
+{
+    const char *env = getenv("MPV_ESPLUS_VIDEO_SYNC");
+    return env && !strcmp(env, "1") && fn.set_video_frame_buffer_type &&
+           fn.set_media_packet_video_decoded_cb && fn.decoded_buffer_destroy;
+}
+
+static void ask_for_pictures(struct esplus *e)
+{
+    static const int types[] = {2, 1, 4};
+    static int next;
+    mp_mutex_lock(&frames.lock);
+    frames.type = types[next++ % MP_ARRAY_SIZE(types)];
+    frames.held[0] = frames.held[1] = NULL;
+    frames.count = frames.gave_back = frames.bad_return = 0;
+    frames.since = frames.last = frames.longest_gap = 0;
+    mp_mutex_unlock(&frames.lock);
+    int cb = fn.set_media_packet_video_decoded_cb(e->h, on_picture, e);
+    int rc = fn.set_video_frame_buffer_type(e->h, frames.type);
+    MP_INFO(e, "TV pictures for the app: type %d -> %d, callback -> %d\n",
+            frames.type, rc, cb);
+}
+
 static bool ensure_open(struct esplus *e)
 {
     if (e->h)
@@ -627,7 +754,10 @@ static bool ensure_open(struct esplus *e)
         e->h = NULL;
         return false;
     }
-    setup_display(e);
+    if (want_pictures())
+        ask_for_pictures(e);
+    else
+        setup_display(e);
     return true;
 }
 
