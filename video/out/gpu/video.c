@@ -208,6 +208,7 @@ struct gl_video {
     int zc_pics, zc_read, zc_read_bad, zc_texels_bad, zc_changed;
     // Subtitles over Samsung's video plane (esplus_sub_pts).
     bool esplus_lead_read, esplus_lead_on;
+    bool esplus_lead_auto;  // lead is the TV's own delay: whole frames from the pts
     void *esplus_lead_for;  // esplus session the "auto" lead was read for
     int esplus_lead_ms;     // MPV_ESPLUS_SUB_LEAD
     int64_t esplus_log_at;
@@ -3903,6 +3904,7 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
             int d = img->planes[3] ? esplus_display_delay_ms((void *)img->planes[3]) : -1;
             p->esplus_lead_on = d > 0;
             p->esplus_lead_ms = d > 0 ? -d : 0;
+            p->esplus_lead_auto = d > 0;
         }
         if (p->esplus_lead_on) {
             MP_INFO(p, "esplus subtitles: graphics %d ms behind the video plane\n",
@@ -3918,7 +3920,13 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
     double clock = frame->pts > 0 && !frame->still
                    ? pts + MP_TIME_NS_TO_S(now - frame->pts) : MP_NOPTS_VALUE;
     double out = pts;
-    if (p->esplus_lead_on && clock != MP_NOPTS_VALUE) {
+    if (p->esplus_lead_auto && frame->duration > 0) {
+        // Fluxa's picture reaches the screen about when this frame is due, and
+        // the TV shows the frame itself esplus_lead_ms later: draw the
+        // subtitles of the frame shown then, in whole frames, nearest.
+        double dur = MP_TIME_NS_TO_S(frame->duration);
+        out = pts + lrint(p->esplus_lead_ms / 1e3 / dur) * dur;
+    } else     if (p->esplus_lead_on && clock != MP_NOPTS_VALUE) {
         double target = clock + p->esplus_lead_ms / 1e3;
         double dur = frame->duration > 0 ? MP_TIME_NS_TO_S(frame->duration) : 0;
         if (fabs(target - pts) > 1.0) {

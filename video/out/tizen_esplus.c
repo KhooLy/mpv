@@ -1134,6 +1134,12 @@ int esplus_display_delay_ms(struct esplus *e)
     e->display_delay_ms = -1;
     unsigned num = e->vinfo.fps_num, den = e->vinfo.fps_den;
     unsigned fps_x100 = den ? (unsigned)((num * 100ull + den / 2) / den) : 0;
+    // The driver only knows these rates (others count as 60): snap 23.98 to 23.97.
+    static const unsigned rates[] = {2397, 2400, 2500, 2997, 3000, 5000, 5994, 6000};
+    for (int i = 0; i < MP_ARRAY_SIZE(rates); i++) {
+        if (abs((int)fps_x100 - (int)rates[i]) <= 2)
+            fps_x100 = rates[i];
+    }
     if (fps_x100 < 1000 || fps_x100 > 12000) {
         MP_WARN(e, "display delay: no frame rate (%u/%u)\n", num, den);
         return -1;
