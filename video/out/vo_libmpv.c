@@ -496,6 +496,10 @@ int mpv_render_context_get_info(mpv_render_context *ctx,
                 (frame->repeat ? MPV_RENDER_FRAME_INFO_REPEAT : 0) |
                 (frame->display_synced && !frame->redraw ?
                     MPV_RENDER_FRAME_INFO_BLOCK_VSYNC : 0);
+            // Bit 32 (Fluxa): the TV shows the video on its own plane, the
+            // picture only carries subtitles.
+            if (frame->current && frame->current->imgfmt == IMGFMT_ESPLUS)
+                info->flags |= UINT64_C(1) << 32;
             info->target_time = frame->pts;
         }
         res = 0;
