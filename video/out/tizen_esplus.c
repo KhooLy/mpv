@@ -1132,7 +1132,7 @@ int esplus_display_delay_ms(struct esplus *e)
     if (e->display_delay_ms)
         return e->display_delay_ms;
     e->display_delay_ms = -1;
-    unsigned num = e->vinfo.framerate_num, den = e->vinfo.framerate_den;
+    unsigned num = e->vinfo.fps_num, den = e->vinfo.fps_den;
     unsigned fps_x100 = den ? (unsigned)((num * 100ull + den / 2) / den) : 0;
     if (fps_x100 < 1000 || fps_x100 > 12000) {
         MP_WARN(e, "display delay: no frame rate (%u/%u)\n", num, den);
