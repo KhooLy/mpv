@@ -21,6 +21,8 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include <assert.h>
+#include <stdatomic.h>
+#include <stdlib.h>
 
 #include "config.h"
 
@@ -48,6 +50,7 @@ struct mp_sub_packer {
     bool cached_subs_valid;
     struct sub_bitmap rgba_imgs[MP_SUB_BB_LIST_MAX];
     struct bitmap_packer *packer;
+    bool reuse;
 };
 
 // Free with talloc_free().
@@ -57,7 +60,41 @@ struct mp_sub_packer *mp_sub_packer_alloc(void *ta_parent)
     p->packer = talloc_zero(p, struct bitmap_packer);
     p->packer->padding = 1; // assume bilinear sampling
     p->pool = mp_image_pool_new(p);
+    // MPV_SUB_PACK_REUSE=0: always copy the bitmaps again.
+    const char *reuse = getenv("MPV_SUB_PACK_REUSE");
+    p->reuse = !reuse || strcmp(reuse, "0");
     return p;
+}
+
+// The id of an image's pixels (struct sub_bitmap.id), 0 if libass has none.
+static uint64_t image_id(const ASS_Image *img)
+{
+#ifdef ASS_NV_API_IMAGE_ID
+    return ass_nv_image_id(img);
+#else
+    return 0;
+#endif
+}
+
+// Whether the images are, in order, the bitmaps (id, w, h) of the packed
+// picture of the last call.
+static bool same_bitmaps(struct mp_sub_packer *p, ASS_Image **image_lists,
+                         int num_image_lists)
+{
+    int n = 0;
+    for (int l = 0; l < num_image_lists; l++) {
+        for (struct ass_image *img = image_lists[l]; img; img = img->next) {
+            if (img->w == 0 || img->h == 0)
+                continue;
+            if (n >= p->cached_subs.num_parts)
+                return false;
+            struct sub_bitmap *b = &p->cached_parts[n++];
+            uint64_t id = image_id(img);
+            if (!id || id != b->id || img->w != b->w || img->h != b->h)
+                return false;
+        }
+    }
+    return n == p->cached_subs.num_parts && n > 0;
 }
 
 static bool pack(struct mp_sub_packer *p, struct sub_bitmaps *res, int imgfmt)
@@ -85,6 +122,8 @@ static bool pack(struct mp_sub_packer *p, struct sub_bitmaps *res, int imgfmt)
     talloc_steal(p, p->cached_img);
 
     res->packed = p->cached_img;
+    static atomic_uint_least64_t packed_ids;
+    res->packed_id = atomic_fetch_add(&packed_ids, 1) + 1;
 
     for (int n = 0; n < res->num_parts; n++) {
         struct sub_bitmap *b = &res->parts[n];
@@ -277,6 +316,33 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
         return;
     }
 
+    if (p->reuse && format == SUBBITMAP_LIBASS && p->cached_subs_valid &&
+        p->cached_subs.format == SUBBITMAP_LIBASS &&
+        p->cached_subs.video_color_space == video_color_space &&
+        same_bitmaps(p, image_lists, num_image_lists))
+    {
+        // The same bitmaps as the packed picture already holds (a fade, a
+        // colour change, a move by whole pixels): only the positions and
+        // colours change, and the picture is shared instead of copied again.
+        int n = 0;
+        for (int l = 0; l < num_image_lists; l++) {
+            for (struct ass_image *img = image_lists[l]; img; img = img->next) {
+                if (img->w == 0 || img->h == 0)
+                    continue;
+                struct sub_bitmap *b = &p->cached_parts[n++];
+                b->libass.color = img->color;
+                b->dw = b->w;
+                b->dh = b->h;
+                b->x = img->dst_x;
+                b->y = img->dst_y;
+            }
+        }
+        p->cached_subs.parts = p->cached_parts;
+        *out = p->cached_subs;
+        out->change_id = 1;
+        return;
+    }
+
     *out = (struct sub_bitmaps){.change_id = 1};
     p->cached_subs_valid = false;
 
@@ -301,6 +367,7 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
             b->dh = b->h = img->h;
             b->x = img->dst_x;
             b->y = img->dst_y;
+            b->id = image_id(img);
             res.num_parts++;
         }
     }
@@ -375,6 +442,7 @@ void mp_sub_packer_pack_ass_split(struct mp_sub_packer *p, ASS_Image *sharp,
                 .w = img->w, .h = img->h,
                 .dw = img->w * s, .dh = img->h * s,
                 .x = img->dst_x * s, .y = img->dst_y * s,
+                .id = image_id(img),
             };
             refs[n] = (struct nv_split_ref){ass_nv_image_key(img), n};
             n++;

@@ -51,6 +51,11 @@ struct sub_bitmap {
     // with the bitmap pointer.)
     int src_x, src_y;
 
+    // SUBBITMAP_LIBASS: id of the pixels (libass ass_nv_image_id). Two parts
+    // with the same id, w and h hold the same bytes, also across frames, so
+    // the VO can keep them in its texture. 0 = unknown.
+    uint64_t id;
+
     union {
         struct {
             uint32_t color;
@@ -90,6 +95,10 @@ struct sub_bitmaps {
     // Bounding box for the packed image. All parts will be within the bounding
     // box. (The origin of the box is at (0,0).)
     int packed_w, packed_h;
+
+    // Id of the packed picture's pixels (0 = unknown): the same id, the same
+    // pixels at the same places, so a VO that has it already needs no upload.
+    uint64_t packed_id;
 
     int change_id;  // Incremented on each change (0 is never used)
 

@@ -51,6 +51,7 @@ static const struct ra_renderpass_input vertex_vao[] = {
 struct mpgl_osd_part {
     enum sub_bitmap_format format;
     int change_id;
+    uint64_t packed_id;         // packed picture the texture holds
     // Bitmaps of animated subtitles change every frame. Writing over the
     // texture the GPU still draws the last picture with makes the driver wait
     // for it or copy it, so changes go round robin.
@@ -221,8 +222,13 @@ static void gen_osd_cb(void *pctx, struct sub_bitmaps *imgs)
 
     bool ok = true;
     if (imgs->change_id != osd->change_id) {
-        if (!upload_osd(ctx, osd, imgs))
+        // The same packed picture as last time (the packer shares it when a
+        // frame has the same bitmaps): only the positions or colours changed.
+        bool have = imgs->packed_id && imgs->packed_id == osd->packed_id &&
+                    osd->texture && osd->format == imgs->format;
+        if (!have && !upload_osd(ctx, osd, imgs))
             ok = false;
+        osd->packed_id = ok ? imgs->packed_id : 0;
 
         osd->change_id = imgs->change_id;
     }
