@@ -1106,6 +1106,87 @@ static void apply_video_crop(struct MPContext *mpctx, struct vo *vo)
     }
 }
 
+// What the core did since it gave the VO the last picture. Core thread only.
+static struct {
+    int pictures;           // since playback started or was reset
+    int64_t last;           // when the last picture was handed over
+    int no_picture, no_subs, early;
+    int64_t early_at;       // when the VO last did not want it yet, and
+    double early_ms;        // how long it still had to wait then
+    int loops;
+    struct { const char *name; int64_t ns; } longest[3];
+    int64_t asleep, overslept;
+} trace;
+
+static void trace_note(const char *name, int64_t ns)
+{
+    for (int n = 0; n < 3; n++) {
+        if (ns <= trace.longest[n].ns)
+            continue;
+        // A step seen before moves up instead of being listed twice.
+        int from = 2;
+        for (int i = n; i < 3; i++) {
+            if (trace.longest[i].name == name) {
+                from = i;
+                break;
+            }
+        }
+        for (int i = from; i > n; i--)
+            trace.longest[i] = trace.longest[i - 1];
+        trace.longest[n].name = name;
+        trace.longest[n].ns = ns;
+        return;
+    }
+}
+
+void trace_core_step(struct MPContext *mpctx, const char *name, int64_t start)
+{
+    trace_note(name, mp_time_ns() - start);
+}
+
+void trace_core_sleep(struct MPContext *mpctx, double planned, int64_t start)
+{
+    int64_t slept = mp_time_ns() - start;
+    trace.loops++;
+    trace.asleep += slept;
+    if (planned < 10) {
+        int64_t over = slept - (int64_t)(MPMAX(planned, 0) * 1e9);
+        trace.overslept = MPMAX(trace.overslept, over);
+    }
+}
+
+static void trace_picture(struct MPContext *mpctx, int64_t due)
+{
+    int64_t now = mp_time_ns();
+    double before = (due - now) / 1e6;
+    if (mpctx->video_status != STATUS_PLAYING)
+        trace.pictures = 0;
+    if (trace.pictures++ > 48 && before < 28) {
+        struct track *track = mpctx->vo_chain->track;
+        int queued = track && track->dec ?
+                     mp_decoder_wrapper_get_queued_frames(track->dec) : -1;
+        MP_INFO(mpctx, "late hand-over: %.0f ms before due, %.0f ms after the "
+                "last | no decoded picture x%d, subtitles not ready x%d, too "
+                "early x%d (last %.0f ms ago with %.0f ms to go) | %d pictures "
+                "decoded ahead | %d loops, asleep %.0f ms, overslept %.0f ms | "
+                "longest: %s %.0f, %s %.0f, %s %.0f ms\n",
+                before, (now - trace.last) / 1e6, trace.no_picture,
+                trace.no_subs, trace.early,
+                trace.early ? (now - trace.early_at) / 1e6 : 0, trace.early_ms,
+                queued, trace.loops, trace.asleep / 1e6, trace.overslept / 1e6,
+                trace.longest[0].name ? trace.longest[0].name : "-",
+                trace.longest[0].ns / 1e6,
+                trace.longest[1].name ? trace.longest[1].name : "-",
+                trace.longest[1].ns / 1e6,
+                trace.longest[2].name ? trace.longest[2].name : "-",
+                trace.longest[2].ns / 1e6);
+    }
+    int pictures = trace.pictures;
+    memset(&trace, 0, sizeof(trace));
+    trace.pictures = pictures;
+    trace.last = now;
+}
+
 void write_video(struct MPContext *mpctx)
 {
     struct MPOpts *opts = mpctx->opts;
@@ -1140,6 +1221,7 @@ void write_video(struct MPContext *mpctx)
         goto error;
 
     if (r == VD_WAIT) {
+        trace.no_picture++;
         // Heuristic to detect underruns.
         if (mpctx->video_status == STATUS_PLAYING && !vo_still_displaying(vo) &&
             !vo_c->underrun_signaled)
@@ -1284,7 +1366,11 @@ void write_video(struct MPContext *mpctx)
     // Enforce timing subtitles to video frames.
     osd_set_force_video_pts(mpctx->osd, MP_NOPTS_VALUE);
 
-    if (!update_subtitles(mpctx, mpctx->next_frames[0]->pts)) {
+    int64_t subs_start = mp_time_ns();
+    bool subs_ready = update_subtitles(mpctx, mpctx->next_frames[0]->pts);
+    trace_core_step(mpctx, "subtitles for the picture", subs_start);
+    if (!subs_ready) {
+        trace.no_subs++;
         MP_VERBOSE(mpctx, "Video frame delayed due to waiting on subtitles.\n");
         return;
     }
@@ -1295,8 +1381,13 @@ void write_video(struct MPContext *mpctx)
     // wait until VO wakes us up to get more frames
     // (NB: in theory, the 1st frame after display sync mode change uses the
     //      wrong waiting mode)
-    if (!vo_is_ready_for_frame(vo, mpctx->display_sync_active ? -1 : pts))
+    if (!vo_is_ready_for_frame(vo, mpctx->display_sync_active ? -1 : pts)) {
+        trace.early++;
+        trace.early_at = mp_time_ns();
+        trace.early_ms = (pts - trace.early_at) / 1e6;
         return;
+    }
+    trace_picture(mpctx, pts);
 
     // In encoding mode, wait for the ao to finish initializing.
     if (mpctx->encode_lavc_ctx && mpctx->current_track[0][STREAM_AUDIO] && !mpctx->ao)

@@ -1687,24 +1687,30 @@ void run_playloop(struct MPContext *mpctx)
     if (mpctx->lavfi && mp_filter_has_failed(mpctx->lavfi))
         mpctx->stop_play = AT_END_OF_FILE;
 
-    fill_audio_out_buffers(mpctx);
-    write_video(mpctx);
+#define TRACED(name, call) do {                     \
+        int64_t start_ = mp_time_ns();              \
+        call;                                       \
+        trace_core_step(mpctx, name, start_);       \
+    } while (0)
+
+    TRACED("sound", fill_audio_out_buffers(mpctx));
+    TRACED("video", write_video(mpctx));
 
     handle_lazy_streams(mpctx);
 
     handle_playback_restart(mpctx);
 
-    handle_playback_time(mpctx);
+    TRACED("position", handle_playback_time(mpctx));
 
     handle_dummy_ticks(mpctx);
 
     handle_clipboard_updates(mpctx);
 
-    mp_thumbnails_update(mpctx);
+    TRACED("thumbnails", mp_thumbnails_update(mpctx));
 
-    update_osd_msg(mpctx);
+    TRACED("osd text", update_osd_msg(mpctx));
 
-    handle_update_subtitles(mpctx);
+    TRACED("subtitles", handle_update_subtitles(mpctx));
 
     disc_nav_update(mpctx);
 
@@ -1723,6 +1729,7 @@ void run_playloop(struct MPContext *mpctx)
     execute_queued_seek(mpctx);
 
 #if HAVE_TIZEN_ESPLUS
+    int64_t esplus_start = mp_time_ns();
     if (!mpctx->stop_play && !mpctx->seek.type) {
         double timeout = INFINITY;
         double retry_target = MP_NOPTS_VALUE;
@@ -1740,21 +1747,28 @@ void run_playloop(struct MPContext *mpctx)
             mp_set_timeout(mpctx, timeout);
         }
     }
+    trace_core_step(mpctx, "TV player check", esplus_start);
 #endif
 
     if (mpctx->stop_play)
         return;
 
-    handle_osd_redraw(mpctx);
+    TRACED("osd redraw", handle_osd_redraw(mpctx));
 
+    int64_t filter_start = mp_time_ns();
     if (mp_filter_graph_run(mpctx->filter_root))
         mp_wakeup_core(mpctx);
+    trace_core_step(mpctx, "filters", filter_start);
 
+    double planned = mpctx->sleeptime;
+    int64_t sleep_start = mp_time_ns();
     mp_wait_events(mpctx);
+    trace_core_sleep(mpctx, planned, sleep_start);
 
-    handle_update_cache(mpctx);
+    TRACED("cache", handle_update_cache(mpctx));
 
-    mp_process_input(mpctx);
+    TRACED("input", mp_process_input(mpctx));
+#undef TRACED
 
     handle_option_callbacks(mpctx);
 
