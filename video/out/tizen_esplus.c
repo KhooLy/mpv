@@ -398,7 +398,8 @@ struct esplus *esplus_get(struct mp_log *log)
     return e;
 }
 
-static void drop_pictures(void);
+static void drop_pictures(void *h);
+static void give_back(void *h);
 
 static void teardown(struct esplus *e)
 {
@@ -408,12 +409,16 @@ static void teardown(struct esplus *e)
     // Stop first so a submit blocked by the renderer can finish before destruction.
     void *h = atomic_exchange(&live, NULL);
     if (h) {
+        bool pictures = esplus_pictures();
+        if (pictures)
+            drop_pictures(h);
         fn.stop(h);
         mp_mutex_lock(&e->submit_lock);
         while (e->submitting)
             mp_cond_wait(&e->submit_idle, &e->submit_lock);
         mp_mutex_unlock(&e->submit_lock);
-        drop_pictures();
+        if (pictures)
+            give_back(h);   // came while it stopped
         fn.close(h);
         if (fn.destroy)
             fn.destroy(h);
@@ -613,34 +618,47 @@ struct tbm_info {
 // The TV's decoded pictures on their way to the renderer. They come on the
 // player's streaming thread when its clock reaches them, by reference (buffer
 // type 2, no copy), and must be given back soon: the decoder has few buffers.
+//
+// Never call into the player from its own streaming thread or with frames.lock
+// held: stopping it waits for that thread, and the app hung (S95C). Pictures to
+// give back are collected and handed over by advance() and teardown(), which
+// both hold the session lock.
 #define MAX_PICTURES 4
+#define MAX_BACK 64
 static struct {
     mp_static_mutex lock;
     mp_cond wake;
     bool ready;
     void *h;                    // player they belong to, NULL: none
     unsigned generation;        // changes with the player
-    int returning;              // calls into the player right now
     struct es_picture *queue[MAX_PICTURES];
     int num;
+    struct es_picture *back[MAX_BACK];
+    int num_back;
     int count, taken, missed, passed, bad_return;
     int64_t since, last, longest_gap;
     double waited;
 } frames = {.lock = MP_STATIC_MUTEX_INITIALIZER};
 
-// Give a picture back; frames.lock is held, and released meanwhile.
+// Give a picture back soon; frames.lock is held.
 static void return_picture(struct es_picture *pic)
 {
-    void *h = frames.h;
-    if (!h || !pic)
-        return;
-    frames.returning++;
-    mp_mutex_unlock(&frames.lock);
-    int rc = fn.decoded_buffer_destroy(h, pic);
+    if (pic && frames.num_back < MAX_BACK)
+        frames.back[frames.num_back++] = pic;
+}
+
+// Hand the collected ones to the player. The session lock is held.
+static void give_back(void *h)
+{
     mp_mutex_lock(&frames.lock);
-    frames.bad_return += bad(rc);
-    frames.returning--;
-    mp_cond_broadcast(&frames.wake);
+    while (frames.num_back) {
+        struct es_picture *pic = frames.back[--frames.num_back];
+        mp_mutex_unlock(&frames.lock);
+        int rc = fn.decoded_buffer_destroy(h, pic);
+        mp_mutex_lock(&frames.lock);
+        frames.bad_return += bad(rc);
+    }
+    mp_mutex_unlock(&frames.lock);
 }
 
 static struct es_picture *pop_picture(void)
@@ -653,20 +671,22 @@ static struct es_picture *pop_picture(void)
     return pic;
 }
 
-// Before the player is closed: no call into it may follow.
-static void drop_pictures(void)
+// Before the player is stopped: pictures that still come go straight back, and
+// those the renderer still has are not given back any more.
+static void drop_pictures(void *h)
 {
     mp_mutex_lock(&frames.lock);
-    if (frames.h) {
+    bool any = !!frames.h;
+    if (any) {
         while (frames.num)
             return_picture(pop_picture());
         frames.h = NULL;
         frames.generation++;
-        while (frames.returning)
-            mp_cond_wait(&frames.wake, &frames.lock);
         mp_cond_broadcast(&frames.wake);
     }
     mp_mutex_unlock(&frames.lock);
+    if (any)
+        give_back(h);
 }
 
 unsigned esplus_picture_generation(void)
@@ -736,22 +756,22 @@ static void on_picture(const struct es_picture *pic, void *ctx)
         }
     }
     int64_t now = mp_time_ns();
-    // No session lock here: this is the player's streaming thread.
-    uint64_t clock = 0;
-    double ahead = NAN;
-    if (e->h && !bad(fn.get_playing_time(e->h, &clock)))
-        ahead = (double)pic->pts - (double)clock;
+    // No session lock and no call into the player here: this is its streaming thread.
     mp_mutex_lock(&frames.lock);
+    if (!frames.h) {
+        return_picture((struct es_picture *)pic);
+        mp_mutex_unlock(&frames.lock);
+        return;
+    }
     int n = frames.count++;
     if (n < 2) {
         struct tbm_info i = {0};
         int rc = pic->surface && get_info ? get_info(pic->surface, &i) : -1;
         char f[5] = {i.format & 0xFF, (i.format >> 8) & 0xFF, (i.format >> 16) & 0xFF,
                      (i.format >> 24) & 0xFF, 0};
-        MP_INFO(e, "TV picture %d: pts %.3f, length %d ms, %.0f ms ahead of the "
-                "clock | surface %p info %d: %ux%u %s bpp %u size %u, %u planes in %d "
+        MP_INFO(e, "TV picture %d: pts %.3f, length %d ms | surface %p info %d: %ux%u %s bpp %u size %u, %u planes in %d "
                 "buffers: stride %u/%u/%u offset %u/%u/%u size %u/%u/%u\n",
-                n, pic->pts / 1e3, (int)pic->duration, ahead, pic->surface, rc,
+                n, pic->pts / 1e3, (int)pic->duration, pic->surface, rc,
                 i.width, i.height, i.format ? f : "?", i.bpp, i.size, i.num_planes,
                 pic->surface && num_bos ? num_bos(pic->surface) : -1,
                 i.planes[0].stride, i.planes[1].stride, i.planes[2].stride,
@@ -768,7 +788,7 @@ static void on_picture(const struct es_picture *pic, void *ctx)
         frames.passed++;
         return_picture(pop_picture());
     }
-    if (frames.h && frames.num < MAX_PICTURES)
+    if (frames.num < MAX_PICTURES)
         frames.queue[frames.num++] = (struct es_picture *)pic;
     mp_cond_broadcast(&frames.wake);
     if (now - frames.since > MP_TIME_S_TO_NS(10)) {
@@ -1076,6 +1096,8 @@ static void advance(struct esplus *e)
 {
     if (!e->h || atomic_load(&e->failed))
         return;
+    if (esplus_pictures())
+        give_back(e->h);
     apply_roi(e);
     report(e);
     if (e->preparing && !e->prepared && atomic_load(&e->prepare_result) > 0) {
