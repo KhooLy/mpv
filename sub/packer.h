@@ -34,6 +34,11 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
                             int num_image_lists, bool changed, bool video_color_space,
                             int preferred_osd_format, struct sub_bitmaps *out);
 
+// Leave the empty blocks of the images out of the packed picture and draw their
+// opaque insides as stretched parts (dw, dh > w, h). Only for a VO that draws
+// the parts at their size (no later scaling, which would show the seams).
+void mp_sub_packer_set_sparse(struct mp_sub_packer *p, bool sparse);
+
 #ifdef ASS_NV_SPLIT
 // Nuvio split render (libass-nv ass_nv_set_split): `sharp` was rendered at the
 // OSD size, `soft` at 1/k of it. The soft images are drawn k times larger and

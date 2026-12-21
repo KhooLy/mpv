@@ -1328,6 +1328,7 @@ static MP_THREAD_VOID worker_main(void *arg)
 #endif
             if (!dep) {
                 struct sub_bitmaps res = {0};
+                mp_sub_packer_set_sparse(w->packer, cfg.render_scale >= 1.0);
 #ifdef ASS_NV_SPLIT
                 if (rb)
                     mp_sub_packer_pack_ass_split(w->packer, imgs, imgs_b, NV_SPLIT_K,
@@ -1790,6 +1791,7 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
     {
     ASS_Image *imgs = ass_render_frame(renderer, track, ts, &changed);
 #endif
+    mp_sub_packer_set_sparse(ctx->packer, rs >= 1.0);
 #ifdef ASS_NV_SPLIT
     if (renderer_b) {
         int changed_b;

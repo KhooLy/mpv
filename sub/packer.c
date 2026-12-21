@@ -51,6 +51,16 @@ struct mp_sub_packer {
     struct sub_bitmap rgba_imgs[MP_SUB_BB_LIST_MAX];
     struct bitmap_packer *packer;
     bool reuse;
+    // Flat blocks left out (mp_sub_packer_set_sparse).
+    bool sparse_ok, sparse;
+    struct packed_src *srcs;    // the images the cached parts were cut from
+    int num_srcs;
+};
+
+struct packed_src {
+    uint64_t id;
+    int w, h, x, y;
+    int first, num;             // its parts in cached_parts
 };
 
 // Free with talloc_free().
@@ -63,6 +73,9 @@ struct mp_sub_packer *mp_sub_packer_alloc(void *ta_parent)
     // MPV_SUB_PACK_REUSE=0: always copy the bitmaps again.
     const char *reuse = getenv("MPV_SUB_PACK_REUSE");
     p->reuse = !reuse || strcmp(reuse, "0");
+    // MPV_SUB_PACK_SPARSE=0: pack whole bitmaps.
+    const char *sparse = getenv("MPV_SUB_PACK_SPARSE");
+    p->sparse_ok = !sparse || strcmp(sparse, "0");
     return p;
 }
 
@@ -86,15 +99,133 @@ static bool same_bitmaps(struct mp_sub_packer *p, ASS_Image **image_lists,
         for (struct ass_image *img = image_lists[l]; img; img = img->next) {
             if (img->w == 0 || img->h == 0)
                 continue;
-            if (n >= p->cached_subs.num_parts)
+            if (n >= p->num_srcs)
                 return false;
-            struct sub_bitmap *b = &p->cached_parts[n++];
+            struct packed_src *s = &p->srcs[n++];
             uint64_t id = image_id(img);
-            if (!id || id != b->id || img->w != b->w || img->h != b->h)
+            if (!id || id != s->id || img->w != s->w || img->h != s->h)
                 return false;
         }
     }
-    return n == p->cached_subs.num_parts && n > 0;
+    return n == p->num_srcs && n > 0;
+}
+
+void mp_sub_packer_set_sparse(struct mp_sub_packer *p, bool sparse)
+{
+    if (sparse != p->sparse)
+        p->cached_subs_valid = false;
+    p->sparse = sparse;
+}
+
+#define SPARSE_MIN 48       // smaller bitmaps are packed whole
+#define SPARSE_GAP 2        // flat runs up to this many blocks join mixed ones
+#define SPARSE_MAX_COLS 1024
+
+// 0 or 1 if every pixel of the block is 0 or 255, 2 otherwise.
+static int block_class(const uint8_t *p, ptrdiff_t stride, int w, int h)
+{
+    uint64_t any = 0, all = UINT64_MAX;
+    for (int y = 0; y < h; y++, p += stride) {
+        int x = 0;
+        for (; x + 8 <= w; x += 8) {
+            uint64_t v;
+            memcpy(&v, p + x, 8);
+            any |= v;
+            all &= v;
+        }
+        for (; x < w; x++) {
+            any |= p[x];
+            all &= p[x] | ~UINT64_C(0xFF);
+        }
+        if (any && all != UINT64_MAX)
+            return 2;
+    }
+    return !any ? 0 : 1;
+}
+
+struct sparse_run {
+    int x, w, y, h, cls;
+};
+
+static void add_run(struct mp_sub_packer *p, struct sub_bitmaps *res,
+                    const struct ass_image *img, struct sparse_run r)
+{
+    static const uint8_t opaque = 255;
+    MP_TARRAY_GROW(p, p->cached_parts, res->num_parts);
+    struct sub_bitmap *b = &p->cached_parts[res->num_parts++];
+    *b = (struct sub_bitmap){
+        .bitmap = r.cls == 1 ? (void *)&opaque
+                             : img->bitmap + r.y * (ptrdiff_t)img->stride + r.x,
+        .stride = r.cls == 1 ? 1 : img->stride,
+        .libass.color = img->color,
+        .w = r.cls == 1 ? 1 : r.w, .h = r.cls == 1 ? 1 : r.h,
+        .dw = r.w, .dh = r.h,
+        .x = img->dst_x + r.x, .y = img->dst_y + r.y,
+    };
+}
+
+// Cut the image into 16x16 blocks: empty ones are dropped, opaque ones become
+// quads that stretch one opaque texel (the packer pads it with itself), and
+// only the rest is copied and uploaded. Drawn 1:1 the result has the same
+// pixels. Big signs drawn as shapes are flat almost everywhere.
+static void add_sparse(struct mp_sub_packer *p, struct sub_bitmaps *res,
+                       const struct ass_image *img)
+{
+    int map_cols = 0, ox = 0, oy = 0;
+    const unsigned char *map = NULL;
+#ifdef ASS_NV_API_IMAGE_FLAT
+    map = ass_nv_image_flat(img, &map_cols, &ox, &oy);
+#endif
+    int bx0 = ox >> 4, px = ox & 15;
+    int cols = (img->w + px + 15) >> 4;
+    if (img->w < SPARSE_MIN || img->h < SPARSE_MIN || cols > SPARSE_MAX_COLS) {
+        add_run(p, res, img, (struct sparse_run){0, img->w, 0, img->h, 2});
+        return;
+    }
+    uint8_t cls[SPARSE_MAX_COLS];
+    struct sparse_run open[SPARSE_MAX_COLS], next[SPARSE_MAX_COLS];
+    int num_open = 0;
+    for (int y = 0, bh; y < img->h; y += bh) {
+        bh = MPMIN(16 - ((y + oy) & 15), img->h - y);
+        if (map) {
+            memcpy(cls, map + ((y + oy) >> 4) * (ptrdiff_t)map_cols + bx0, cols);
+        } else {
+            for (int c = 0; c < cols; c++)
+                cls[c] = block_class(img->bitmap + y * (ptrdiff_t)img->stride + c * 16,
+                                     img->stride, MPMIN(16, img->w - c * 16), bh);
+        }
+        for (int c = 0, e; c < cols; c = e) {
+            for (e = c + 1; e < cols && cls[e] == cls[c];)
+                e++;
+            if (cls[c] != 2 && e - c <= SPARSE_GAP && c > 0 && e < cols &&
+                cls[c - 1] == 2 && cls[e] == 2)
+                memset(cls + c, 2, e - c);
+        }
+        int o = 0, num = 0;
+        for (int c = 0, e; c < cols; c = e) {
+            for (e = c + 1; e < cols && cls[e] == cls[c];)
+                e++;
+            if (!cls[c])
+                continue;
+            int x0 = MPMAX(c * 16 - px, 0), x1 = MPMIN(e * 16 - px, img->w);
+            while (o < num_open && open[o].x + open[o].w <= x0)
+                add_run(p, res, img, open[o++]);
+            if (o < num_open && open[o].x == x0 && open[o].w == x1 - x0 &&
+                open[o].cls == cls[c])
+            {
+                next[num] = open[o++];      // goes on below the row above
+                next[num++].h += bh;
+            } else {
+                next[num++] = (struct sparse_run){x0, x1 - x0, y, bh, cls[c]};
+            }
+        }
+        while (o < num_open)
+            add_run(p, res, img, open[o++]);
+        memcpy(open, next, num * sizeof(next[0]));
+        num_open = num;
+    }
+    for (int o = 0; o < num_open; o++)
+        add_run(p, res, img, open[o]);
 }
 
 static bool pack(struct mp_sub_packer *p, struct sub_bitmaps *res, int imgfmt)
@@ -329,12 +460,15 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
             for (struct ass_image *img = image_lists[l]; img; img = img->next) {
                 if (img->w == 0 || img->h == 0)
                     continue;
-                struct sub_bitmap *b = &p->cached_parts[n++];
-                b->libass.color = img->color;
-                b->dw = b->w;
-                b->dh = b->h;
-                b->x = img->dst_x;
-                b->y = img->dst_y;
+                struct packed_src *s = &p->srcs[n++];
+                for (int i = s->first; i < s->first + s->num; i++) {
+                    struct sub_bitmap *b = &p->cached_parts[i];
+                    b->libass.color = img->color;
+                    b->x += img->dst_x - s->x;
+                    b->y += img->dst_y - s->y;
+                }
+                s->x = img->dst_x;
+                s->y = img->dst_y;
             }
         }
         p->cached_subs.parts = p->cached_parts;
@@ -352,25 +486,26 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
         .parts = p->cached_parts,
         .video_color_space = video_color_space,
     };
+    bool sparse = p->sparse && p->sparse_ok && format == SUBBITMAP_LIBASS;
+    p->num_srcs = 0;
 
     for (int n = 0; n < num_image_lists; n++) {
         for (struct ass_image *img = image_lists[n]; img; img = img->next) {
             if (img->w == 0 || img->h == 0)
                 continue;
-            MP_TARRAY_GROW(p, p->cached_parts, res.num_parts);
-            res.parts = p->cached_parts;
-            struct sub_bitmap *b = &res.parts[res.num_parts];
-            b->bitmap = img->bitmap;
-            b->stride = img->stride;
-            b->libass.color = img->color;
-            b->dw = b->w = img->w;
-            b->dh = b->h = img->h;
-            b->x = img->dst_x;
-            b->y = img->dst_y;
-            b->id = image_id(img);
-            res.num_parts++;
+            struct packed_src src = {
+                .id = image_id(img), .w = img->w, .h = img->h,
+                .x = img->dst_x, .y = img->dst_y, .first = res.num_parts,
+            };
+            if (sparse)
+                add_sparse(p, &res, img);
+            else
+                add_run(p, &res, img, (struct sparse_run){0, img->w, 0, img->h, 2});
+            src.num = res.num_parts - src.first;
+            MP_TARRAY_APPEND(p, p->srcs, p->num_srcs, src);
         }
     }
+    res.parts = p->cached_parts;
 
     bool r = false;
     if (format == SUBBITMAP_BGRA) {
