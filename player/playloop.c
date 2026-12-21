@@ -363,6 +363,14 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
          (opts->hr_seek >= 0 && seek.type == MPSEEK_ABSOLUTE) ||
          (opts->hr_seek == 2 && (!mpctx->vo_chain || mpctx->vo_chain->is_sparse)));
 
+#if HAVE_TIZEN_ESPLUS
+    // The host leaves exact jumps to the TV (hr-seek=no). When the TV hands its
+    // pictures to mpv it starts at the keyframe, so mpv does the exact part.
+    if (seek.exact != MPSEEK_KEYFRAME && seek_pts != MP_NOPTS_VALUE &&
+        seek.type != MPSEEK_FACTOR && esplus_pictures_playing())
+        hr_seek = true;
+#endif
+
     // Under certain circumstances, prefer SEEK_FACTOR.
     if (seek.type == MPSEEK_FACTOR && !hr_seek &&
         (mpctx->demuxer->ts_resets_possible || seek_pts == MP_NOPTS_VALUE))

@@ -1025,6 +1025,10 @@ static void init_video(struct gl_video *p)
 
     p->ra_format = (struct ra_imgfmt_desc){0};
     ra_get_imgfmt_desc(p->ra, p->image_params.imgfmt, &p->ra_format);
+    if (p->hwdec_mapper && p->hwdec_mapper->yuv_order) {
+        static const uint8_t yuv[4] = {1, 2, 3, 0};
+        memcpy(p->ra_format.components[0], yuv, 4);
+    }
     if (p->ra_format.bytes16)
         MP_INFO(p, "16 bit planes uploaded as byte pairs (rg8)\n");
 

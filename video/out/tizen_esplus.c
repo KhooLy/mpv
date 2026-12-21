@@ -126,6 +126,8 @@ struct esplus {
     int audio_rate, audio_channels, audio_bits;
     bool audio_needs_reopen;
     int submitted[2];
+    bool video_flushed;     // the video starts over at a keyframe
+    double restart_at;      // mpv should jump here, or MP_NOPTS_VALUE
     _Atomic(int64_t) seek_at;
     int64_t report_at;
     int streak[2];
@@ -380,6 +382,7 @@ struct esplus *esplus_get(struct mp_log *log)
     if (load(log)) {
         if (!session) {
             session = talloc_zero(NULL, struct esplus);
+            session->restart_at = MP_NOPTS_VALUE;
             session->log = mp_log_new(session, log, "esplus");
             session->seek_target = MP_NOPTS_VALUE;
             mp_mutex_init(&session->submit_lock);
@@ -790,6 +793,14 @@ bool esplus_pictures(void)
            fn.set_media_packet_video_decoded_cb && fn.decoded_buffer_destroy;
 }
 
+bool esplus_pictures_playing(void)
+{
+    mp_mutex_lock(&lock);
+    bool r = session && session->h && session->configured[ESPLUS_VIDEO] && esplus_pictures();
+    mp_mutex_unlock(&lock);
+    return r;
+}
+
 static void ask_for_pictures(struct esplus *e)
 {
     mp_mutex_lock(&frames.lock);
@@ -1104,7 +1115,10 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
         goto done;
     maybe_prepare(e);
     advance(e);
-    if (e->seek_pending && e->prepared) {
+    // The TV's pictures: every jump gets a new player, so there is no need to
+    // wait for the old one. Feeding it on meant that a second jump during the
+    // set-up left the next player without a keyframe, and it never got ready.
+    if (e->seek_pending && (e->prepared || (esplus_pictures() && e->preparing))) {
         if (e->seek_target == MP_NOPTS_VALUE)
             e->seek_target = pts == MP_NOPTS_VALUE ? 0 : pts;
         uint64_t ms = llrint(MPMAX(0, e->seek_target) * 1e3);
@@ -1118,6 +1132,15 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
         int64_t now = mp_time_ns();
         atomic_store(&e->seek_at, now);
         e->seeks++;
+        if (esplus_pictures() && e->configured[ESPLUS_VIDEO] && !e->video_flushed) {
+            // Only the sound was reset (another track): the new player would get
+            // video from mid-stream. A real jump to the same place starts both.
+            MP_INFO(e, "only the sound starts over: jumping to %.3f\n", ms / 1e3);
+            e->seek_pending = false;
+            e->restart_at = ms / 1e3;
+            res = ESPLUS_AGAIN;
+            goto done;
+        }
         if (esplus_pictures()) {
             // After esplusplayer_seek the TV takes packets but hands over no
             // picture any more (found in nuvioNL, same here). A new player
@@ -1131,7 +1154,7 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
                 goto done;
             }
             e->configured[ESPLUS_AUDIO] = audio;
-            e->seek_pending = false;
+            e->seek_pending = e->video_flushed = false;
             maybe_prepare(e);
             MP_INFO(e, "jump to %.3f: a new player took %.0f ms\n", ms / 1e3,
                     (mp_time_ns() - now) / 1e6);
@@ -1209,7 +1232,9 @@ void esplus_flush(struct esplus *e, enum esplus_stream type)
     MP_INFO(e, "flush %s (h %d, prepared %d, preparing %d, started %d, state %s)%s\n",
             type ? "video" : "audio", !!e->h, e->prepared, e->preparing, e->started,
             state_name(state_of(e->h)), e->h && e->prepared ? "" : ", no seek will follow");
-    if (e->h && e->prepared) {
+    if (e->h && (e->prepared || (esplus_pictures() && e->preparing))) {
+        if (type == ESPLUS_VIDEO)
+            e->video_flushed = true;
         e->seek_pending = true;
         e->seek_target = MP_NOPTS_VALUE;
         e->seek_deadline = 0;
@@ -1248,15 +1273,19 @@ void esplus_seek(double target, bool retry)
     e->configured[ESPLUS_AUDIO] = audio;
 
     // Modern players accept a resume position in Idle without seeking the renderer.
-    if (!legacy && bad(fn.seek(e->h, llrint(MPMAX(0, target) * 1e3)))) {
+    if (!legacy && !esplus_pictures() && bad(fn.seek(e->h, llrint(MPMAX(0, target) * 1e3)))) {
         MP_ERR(e, "could not set the resume position on the rebuilt player\n");
         atomic_store(&e->failed, true);
         goto done;
     }
 
-    e->seek_pending = false;
-    e->seek_restarting = true;
-    e->seek_deadline = mp_time_ns() + MP_TIME_S_TO_NS(SEEK_TIMEOUT_S);
+    e->seek_pending = e->video_flushed = false;
+    // With pictures the player only gets ready once playback resumes (the sound
+    // comes then), so a pause must not count as a failure.
+    if (!esplus_pictures()) {
+        e->seek_restarting = true;
+        e->seek_deadline = mp_time_ns() + MP_TIME_S_TO_NS(SEEK_TIMEOUT_S);
+    }
     maybe_prepare(e);
 done:
     mp_mutex_unlock(&lock);
@@ -1266,7 +1295,10 @@ bool esplus_check_playback(double *timeout, double *retry_target)
 {
     mp_mutex_lock(&lock);
     struct esplus *e = session;
-    if (e && e->seek_deadline && !atomic_load(&e->failed)) {
+    if (e && e->restart_at != MP_NOPTS_VALUE) {
+        *retry_target = e->restart_at;
+        e->restart_at = MP_NOPTS_VALUE;
+    } else if (e && e->seek_deadline && !atomic_load(&e->failed)) {
         bool ready = !e->seek_restarting || e->prepared;
         for (int n = 0; n < 2; n++)
             ready &= !e->configured[n] || atomic_load(&e->ready[n]);

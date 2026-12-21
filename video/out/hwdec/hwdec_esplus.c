@@ -50,9 +50,11 @@ static int init(struct ra_hwdec *hw)
         // The driver takes the pictures as external textures only.
         static const char *es2[] = {"GL_OES_EGL_image_external", 0};
         static const char *es3[] = {"GL_OES_EGL_image_external_essl3", 0};
+        static const char *raw[] = {"GL_OES_EGL_image_external_essl3",
+                                    "GL_EXT_YUV_target", 0};
         GL *gl = hw->ra_ctx && ra_is_gl(hw->ra_ctx->ra) ? ra_gl_get(hw->ra_ctx->ra) : NULL;
         if (gl && gl_check_extension(gl->extensions, es3[0]))
-            hw->glsl_extensions = es3;
+            hw->glsl_extensions = gl_check_extension(gl->extensions, raw[1]) ? raw : es3;
         else if (gl && gl_check_extension(gl->extensions, es2[0]))
             hw->glsl_extensions = es2;
     }

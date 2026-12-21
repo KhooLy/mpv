@@ -9,11 +9,14 @@
  *
  * Luma and chroma are separate buffers: each is wrapped in a surface of its own
  * (R8 and GR88), so mpv converts the colours itself. If the driver refuses
- * those, the whole picture is imported as an external texture and the driver
- * converts.
+ * those, the whole picture is imported as an external texture. With
+ * GL_EXT_YUV_target that returns the plain Y, U and V and mpv still converts;
+ * without it the driver converts, with a matrix nobody can ask it for.
  *
  * This file is part of mpv. LGPL 2.1 or later.
  */
+
+#include <libavutil/pixfmt.h>
 
 #include <dlfcn.h>
 #include <stdint.h>
@@ -22,6 +25,7 @@
 #include "common/common.h"
 #include "common/msg.h"
 #include "osdep/timer.h"
+#include "video/fmt-conversion.h"
 #include "video/out/gpu/hwdec.h"
 #include "video/out/opengl/ra_gl.h"
 #include "video/out/tizen_esplus.h"
@@ -53,6 +57,8 @@ static struct {
     void *(*get_bo)(void *, int);
     void *(*with_bos)(struct tbm_info *, void **, int);
     void *(*bufmgr_init)(int);
+    int (*map)(void *, int, struct tbm_info *);
+    int (*unmap)(void *);
     void *(*get_display)(void);
     void *(*get_proc)(const char *);
     void *(*create_image)(void *, void *, unsigned, void *, const int *);
@@ -76,6 +82,8 @@ static bool load(void)
     fn.get_bo = dlsym(tbm, "tbm_surface_internal_get_bo");
     fn.with_bos = dlsym(tbm, "tbm_surface_internal_create_with_bos");
     fn.bufmgr_init = dlsym(tbm, "tbm_bufmgr_init");
+    fn.map = dlsym(tbm, "tbm_surface_map");
+    fn.unmap = dlsym(tbm, "tbm_surface_unmap");
     fn.get_display = dlsym(egl, "eglGetCurrentDisplay");
     fn.get_proc = dlsym(egl, "eglGetProcAddress");
     if (!fn.create || !fn.destroy || !fn.get_info || !fn.get_bo || !fn.with_bos ||
@@ -104,6 +112,7 @@ struct import {
 
 struct priv {
     bool external;              // one external texture instead of two planes
+    bool yuv;                   // and it returns Y, U, V
     struct import now;
     struct import old[KEEP];
     struct ra_tex *black[2];    // until the first picture is there
@@ -199,6 +208,7 @@ static bool import_picture(struct ra_hwdec_mapper *mapper, struct import *im, vo
             .render_src = true,
             .src_linear = true,
             .external_oes = p->external,
+            .external_yuv = p->yuv,
         };
         if (!params.format)
             return false;
@@ -207,6 +217,111 @@ static bool import_picture(struct ra_hwdec_mapper *mapper, struct import *im, vo
             return false;
     }
     return true;
+}
+
+// What a sampler returns for the middle of a surface; false if it cannot be used.
+static bool read_sampler(GL *gl, GLuint texture, const char *extension,
+                         const char *sampler, unsigned char out[4])
+{
+    static const char vert[] =
+        "#version 300 es\n"
+        "void main() {\n"
+        "    vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0;\n"
+        "    gl_Position = vec4(p, 0.0, 1.0);\n"
+        "}\n";
+    char frag[512];
+    snprintf(frag, sizeof(frag),
+             "#version 300 es\n"
+             "#extension GL_OES_EGL_image_external_essl3 : enable\n"
+             "#extension %s : require\n"
+             "precision highp float;\n"
+             "uniform %s t;\n"
+             "out vec4 c;\n"
+             "void main() { c = texture(t, vec2(0.5)); }\n", extension, sampler);
+    const char *src[2] = {vert, frag};
+    GLuint program = gl->CreateProgram();
+    for (int n = 0; n < 2; n++) {
+        GLuint s = gl->CreateShader(n ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
+        gl->ShaderSource(s, 1, &src[n], NULL);
+        gl->CompileShader(s);
+        gl->AttachShader(program, s);
+        gl->DeleteShader(s);
+    }
+    gl->LinkProgram(program);
+    GLint linked = 0;
+    gl->GetProgramiv(program, GL_LINK_STATUS, &linked);
+    bool ok = false;
+    if (linked) {
+        GLint old_fbo = 0;
+        gl->GetIntegerv(GL_FRAMEBUFFER_BINDING, &old_fbo);
+        GLuint fbo, target;
+        gl->GenTextures(1, &target);
+        gl->BindTexture(GL_TEXTURE_2D, target);
+        gl->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        gl->BindTexture(GL_TEXTURE_2D, 0);
+        gl->GenFramebuffers(1, &fbo);
+        gl->BindFramebuffer(GL_FRAMEBUFFER, fbo);
+        gl->FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+        gl->Viewport(0, 0, 4, 4);
+        gl->UseProgram(program);
+        gl->ActiveTexture(GL_TEXTURE0);
+        gl->BindTexture(GL_TEXTURE_EXTERNAL_OES, texture);
+        gl->DrawArrays(GL_TRIANGLES, 0, 3);
+        gl->ReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, out);
+        ok = gl->GetError() == GL_NO_ERROR;
+        gl->BindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+        gl->UseProgram(0);
+        gl->BindFramebuffer(GL_FRAMEBUFFER, old_fbo);
+        gl->DeleteFramebuffers(1, &fbo);
+        gl->DeleteTextures(1, &target);
+    }
+    gl->DeleteProgram(program);
+    while (gl->GetError() != GL_NO_ERROR) {}
+    return ok;
+}
+
+// Draw a surface of one known colour both ways: does the driver return plain
+// Y, U, V, and what would its own conversion have made of it?
+static bool check_yuv(struct ra_hwdec_mapper *mapper)
+{
+    GL *gl = ra_gl_get(mapper->ra);
+    const char *ext = "GL_EXT_YUV_target";
+    if (!fn.map || !fn.unmap || !gl_check_extension(gl->extensions, ext)) {
+        MP_WARN(mapper, "TV pictures: no %s, the driver converts the colours\n", ext);
+        return false;
+    }
+    enum { Y = 100, U = 90, V = 180 };
+    bool ok = false;
+    void *surface = fn.create(64, 64, TBM_NV12);
+    struct tbm_info info = {0};
+    if (surface && !fn.map(surface, 3, &info)) {
+        for (int y = 0; y < 64; y++)
+            memset((char *)info.planes[0].ptr + y * info.planes[0].stride, Y, 64);
+        for (int y = 0; y < 32; y++) {
+            unsigned char *c = (unsigned char *)info.planes[1].ptr + y * info.planes[1].stride;
+            for (int x = 0; x < 64; x += 2) {
+                c[x] = U;
+                c[x + 1] = V;
+            }
+        }
+        fn.unmap(surface);
+        struct import im = {0};
+        unsigned char yuv[4] = {0}, rgb[4] = {0};
+        if (import_one(mapper, &im, 0, surface, GL_TEXTURE_EXTERNAL_OES)) {
+            bool drv = read_sampler(gl, im.textures[0], "GL_OES_EGL_image_external_essl3",
+                                    "samplerExternalOES", rgb);
+            bool raw = read_sampler(gl, im.textures[0], ext, "__samplerExternal2DY2YEXT", yuv);
+            ok = raw && abs(yuv[0] - Y) < 4 && abs(yuv[1] - U) < 4 && abs(yuv[2] - V) < 4;
+            MP_INFO(mapper, "TV pictures: YUV %d/%d/%d comes back as %d/%d/%d (%s) | the "
+                    "driver's own RGB %d/%d/%d (%s; BT.601 is 181/70/21, BT.709 191/78/17)\n",
+                    Y, U, V, yuv[0], yuv[1], yuv[2], ok ? "good, mpv converts" : "not usable",
+                    rgb[0], rgb[1], rgb[2], drv ? "read" : "failed");
+        }
+        drop_import(mapper, &im);
+    }
+    if (surface)
+        fn.destroy(surface);
+    return ok;
 }
 
 static int mapper_init(struct ra_hwdec_mapper *mapper)
@@ -234,21 +349,23 @@ static int mapper_init(struct ra_hwdec_mapper *mapper)
     MP_INFO(mapper, "TV pictures: luma texture %s, chroma texture %s -> %s\n",
             ok[0] ? "ok" : "refused", ok[1] ? "ok" : "refused",
             p->external ? "one external texture" : "two planes");
+    p->yuv = mapper->yuv_order = p->external && check_yuv(mapper);
 
     mapper->dst_params = mapper->src_params;
-    mapper->dst_params.imgfmt = p->external ? IMGFMT_RGB0 : IMGFMT_NV12;
+    mapper->dst_params.imgfmt = p->yuv ? pixfmt2imgfmt(AV_PIX_FMT_VUYX) :
+                                p->external ? IMGFMT_RGB0 : IMGFMT_NV12;
     mapper->dst_params.hw_subfmt = 0;
     // The TV delivers 8 bits, whatever the file has.
     mapper->dst_params.repr.bits = (struct pl_bit_encoding){0};
 
     static const uint8_t dark[2][4] = {{16, 16, 16, 255}, {128, 128, 128, 128}};
-    static const uint8_t none[4];
+    static const uint8_t none[4], dark_yuv[4] = {16, 128, 128, 255};
     for (int n = 0; n < (p->external ? 1 : 2); n++) {
         struct ra_tex_params params = {
             .dimensions = 2, .w = 1, .h = 1, .d = 1,
             .format = ra_find_unorm_format(mapper->ra, 1, p->external ? 4 : n + 1),
             .render_src = true, .src_linear = true,
-            .initial_data = (void *)(p->external ? none : dark[n]),
+            .initial_data = (void *)(p->yuv ? dark_yuv : p->external ? none : dark[n]),
         };
         p->black[n] = params.format ? ra_tex_create(mapper->ra, &params) : NULL;
         if (!p->black[n])

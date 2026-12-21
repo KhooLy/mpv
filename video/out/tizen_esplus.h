@@ -73,6 +73,8 @@ bool esplus_video_active(struct esplus *e);
 // hands its pictures to the app (tbm surfaces) instead of its video plane, and
 // the renderer draws them together with the subtitles.
 bool esplus_pictures(void);
+// Same, and a video is being played that way right now (not Hi10P).
+bool esplus_pictures_playing(void);
 struct es_picture;
 // The picture of this pts, or NULL if it did not come within timeout seconds.
 struct es_picture *esplus_picture_take(struct esplus *e, double pts, double timeout);

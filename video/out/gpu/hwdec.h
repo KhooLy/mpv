@@ -71,6 +71,10 @@ struct ra_hwdec_mapper {
     // The common code won't mess with these, so you can e.g. set them in the
     // .init() callback.
     struct ra_tex *tex[4];
+
+    // The single texture returns Y, U, V in this order (no mpv image format
+    // has it), set by init().
+    bool yuv_order;
 };
 
 // This can be used to map frames of a specific hw format as GL textures.

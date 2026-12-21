@@ -320,7 +320,8 @@ void gl_sc_uniform_texture(struct gl_shader_cache *sc, char *name,
     } else if (tex->params.non_normalized) {
         glsl_type = "sampler2DRect";
     } else if (tex->params.external_oes) {
-        glsl_type = "samplerExternalOES";
+        glsl_type = tex->params.external_yuv ? "__samplerExternal2DY2YEXT"
+                                             : "samplerExternalOES";
     } else if (tex->params.format->ctype == RA_CTYPE_UINT) {
         glsl_type = sc->ra->glsl_es ? "highp usampler2D" : "usampler2D";
     }
