@@ -73,4 +73,3 @@ double esplus_time_nowait(struct esplus *e);
 // The TV's own model of how much later its video plane reaches the screen
 // than the graphics plane, in ms (read-only display-driver queries), or -1.
 int esplus_display_delay_ms(struct esplus *e);
-int esplus_display_delay_reread(struct esplus *e);

@@ -140,7 +140,6 @@ struct esplus {
     void (*wakeup[2])(void *ctx);
     void *wakeup_ctx[2];
     int display_delay_ms;   // 0 = not read yet, -1 = unavailable
-    int display_delay_logged; // last delay written to the log
 };
 
 static mp_static_mutex lock = MP_STATIC_MUTEX_INITIALIZER;
@@ -1176,22 +1175,9 @@ int esplus_display_delay_ms(struct esplus *e)
     }
     unsigned gap_frames = gap_err ? 0 : MPMIN(gap[0], 4);
     e->display_delay_ms = (int)model + (int)lrint(gap_frames * 1000.0 / 60);
-    if (e->display_delay_ms != e->display_delay_logged) {
-        e->display_delay_logged = e->display_delay_ms;
-        MP_INFO(e, "display delay: TV model %d ms for %.3f fps (plane %d), motion "
-                "processing %u frames%s, video %d ms behind graphics\n", (int)model,
-                fps_x100 / 100.0, plane, gap_frames, gap_err ? " (query failed)" : "",
-                e->display_delay_ms);
-    }
+    MP_INFO(e, "display delay: TV model %d ms for %.3f fps (plane %d), motion "
+            "processing %u frames%s, video %d ms behind graphics\n", (int)model,
+            fps_x100 / 100.0, plane, gap_frames, gap_err ? " (query failed)" : "",
+            e->display_delay_ms);
     return e->display_delay_ms;
-}
-
-// The same, read from the driver again (its motion processing gap may change
-// after a seek or pause); logged only when it changes.
-int esplus_display_delay_reread(struct esplus *e)
-{
-    if (!e)
-        return -1;
-    e->display_delay_ms = 0;
-    return esplus_display_delay_ms(e);
 }
