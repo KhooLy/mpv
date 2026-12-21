@@ -55,6 +55,7 @@ struct buffer_state {
     struct mp_filter *filter_root;
     struct mp_filter *input;    // connected to queue
     struct mp_aframe *pending;  // last, not fully consumed output
+    int written_size;           // write_frames AOs: longest frame written
 
     bool streaming;             // AO streaming active
     bool playing;               // logically playing audio from buffer
@@ -310,18 +311,22 @@ double ao_get_delay(struct ao *ao)
     }
 
     int64_t pending = mp_async_queue_get_samples(p->queue);
-    if (p->pending) {
-        int held = mp_aframe_get_size(p->pending);
-        // write_frames drivers have already taken this frame, and count it in
-        // their own delay; it only stays here until the next write. Counting
-        // it again made the delay grow with the packet (FLAC 85 ms, AAC 21,
-        // Opus 20). While the TV decodes the video, cap it at an AAC packet,
-        // so all codecs get the timing the TV subtitle delay was tuned with.
-        // Videos mpv draws itself (Hi10P) keep their timing.
+    int held = p->pending ? mp_aframe_get_size(p->pending) : 0;
+    if (ao->driver->write_frames) {
+        // The driver already has this frame and counts it in its own delay; it
+        // only stays here until the next write. The A/V timing was tuned with
+        // it counted twice, but frames differ in length: 4096-sample FLAC
+        // packets arrive as 1920, 1920 and 256 samples, and each time the last
+        // write was a short one the delay read 35 ms less and pictures went out
+        // that much early. Count the longest one written, so it stays the same.
+        p->written_size = MPMAX(p->written_size, held);
+        held = p->streaming ? p->written_size : held;
+        // While the TV decodes the video, cap it at an AAC packet, so all
+        // codecs get the timing the TV subtitle delay was tuned with.
         if (ao->cap_written)
             held = MPMIN(held, (int)(ao->samplerate * 1024LL / 48000));
-        pending += held;
     }
+    pending += held;
 
     mp_mutex_unlock(&p->lock);
     return driver_delay + pending / (double)ao->samplerate;
@@ -356,6 +361,7 @@ void ao_reset(struct ao *ao)
     p->recover_pause = false;
     p->hw_paused = false;
     p->end_time_ns = 0;
+    p->written_size = 0;
 
     mp_mutex_unlock(&p->lock);
 
