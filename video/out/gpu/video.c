@@ -214,8 +214,6 @@ struct gl_video {
     int64_t esplus_log_at;
     double esplus_tvoff[9]; // recent TV clock minus player clock, s
     int esplus_tvoff_n, esplus_tvoff_i;
-    long esplus_lead_frames; // whole frames the subtitles are shifted by
-    bool esplus_lead_frames_set;
     int64_t esplus_tvoff_at;
 
     bool using_dr_path;
@@ -3906,7 +3904,6 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
         p->esplus_lead_ms = p->esplus_lead_on ? atoi(env) : 0;
         p->esplus_lead_auto = false;
         p->esplus_tvoff_n = p->esplus_tvoff_i = 0;
-        p->esplus_lead_frames_set = false;
         // "auto": the TV's own delay model of its video plane, read once.
         if (env && strcmp(env, "auto") == 0) {
             int d = img->planes[3] ? esplus_display_delay_ms((void *)img->planes[3]) : -1;
@@ -3958,15 +3955,7 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
                     MPSWAP(double, s[b - 1], s[b]);
             off = s[n / 2];
         }
-        // Only change the shift once the ideal is 0.2 frames past halfway, so
-        // a delay near half a frame (HEVC on an S95C: 4.5 frames) does not
-        // flip back and forth with clock noise.
-        double want = (p->esplus_lead_ms / 1e3 + off) / dur;
-        if (!p->esplus_lead_frames_set || fabs(want - p->esplus_lead_frames) > 0.7) {
-            p->esplus_lead_frames = lrint(want);
-            p->esplus_lead_frames_set = true;
-        }
-        out = pts + p->esplus_lead_frames * dur;
+        out = pts + lrint((p->esplus_lead_ms / 1e3 + off) / dur) * dur;
     } else     if (p->esplus_lead_on && clock != MP_NOPTS_VALUE) {
         double target = clock + p->esplus_lead_ms / 1e3;
         double dur = frame->duration > 0 ? MP_TIME_NS_TO_S(frame->duration) : 0;
