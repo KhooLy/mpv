@@ -73,3 +73,8 @@ double esplus_time_nowait(struct esplus *e);
 // The TV's own model of how much later its video plane reaches the screen
 // than the graphics plane, in ms (read-only display-driver queries), or -1.
 int esplus_display_delay_ms(struct esplus *e);
+
+// How much earlier than a frame's due time the app should show mpv's picture
+// (us): set while subtitles are drawn over the TV's video plane, 0 otherwise.
+// vo_libmpv moves MPV_RENDER_PARAM_NEXT_FRAME_INFO's target_time by it.
+extern _Atomic int esplus_present_ahead_us;

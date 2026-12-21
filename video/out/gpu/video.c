@@ -3891,6 +3891,8 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
 {
     struct mp_image *img = frame->current;
     double pts = img->pts;
+    if (img->imgfmt != IMGFMT_ESPLUS)
+        esplus_present_ahead_us = 0;
     if (img->imgfmt != IMGFMT_ESPLUS || pts == MP_NOPTS_VALUE)
         return pts;
     if (p->esplus_lead_read && p->esplus_lead_for != (void *)img->planes[3]) {
@@ -3964,11 +3966,17 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
         // in the first ~2 s of a video, then fixed: changing it while
         // playing moved signs off their cuts.
         if (!p->esplus_lead_locked) {
-            p->esplus_lead_frames = lrint(floor((p->esplus_lead_ms / 1e3 + off) / dur + 1e-3));
+            double total = p->esplus_lead_ms / 1e3 + off;
+            p->esplus_lead_frames = lrint(floor(total / dur + 1e-3));
+            // What whole frames leave over, less 13 ms, from an earlier
+            // handover (the window only carries subtitles here): Kaguya
+            // filmed a frame late with none and a frame early with all 26.
+            double rest = total - p->esplus_lead_frames * dur - 0.013;
+            esplus_present_ahead_us = (int)lrint(MPCLAMP(rest, 0, 0.030) * 1e6);
             if (p->esplus_tvoff_n >= 9) {
                 p->esplus_lead_locked = true;
-                MP_INFO(p, "esplus subtitles: shift fixed at %ld frames (TV clock %+.0f ms)\n",
-                        -p->esplus_lead_frames, off * 1e3);
+                MP_INFO(p, "esplus subtitles: shift fixed at %ld frames, shown %d ms early (TV clock %+.0f ms)\n",
+                        -p->esplus_lead_frames, esplus_present_ahead_us / 1000, off * 1e3);
             }
         }
         out = pts + p->esplus_lead_frames * dur;
