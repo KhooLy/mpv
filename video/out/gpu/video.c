@@ -3892,6 +3892,8 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
 {
     struct mp_image *img = frame->current;
     double pts = img->pts;
+    if (img->imgfmt != IMGFMT_ESPLUS)
+        esplus_present_ahead_us = 0;
     if (img->imgfmt != IMGFMT_ESPLUS || pts == MP_NOPTS_VALUE)
         return pts;
     if (p->esplus_lead_read && p->esplus_lead_for != (void *)img->planes[3]) {
@@ -3976,13 +3978,22 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
         // Only change the shift once the ideal is 0.2 frames past halfway, so
         // a delay near half a frame (HEVC on an S95C: 4.5 frames) does not
         // flip back and forth with clock noise.
-        // Fluxa's window reaches the screen about one refresh (60 Hz) after
-        // the picture is handed over, so the video is that much less behind.
-        double want = (p->esplus_lead_ms / 1e3 + off - 1 / 60.0) / dur;
-        if (!p->esplus_lead_frames_set || fabs(want - p->esplus_lead_frames) > 0.7) {
-            p->esplus_lead_frames = lrint(want);
+        // Whole frames go into the subtitle time; the rest of a frame comes
+        // from handing the picture over that much earlier (the window only
+        // carries subtitles here: the video is on the TV's own plane).
+        // Keep the frame count while the remainder stays within 0..36 ms.
+        double total = p->esplus_lead_ms / 1e3 + off;
+        double rest = total - p->esplus_lead_frames * dur;
+        if (!p->esplus_lead_frames_set || rest < -0.003 || rest > 0.036) {
+            p->esplus_lead_frames = lrint(floor(total / dur));
+            rest = total - p->esplus_lead_frames * dur;
+            if (rest > 0.036) {
+                p->esplus_lead_frames++;
+                rest = 0;
+            }
             p->esplus_lead_frames_set = true;
         }
+        esplus_present_ahead_us = (int)lrint(MPCLAMP(rest, 0, 0.036) * 1e6);
         out = pts + p->esplus_lead_frames * dur;
     } else     if (p->esplus_lead_on && clock != MP_NOPTS_VALUE) {
         double target = clock + p->esplus_lead_ms / 1e3;
@@ -4003,8 +4014,9 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
         if (tv != MP_NOPTS_VALUE)
             snprintf(tvs, sizeof(tvs), "%.3f (%+.0f ms)", tv, (tv - clock) * 1e3);
         MP_INFO(p, "esplus subtitles: frame %.3f drawn %.0f ms before it is due, "
-                "player clock %.3f, TV clock %s, subtitles for %.3f (%+.0f ms)\n",
-                pts, (pts - clock) * 1e3, clock, tvs, out, (out - pts) * 1e3);
+                "player clock %.3f, TV clock %s, subtitles for %.3f (%+.0f ms), shown %d ms early\n",
+                pts, (pts - clock) * 1e3, clock, tvs, out, (out - pts) * 1e3,
+                esplus_present_ahead_us / 1000);
     }
     return out;
 }

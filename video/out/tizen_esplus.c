@@ -1195,3 +1195,5 @@ int esplus_display_delay_reread(struct esplus *e)
     e->display_delay_ms = 0;
     return esplus_display_delay_ms(e);
 }
+
+_Atomic int esplus_present_ahead_us;
