@@ -3,6 +3,7 @@
 #include "options/m_config.h"
 #include "options/options.h"
 #include "video/out/gpu/hwdec.h"
+#include "video/out/opengl/ra_gl.h"
 #include "video/out/tizen_esplus.h"
 
 struct priv {
@@ -44,7 +45,18 @@ static int init(struct ra_hwdec *hw)
     if (!p->sink.session)
         return -1;
     // One of the two drivers: the TV's video plane, or its pictures as textures.
-    if (esplus_pictures() != !!hw->driver->mapper) {
+    bool textures = !!hw->driver->mapper;
+    if (textures) {
+        // The driver takes the pictures as external textures only.
+        static const char *es2[] = {"GL_OES_EGL_image_external", 0};
+        static const char *es3[] = {"GL_OES_EGL_image_external_essl3", 0};
+        GL *gl = hw->ra_ctx && ra_is_gl(hw->ra_ctx->ra) ? ra_gl_get(hw->ra_ctx->ra) : NULL;
+        if (gl && gl_check_extension(gl->extensions, es3[0]))
+            hw->glsl_extensions = es3;
+        else if (gl && gl_check_extension(gl->extensions, es2[0]))
+            hw->glsl_extensions = es2;
+    }
+    if (esplus_pictures() != textures) {
         esplus_put(p->sink.session);
         p->sink.session = NULL;
         return -1;

@@ -1117,8 +1117,27 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
         e->streak[0] = e->streak[1] = 0;
         int64_t now = mp_time_ns();
         atomic_store(&e->seek_at, now);
-        e->seek_deadline = now + MP_TIME_S_TO_NS(SEEK_TIMEOUT_S);
         e->seeks++;
+        if (esplus_pictures()) {
+            // After esplusplayer_seek the TV takes packets but hands over no
+            // picture any more (found in nuvioNL, same here). A new player
+            // set up from the first packets after the jump does.
+            bool audio = e->configured[ESPLUS_AUDIO];
+            res = ESPLUS_AGAIN;
+            if (!reopen(e) || (audio && !set_audio(e, e->audio_rate, e->audio_channels,
+                                                   e->audio_bits))) {
+                MP_ERR(e, "no new player for the jump\n");
+                atomic_store(&e->failed, true);
+                goto done;
+            }
+            e->configured[ESPLUS_AUDIO] = audio;
+            e->seek_pending = false;
+            maybe_prepare(e);
+            MP_INFO(e, "jump to %.3f: a new player took %.0f ms\n", ms / 1e3,
+                    (mp_time_ns() - now) / 1e6);
+            goto done;
+        }
+        e->seek_deadline = now + MP_TIME_S_TO_NS(SEEK_TIMEOUT_S);
         int rc = fn.seek(e->h, ms);
         MP_INFO(e, "seek -> %d (state %s)\n", rc, state_name(state_of(e->h)));
         if (bad(rc)) {
