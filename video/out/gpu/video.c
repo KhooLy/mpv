@@ -3886,7 +3886,7 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
 {
     struct mp_image *img = frame->current;
     double pts = img->pts;
-    if (img->imgfmt != IMGFMT_ESPLUS || pts == MP_NOPTS_VALUE)
+    if (img->imgfmt != IMGFMT_ESPLUS || pts == MP_NOPTS_VALUE || esplus_pictures())
         return pts;
     if (p->esplus_lead_read && p->esplus_lead_for != (void *)img->planes[3]) {
         const char *e2 = getenv("MPV_ESPLUS_SUB_LEAD");

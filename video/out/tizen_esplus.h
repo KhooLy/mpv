@@ -68,6 +68,18 @@ void esplus_poll(struct esplus *e);
 bool esplus_started(struct esplus *e);
 // The TV itself decodes and shows the video of this session.
 bool esplus_video_active(struct esplus *e);
+
+// "Subtitles in the picture" (MPV_ESPLUS_VIDEO_SYNC=1): the TV decodes, but
+// hands its pictures to the app (tbm surfaces) instead of its video plane, and
+// the renderer draws them together with the subtitles.
+bool esplus_pictures(void);
+struct es_picture;
+// The picture of this pts, or NULL if it did not come within timeout seconds.
+struct es_picture *esplus_picture_take(struct esplus *e, double pts, double timeout);
+void *esplus_picture_surface(struct es_picture *pic);   // tbm_surface_h
+// generation: esplus_picture_generation() when it was taken.
+void esplus_picture_return(struct esplus *e, struct es_picture *pic, unsigned generation);
+unsigned esplus_picture_generation(void);
 double esplus_time(struct esplus *e);
 // esplus_time() for the render thread: MP_NOPTS_VALUE instead of waiting
 // while the session is busy (opening, seeking).

@@ -43,6 +43,12 @@ static int init(struct ra_hwdec *hw)
     p->sink.session = esplus_get(hw->log);
     if (!p->sink.session)
         return -1;
+    // One of the two drivers: the TV's video plane, or its pictures as textures.
+    if (esplus_pictures() != !!hw->driver->mapper) {
+        esplus_put(p->sink.session);
+        p->sink.session = NULL;
+        return -1;
+    }
 
     void *window = (void *)(intptr_t)wid;
     int w, h;
@@ -79,6 +85,18 @@ static int overlay_frame(struct ra_hwdec *hw, struct mp_image *hw_image,
                        dst->x1 - dst->x0, dst->y1 - dst->y0);
     return 0;
 }
+
+extern const struct ra_hwdec_mapper_driver esplus_tex_mapper;
+
+const struct ra_hwdec_driver ra_hwdec_esplus_tex = {
+    .name = "esplus-tex",
+    .priv_size = sizeof(struct priv),
+    .imgfmts = {IMGFMT_ESPLUS, 0},
+    .device_type = AV_HWDEVICE_TYPE_NONE,
+    .init = init,
+    .uninit = uninit,
+    .mapper = &esplus_tex_mapper,
+};
 
 const struct ra_hwdec_driver ra_hwdec_esplus = {
     .name = "esplus",

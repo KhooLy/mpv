@@ -38,6 +38,7 @@ extern const struct ra_hwdec_driver ra_hwdec_drmprime;
 extern const struct ra_hwdec_driver ra_hwdec_drmprime_overlay;
 extern const struct ra_hwdec_driver ra_hwdec_aimagereader;
 extern const struct ra_hwdec_driver ra_hwdec_esplus;
+extern const struct ra_hwdec_driver ra_hwdec_esplus_tex;
 extern const struct ra_hwdec_driver ra_hwdec_starfish;
 extern const struct ra_hwdec_driver ra_hwdec_vulkan;
 
@@ -80,6 +81,7 @@ const struct ra_hwdec_driver *const ra_hwdec_drivers[] = {
 #endif
 #if HAVE_TIZEN_ESPLUS
     &ra_hwdec_esplus,
+    &ra_hwdec_esplus_tex,
 #endif
 #if HAVE_WEBOS_STARFISH
     &ra_hwdec_starfish,
