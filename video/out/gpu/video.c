@@ -214,6 +214,8 @@ struct gl_video {
     int64_t esplus_log_at;
     double esplus_tvoff[9]; // recent TV clock minus player clock, s
     int esplus_tvoff_n, esplus_tvoff_i;
+    long esplus_lead_frames; // whole frames the subtitles are shifted by
+    bool esplus_lead_locked; // shift fixed for this video
     int64_t esplus_tvoff_at;
 
     bool using_dr_path;
@@ -3904,6 +3906,7 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
         p->esplus_lead_ms = p->esplus_lead_on ? atoi(env) : 0;
         p->esplus_lead_auto = false;
         p->esplus_tvoff_n = p->esplus_tvoff_i = 0;
+        p->esplus_lead_locked = false;
         // "auto": the TV's own delay model of its video plane, read once.
         if (env && strcmp(env, "auto") == 0) {
             int d = img->planes[3] ? esplus_display_delay_ms((void *)img->planes[3]) : -1;
@@ -3925,7 +3928,8 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
     double clock = frame->pts > 0 && !frame->still
                    ? pts + MP_TIME_NS_TO_S(now - frame->pts) : MP_NOPTS_VALUE;
     double out = pts;
-    if (p->esplus_lead_auto && clock != MP_NOPTS_VALUE && img->planes[3] &&
+    if (p->esplus_lead_auto && !p->esplus_lead_locked && clock != MP_NOPTS_VALUE &&
+        img->planes[3] &&
         now - p->esplus_tvoff_at > MP_TIME_MS_TO_NS(250)) {
         // How far the TV's own playback clock runs ahead of the player's:
         // about 20 ms for HEVC, 85 ms for H.264 on an S95C. Sampled live,
@@ -3955,7 +3959,19 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
                     MPSWAP(double, s[b - 1], s[b]);
             off = s[n / 2];
         }
-        out = pts + lrint((p->esplus_lead_ms / 1e3 + off) / dur) * dur;
+        // Whole frames, the frame at or before the ideal time (Kaguya, HEVC:
+        // 5 frames; Dress-Up Darling, H.264: 3, both filmed right). Decided
+        // in the first ~2 s of a video, then fixed: changing it while
+        // playing moved signs off their cuts.
+        if (!p->esplus_lead_locked) {
+            p->esplus_lead_frames = lrint(floor((p->esplus_lead_ms / 1e3 + off) / dur + 1e-3));
+            if (p->esplus_tvoff_n >= 9) {
+                p->esplus_lead_locked = true;
+                MP_INFO(p, "esplus subtitles: shift fixed at %ld frames (TV clock %+.0f ms)\n",
+                        -p->esplus_lead_frames, off * 1e3);
+            }
+        }
+        out = pts + p->esplus_lead_frames * dur;
     } else     if (p->esplus_lead_on && clock != MP_NOPTS_VALUE) {
         double target = clock + p->esplus_lead_ms / 1e3;
         double dur = frame->duration > 0 ? MP_TIME_NS_TO_S(frame->duration) : 0;
