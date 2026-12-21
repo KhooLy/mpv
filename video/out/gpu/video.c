@@ -212,6 +212,9 @@ struct gl_video {
     void *esplus_lead_for;  // esplus session the "auto" lead was read for
     int esplus_lead_ms;     // MPV_ESPLUS_SUB_LEAD
     int64_t esplus_log_at;
+    double esplus_tvoff[9]; // recent TV clock minus player clock, s
+    int esplus_tvoff_n, esplus_tvoff_i;
+    int64_t esplus_tvoff_at;
 
     bool using_dr_path;
 
@@ -3900,6 +3903,7 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
         p->esplus_lead_on = env && env[0] && strcmp(env, "off") != 0;
         p->esplus_lead_ms = p->esplus_lead_on ? atoi(env) : 0;
         p->esplus_lead_auto = false;
+        p->esplus_tvoff_n = p->esplus_tvoff_i = 0;
         // "auto": the TV's own delay model of its video plane, read once.
         if (env && strcmp(env, "auto") == 0) {
             int d = img->planes[3] ? esplus_display_delay_ms((void *)img->planes[3]) : -1;
@@ -3921,12 +3925,37 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
     double clock = frame->pts > 0 && !frame->still
                    ? pts + MP_TIME_NS_TO_S(now - frame->pts) : MP_NOPTS_VALUE;
     double out = pts;
+    if (p->esplus_lead_auto && clock != MP_NOPTS_VALUE && img->planes[3] &&
+        now - p->esplus_tvoff_at > MP_TIME_MS_TO_NS(250)) {
+        // How far the TV's own playback clock runs ahead of the player's:
+        // about 20 ms for HEVC, 85 ms for H.264 on an S95C. Sampled live,
+        // the median of the last 9 readings, so seeks and stray reads pass.
+        p->esplus_tvoff_at = now;
+        double tv = esplus_time_nowait((void *)img->planes[3]);
+        if (tv != MP_NOPTS_VALUE && fabs(tv - clock) < 0.4) {
+            p->esplus_tvoff[p->esplus_tvoff_i] = tv - clock;
+            p->esplus_tvoff_i = (p->esplus_tvoff_i + 1) % 9;
+            if (p->esplus_tvoff_n < 9)
+                p->esplus_tvoff_n++;
+        }
+    }
     if (p->esplus_lead_auto && frame->duration > 0) {
-        // Fluxa's picture reaches the screen about when this frame is due, and
-        // the TV shows the frame itself esplus_lead_ms later: draw the
-        // subtitles of the frame shown then, in whole frames, nearest.
+        // Fluxa's picture reaches the screen about when this frame is due;
+        // the TV shows its video esplus_lead_ms later, at its own clock, which
+        // runs tvoff ahead of the player's: draw the subtitles of the frame
+        // on screen then, in whole frames, nearest.
         double dur = MP_TIME_NS_TO_S(frame->duration);
-        out = pts + lrint(p->esplus_lead_ms / 1e3 / dur) * dur;
+        double off = 0;
+        if (p->esplus_tvoff_n >= 3) {
+            double s[9];
+            int n = p->esplus_tvoff_n;
+            memcpy(s, p->esplus_tvoff, sizeof(s));
+            for (int a = 1; a < n; a++)
+                for (int b = a; b > 0 && s[b - 1] > s[b]; b--)
+                    MPSWAP(double, s[b - 1], s[b]);
+            off = s[n / 2];
+        }
+        out = pts + lrint((p->esplus_lead_ms / 1e3 + off) / dur) * dur;
     } else     if (p->esplus_lead_on && clock != MP_NOPTS_VALUE) {
         double target = clock + p->esplus_lead_ms / 1e3;
         double dur = frame->duration > 0 ? MP_TIME_NS_TO_S(frame->duration) : 0;
