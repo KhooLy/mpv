@@ -3954,7 +3954,7 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
         // runs tvoff ahead of the player's: draw the subtitles of the frame
         // on screen then, in whole frames, nearest.
         double dur = MP_TIME_NS_TO_S(frame->duration);
-        double off = 0;
+        double off = 0, spread = 1;
         if (p->esplus_tvoff_n >= 3) {
             double s[9];
             int n = p->esplus_tvoff_n;
@@ -3963,6 +3963,7 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
                 for (int b = a; b > 0 && s[b - 1] > s[b]; b--)
                     MPSWAP(double, s[b - 1], s[b]);
             off = s[n / 2];
+            spread = s[n - 1] - s[0];
         }
         // Whole frames, the frame at or before the ideal time (Kaguya, HEVC:
         // 5 frames; Dress-Up Darling, H.264: 3, both filmed right). Decided
@@ -3986,11 +3987,14 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
                     esplus_slot_frames = (int)s;
                 }
             }
-            if (p->esplus_tvoff_n >= 9) {
+            // Lock only once the last 9 readings agree: right after a start
+            // the TV clock can read 140 ms off for a while (Kaguya locked at
+            // 2 frames instead of 5 from +158 ms).
+            if (p->esplus_tvoff_n >= 9 && spread < 0.012) {
                 p->esplus_lead_locked = true;
-                MP_INFO(p, "esplus subtitles: shift fixed at %ld frames, refresh slots %s (TV clock %+.0f ms, %d refreshes)\n",
+                MP_INFO(p, "esplus subtitles: shift fixed at %ld frames, refresh slots %s (TV clock %+.0f ms spread %.0f ms, %d refreshes)\n",
                         -p->esplus_lead_frames, esplus_slot_frames ? "on" : "off (no vblank)",
-                        off * 1e3, esplus_slot_refreshes());
+                        off * 1e3, spread * 1e3, esplus_slot_refreshes());
             }
         }
         out = pts + p->esplus_lead_frames * dur;
