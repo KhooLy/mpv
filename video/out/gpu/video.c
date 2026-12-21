@@ -216,6 +216,7 @@ struct gl_video {
     int esplus_tvoff_n, esplus_tvoff_i;
     long esplus_lead_frames; // whole frames the subtitles are shifted by
     bool esplus_lead_frames_set;
+    int64_t esplus_delay_at; // when the TV's display delay was last read
     int64_t esplus_tvoff_at;
 
     bool using_dr_path;
@@ -3907,6 +3908,7 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
         p->esplus_lead_auto = false;
         p->esplus_tvoff_n = p->esplus_tvoff_i = 0;
         p->esplus_lead_frames_set = false;
+        p->esplus_delay_at = 0;
         // "auto": the TV's own delay model of its video plane, read once.
         if (env && strcmp(env, "auto") == 0) {
             int d = img->planes[3] ? esplus_display_delay_ms((void *)img->planes[3]) : -1;
@@ -3941,6 +3943,19 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
             if (p->esplus_tvoff_n < 9)
                 p->esplus_tvoff_n++;
         }
+    }
+    if (p->esplus_lead_auto && img->planes[3] && clock != MP_NOPTS_VALUE &&
+        now - p->esplus_delay_at > MP_TIME_S_TO_NS(3)) {
+        // The TV's motion processing gap can change after a seek or pause:
+        // read its delay again every 3 s while playing.
+        if (p->esplus_delay_at) {
+            int d = esplus_display_delay_ms((void *)img->planes[3]);
+            if (d > 0 && -d != p->esplus_lead_ms) {
+                MP_INFO(p, "esplus subtitles: TV delay now %d ms (was %d)\n", d, -p->esplus_lead_ms);
+                p->esplus_lead_ms = -d;
+            }
+        }
+        p->esplus_delay_at = now;
     }
     if (p->esplus_lead_auto && frame->duration > 0) {
         // Fluxa's picture reaches the screen about when this frame is due;
