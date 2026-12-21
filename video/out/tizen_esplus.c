@@ -126,6 +126,7 @@ struct esplus {
     int audio_rate, audio_channels, audio_bits;
     bool audio_needs_reopen;
     int submitted[2];
+    atomic_bool stopping;   // teardown: what the old player reports is void
     bool video_flushed;     // the video starts over at a keyframe
     double restart_at;      // mpv should jump here, or MP_NOPTS_VALUE
     _Atomic(int64_t) seek_at;
@@ -288,6 +289,8 @@ static void on_error(int code, void *ud)
 {
     struct esplus *e = ud;
     mp_err(e->log, "callback: error 0x%x\n", code);
+    if (atomic_load(&e->stopping))
+        return;
     atomic_store(&e->failed, true);
     wake(e, -1);
 }
@@ -331,6 +334,11 @@ static void on_ready(int type, void *ud)
 static void on_prepared(bool ok, void *ud)
 {
     struct esplus *e = ud;
+    if (atomic_load(&e->stopping)) {
+        // Stopping a player that still prepares ends its prepare as failed.
+        mp_info(e->log, "callback: prepare given up (ok=%d)\n", ok);
+        return;
+    }
     mp_info(e->log, "callback: prepare done ok=%d\n", ok);
     if (ok && e->configured[ESPLUS_AUDIO])
         mp_info(e->log, "audio to the TV: %d channels, %d-bit PCM, %d Hz\n",
@@ -410,6 +418,7 @@ static void teardown(struct esplus *e)
     void *h = atomic_exchange(&live, NULL);
     if (h) {
         bool pictures = esplus_pictures();
+        atomic_store(&e->stopping, true);
         if (pictures)
             drop_pictures(h);
         fn.stop(h);
@@ -422,6 +431,7 @@ static void teardown(struct esplus *e)
         fn.close(h);
         if (fn.destroy)
             fn.destroy(h);
+        atomic_store(&e->stopping, false);
     }
     e->generation++;
     e->h = NULL;
@@ -1177,6 +1187,10 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
             }
             e->configured[ESPLUS_AUDIO] = audio;
             e->seek_pending = e->video_flushed = false;
+            // The video starts at the keyframe before; without this the clock
+            // does too, and the picture stands until it reaches the target.
+            int rc = fn.seek(e->h, ms);
+            MP_INFO(e, "start position %.3f -> %d\n", ms / 1e3, rc);
             maybe_prepare(e);
             MP_INFO(e, "jump to %.3f: a new player took %.0f ms\n", ms / 1e3,
                     (mp_time_ns() - now) / 1e6);

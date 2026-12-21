@@ -349,7 +349,10 @@ static int mapper_init(struct ra_hwdec_mapper *mapper)
     MP_INFO(mapper, "TV pictures: luma texture %s, chroma texture %s -> %s\n",
             ok[0] ? "ok" : "refused", ok[1] ? "ok" : "refused",
             p->external ? "one external texture" : "two planes");
-    p->yuv = mapper->yuv_order = p->external && check_yuv(mapper);
+    static int yuv_works = -1;  // the same all session: drawn and read once
+    if (p->external && yuv_works < 0)
+        yuv_works = check_yuv(mapper);
+    p->yuv = mapper->yuv_order = p->external && yuv_works > 0;
 
     mapper->dst_params = mapper->src_params;
     mapper->dst_params.imgfmt = p->yuv ? pixfmt2imgfmt(AV_PIX_FMT_VUYX) :
