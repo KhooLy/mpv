@@ -26,9 +26,6 @@
 #include "player/client.h"
 
 #include "libmpv.h"
-#if HAVE_TIZEN_ESPLUS
-#include "tizen_esplus.h"
-#endif
 
 #if HAVE_MACOS_COCOA_CB
 #include "osdep/mac/app_bridge.h"
@@ -500,11 +497,6 @@ int mpv_render_context_get_info(mpv_render_context *ctx,
                 (frame->display_synced && !frame->redraw ?
                     MPV_RENDER_FRAME_INFO_BLOCK_VSYNC : 0);
             info->target_time = frame->pts;
-#if HAVE_TIZEN_ESPLUS
-        // Subtitles over the TV's video plane: show the picture earlier by
-        // the part of a frame the subtitle shift could not cover.
-        info->target_time -= (int64_t)esplus_present_ahead_us * 1000;
-#endif
         }
         res = 0;
         break;
