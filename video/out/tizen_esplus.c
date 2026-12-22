@@ -398,7 +398,7 @@ struct esplus *esplus_get(struct mp_log *log)
             mp_cond_init(&session->submit_idle);
             mp_mutex_init(&session->cb_lock);
             mp_mutex_init(&session->roi_lock);
-            tizen_dlog_tap_attach(session->log);
+            tizen_dlog_tap_install(session->log);
         }
         e = session;
         e->refs++;
@@ -1126,6 +1126,7 @@ static void advance(struct esplus *e)
             return;
         }
         e->started = true;
+        tizen_dlog_tap_install(e->log);
         MP_INFO(e, "start -> %d (state %s)\n", rc, state_name(state_of(e->h)));
         if (e->paused)
             MP_INFO(e, "pause -> %d\n", fn.pause(e->h));
