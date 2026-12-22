@@ -105,6 +105,7 @@ static struct {
     int (*set_video_frame_buffer_type)(void *, int);
     int (*set_media_packet_video_decoded_cb)(void *, void *, void *);
     int (*decoded_buffer_destroy)(void *, void *);
+    int (*set_alternative_video_resource)(void *, unsigned);
 } fn;
 
 struct esplus {
@@ -228,7 +229,7 @@ static bool load(struct mp_log *log)
     }
 #define OPT(name) *(void **)&fn.name = dlsym(lib, "esplusplayer_" #name);
     OPT(set_video_frame_buffer_type) OPT(set_media_packet_video_decoded_cb)
-    OPT(decoded_buffer_destroy)
+    OPT(decoded_buffer_destroy) OPT(set_alternative_video_resource)
     SYM(create) SYM(open) SYM(close) SYM(prepare_async)
     SYM(start) SYM(stop) SYM(pause) SYM(resume) SYM(seek) SYM(get_playing_time)
     SYM(set_ecore_display) SYM(set_display_mode) SYM(set_display_roi)
@@ -846,9 +847,14 @@ static void ask_for_pictures(struct esplus *e)
     frames.since = frames.last = frames.longest_gap = 0;
     mp_mutex_unlock(&frames.lock);
     int cb = fn.set_media_packet_video_decoded_cb(e->h, on_picture, e);
+    // The player reserves an output of the TV even though it shows nothing there.
+    // 3: the main decoder with the second output. The main one is then free for
+    // an app that shows the pictures on it; taking it would stop this player.
+    int out = fn.set_alternative_video_resource ?
+              fn.set_alternative_video_resource(e->h, 3) : -1;
     int rc = fn.set_video_frame_buffer_type(e->h, 2);
-    MP_INFO(e, "TV pictures for the app: buffers by reference -> %d, callback -> %d\n",
-            rc, cb);
+    MP_INFO(e, "TV pictures for the app: buffers by reference -> %d, callback -> %d, "
+            "second output -> %d\n", rc, cb, out);
 }
 
 static bool ensure_open(struct esplus *e)
