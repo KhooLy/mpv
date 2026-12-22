@@ -19,6 +19,8 @@ struct priv {
     int num_queued;
     double start_pts;
     double end_pts;
+    double media_end;   // where the last packet ended in the file
+    bool own_time;      // time stamps count the sound, not the file
     bool playing;
 };
 
@@ -32,13 +34,29 @@ static double frame_secs(struct ao *ao, struct mp_aframe *f)
     return mp_aframe_get_size(f) / (double)ao->samplerate;
 }
 
+// The TV plays sound by its time stamps. With another speed the file's stamps are
+// further apart than the sound is long, and the TV just played it at normal
+// speed. Without a TV video to match, count the sound itself instead.
+static double stamp(struct ao *ao, struct mp_aframe *f)
+{
+    struct priv *p = ao->priv;
+    double pts = mp_aframe_get_pts(f);
+
+    if (pts == MP_NOPTS_VALUE || p->end_pts == MP_NOPTS_VALUE ||
+        esplus_video_active(p->esplus) ||
+        (!p->own_time && mp_aframe_get_speed(f) == 1.0))
+        return pts;
+    double gap = pts - p->media_end;
+    return p->end_pts + (gap > 0.02 ? gap : 0);
+}
+
 static void drain_queue(struct ao *ao)
 {
     struct priv *p = ao->priv;
 
     while (p->num_queued) {
         struct mp_aframe *f = p->queue[0];
-        double pts = mp_aframe_get_pts(f);
+        double media = mp_aframe_get_pts(f), pts = stamp(ao, f);
         double len = frame_secs(ao, f);
         uint8_t **data = mp_aframe_get_data_ro(f);
         int bytes = mp_aframe_get_size(f) * ao->sstride;
@@ -50,6 +68,8 @@ static void drain_queue(struct ao *ao)
             if (p->start_pts == MP_NOPTS_VALUE)
                 p->start_pts = pts;
             p->end_pts = pts + len;
+            p->media_end = media + len * mp_aframe_get_speed(f);
+            p->own_time |= mp_aframe_get_speed(f) != 1.0;
         }
         talloc_free(f);
         memmove(&p->queue[0], &p->queue[1], --p->num_queued * sizeof(p->queue[0]));
@@ -136,6 +156,7 @@ static void reset(struct ao *ao)
 
     clear_queue(p);
     p->start_pts = p->end_pts = MP_NOPTS_VALUE;
+    p->own_time = false;
     p->playing = false;
     esplus_flush(p->esplus, ESPLUS_AUDIO);
 }
