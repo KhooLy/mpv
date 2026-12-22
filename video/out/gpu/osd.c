@@ -267,6 +267,16 @@ bool mpgl_osd_draw_prepare(struct mpgl_osd *ctx, int index,
     return true;
 }
 
+bool mpgl_osd_visible(struct mpgl_osd *ctx)
+{
+    for (int n = 0; n < MAX_OSD_PARTS; n++) {
+        struct mpgl_osd_part *part = ctx->parts[n];
+        if (part->format && part->num_subparts && part->texture)
+            return true;
+    }
+    return false;
+}
+
 static void write_quad(struct vertex *va, struct gl_transform t,
                        float x0, float y0, float x1, float y1,
                        float tx0, float ty0, float tx1, float ty1,

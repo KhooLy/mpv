@@ -1,3 +1,5 @@
+#include <libavutil/macros.h>
+
 #include "config.h"
 #include "hwdec.h"
 #include "libmpv_gpu.h"
@@ -216,7 +218,18 @@ static int render(struct render_backend *ctx, mpv_render_param *params,
                                              &(int){0});
 
     struct ra_fbo target = {.tex = tex, .flip = flip};
-    gl_video_render_frame(p->renderer, frame, &target, RENDER_FRAME_DEF);
+    // Fluxa: internal_format "NV12" says that the FBO is a YUV picture
+    // (GL_EXT_YUV_target). It is set to 0 once that was drawn, so the caller can
+    // tell a libmpv that does not know this, or cannot.
+    mpv_opengl_fbo *fbo =
+        get_mpv_render_param(params, MPV_RENDER_PARAM_OPENGL_FBO, NULL);
+    if (fbo && fbo->internal_format == MKTAG('N', 'V', '1', '2')) {
+        target.yuv = true;
+        if (gl_video_render_yuv(p->renderer, frame, &target, RENDER_FRAME_DEF))
+            fbo->internal_format = 0;
+    } else {
+        gl_video_render_frame(p->renderer, frame, &target, RENDER_FRAME_DEF);
+    }
     p->context->fns->done_frame(p->context, frame->display_synced);
 
     return 0;

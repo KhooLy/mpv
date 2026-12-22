@@ -79,6 +79,7 @@ struct gl_shader_cache {
     // In OpenGL these are separate for each input type
     int next_binding[RA_VARTYPE_COUNT];
     bool next_uniform_dynamic;
+    bool yuv_target;
 
     struct ra_renderpass_params params;
 
@@ -139,6 +140,7 @@ void gl_sc_reset(struct gl_shader_cache *sc)
     for (int i = 0; i < RA_VARTYPE_COUNT; i++)
         sc->next_binding[i] = 0;
     sc->next_uniform_dynamic = false;
+    sc->yuv_target = false;
     sc->current_shader = NULL;
     sc->params = (struct ra_renderpass_params){0};
     sc->needs_reset = false;
@@ -185,6 +187,11 @@ void gl_sc_enable_extension(struct gl_shader_cache *sc, char *name)
             return;
     }
     MP_TARRAY_APPEND(sc, sc->exts, sc->num_exts, talloc_strdup(sc, name));
+}
+
+void gl_sc_yuv_target(struct gl_shader_cache *sc)
+{
+    sc->yuv_target = true;
 }
 
 void gl_sc_add(struct gl_shader_cache *sc, const char *text)
@@ -782,6 +789,8 @@ static void gl_sc_generate(struct gl_shader_cache *sc,
     }
     for (int n = 0; n < sc->num_exts; n++)
         ADD(header, "#extension %s : enable\n", sc->exts[n]);
+    if (sc->yuv_target)
+        ADD(header, "#extension GL_EXT_YUV_target : enable\n");
     if (glsl_es) {
         ADD(header, "#ifdef GL_FRAGMENT_PRECISION_HIGH\n");
         ADD(header, "precision highp float;\n");
@@ -848,6 +857,7 @@ static void gl_sc_generate(struct gl_shader_cache *sc,
         ADD_BSTR(frag, *header);
         if (glsl_version >= 130) {
             ADD(frag, "%sout vec4 out_color;\n",
+                sc->yuv_target ? "layout(yuv) " :
                 sc->ra->glsl_vulkan ? "layout(location=0) " : "");
         }
         ADD_BSTR(frag, *frag_vaos);

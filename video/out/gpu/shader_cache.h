@@ -55,6 +55,8 @@ void gl_sc_blend(struct gl_shader_cache *sc,
                  enum ra_blend blend_src_alpha,
                  enum ra_blend blend_dst_alpha);
 void gl_sc_enable_extension(struct gl_shader_cache *sc, char *name);
+// The next draw goes into a YUV target: the shader's color is Y, U, V.
+void gl_sc_yuv_target(struct gl_shader_cache *sc);
 struct mp_pass_perf gl_sc_dispatch_draw(struct gl_shader_cache *sc,
                                         struct ra_tex *target, bool discard,
                                         const struct ra_renderpass_input *vao,

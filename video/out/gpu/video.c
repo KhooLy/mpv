@@ -234,6 +234,7 @@ struct gl_video {
     struct ra_tex *blend_subs_tex;
     struct ra_tex *error_diffusion_tex[2];
     struct ra_tex *screen_tex;
+    struct ra_tex *yuv_src_tex; // RGB picture for a YUV target, if not direct
     struct ra_tex *output_tex;
     struct ra_tex **hook_textures;
     int num_hook_textures;
@@ -262,6 +263,10 @@ struct gl_video {
     struct mp_rect src_rect;    // displayed part of the source video
     struct mp_rect dst_rect;    // video rectangle on output window
     struct mp_osd_res osd_rect; // OSD size/margins
+    bool osd_generated;         // this frame's OSD was generated already
+    bool yuv_ready;             // the RGB way to a YUV target was used once
+    int yuv_direct, yuv_via_rgb; // pictures since the last report
+    int64_t yuv_since;
 
     // temporary during rendering
     struct compute_info pass_compute; // compute shader metadata for this pass
@@ -706,6 +711,8 @@ static void uninit_rendering(struct gl_video *p)
     ra_tex_free(p->ra, &p->indirect_tex);
     ra_tex_free(p->ra, &p->blend_subs_tex);
     ra_tex_free(p->ra, &p->screen_tex);
+    ra_tex_free(p->ra, &p->yuv_src_tex);
+    p->yuv_ready = false;
     ra_tex_free(p->ra, &p->output_tex);
 
     for (int n = 0; n < 2; n++)
@@ -1428,6 +1435,12 @@ static void dispatch_compute(struct gl_video *p, int w, int h,
     cleanup_binds(p);
 }
 
+static bool covers(const struct mp_rect *rc, const struct ra_fbo *fbo)
+{
+    return rc->x0 <= 0 && rc->y0 <= 0 && rc->x1 >= fbo->tex->params.w &&
+           rc->y1 >= fbo->tex->params.h;
+}
+
 static struct mp_pass_perf render_pass_quad(struct gl_video *p,
                                             const struct ra_fbo *fbo, bool discard,
                                             const struct mp_rect *dst)
@@ -1456,6 +1469,18 @@ static struct mp_pass_perf render_pass_quad(struct gl_video *p,
 
     float x[2] = {dst->x0, dst->x1};
     float y[2] = {dst->y0, dst->y1};
+    // Where the corners are in the picture, 0 to 1.
+    float px[2] = {0, 1}, py[2] = {0, 1};
+    if (fbo->yuv && !covers(dst, fbo)) {
+        // All of the target; pass_yuv_target() blackens what is outside dst.
+        x[0] = y[0] = 0;
+        x[1] = fbo->tex->params.w;
+        y[1] = fbo->tex->params.h;
+        for (int i = 0; i < 2; i++) {
+            px[i] = (x[i] - dst->x0) / mp_rect_w(*dst);
+            py[i] = (y[i] - dst->y0) / mp_rect_h(*dst);
+        }
+    }
     gl_transform_vec(t, &x[0], &y[0]);
     gl_transform_vec(t, &x[1], &y[1]);
 
@@ -1469,8 +1494,8 @@ static struct mp_pass_perf render_pass_quad(struct gl_video *p,
             if (!s->tex)
                 continue;
             struct gl_transform tr = s->transform;
-            float tx = (n / 2) * s->w;
-            float ty = (n % 2) * s->h;
+            float tx = px[n / 2] * s->w;
+            float ty = py[n % 2] * s->h;
             gl_transform_vec(tr, &tx, &ty);
             bool rect = s->tex->params.non_normalized;
             // vec2 texcoordN in idx N+1
@@ -3464,7 +3489,9 @@ static void pass_draw_osd(struct gl_video *p, int osd_flags, int frame_flags,
     if ((osd_flags & OSD_DRAW_SUB_ONLY) && (osd_flags & OSD_DRAW_OSD_ONLY))
         return;
 
-    mpgl_osd_generate(p->osd, rect, pts, p->image_params.stereo3d, osd_flags);
+    if (!p->osd_generated)
+        mpgl_osd_generate(p->osd, rect, pts, p->image_params.stereo3d, osd_flags);
+    p->osd_generated = false;
 
     timer_pool_start(p->osd_timer);
     for (int n = 0; n < MAX_OSD_PARTS; n++) {
@@ -3615,6 +3642,32 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
     return true;
 }
 
+// The last step into a target that stores Y, U, V: BT.709, limited range, with
+// a little noise in Y that hides the steps of 8 bits (the target is 8 bit).
+// rc: where the picture is. The rest becomes black here: render_pass_quad() covers
+// all of such a target, so nothing in it is drawn twice or has to be cleared.
+static void pass_yuv_target(struct gl_video *p, const struct ra_fbo *fbo,
+                            const struct mp_rect *rc)
+{
+    GLSLF("// RGB to a YUV target\n");
+    GLSL(color.rgb = clamp(color.rgb, 0.0, 1.0);)
+    GLSL(highp float luma = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));)
+    GLSL(highp float grain = fract(52.9829189 * fract(dot(gl_FragCoord.xy,
+         vec2(0.06711056, 0.00583715)))) - 0.5;)
+    GLSL(color = vec4(16.0 + 219.0 * luma + grain,
+                      128.0 + 224.0 * (color.b - luma) / 1.8556,
+                      128.0 + 224.0 * (color.r - luma) / 1.5748, 255.0) / 255.0;)
+    if (!covers(rc, fbo)) {
+        int h = fbo->tex->params.h;
+        gl_sc_uniform_vec2(p->sc, "rc_from", (float[2]){rc->x0, fbo->flip ? h - rc->y1 : rc->y0});
+        gl_sc_uniform_vec2(p->sc, "rc_to", (float[2]){rc->x1, fbo->flip ? h - rc->y0 : rc->y1});
+        GLSL(if (any(lessThan(gl_FragCoord.xy, rc_from)) ||
+                 any(greaterThan(gl_FragCoord.xy, rc_to)))
+                 color = vec4(16.0, 128.0, 128.0, 255.0) / 255.0;)
+    }
+    gl_sc_yuv_target(p->sc);
+}
+
 static void pass_draw_to_screen(struct gl_video *p, const struct ra_fbo *fbo, int flags)
 {
     if (p->dumb_mode)
@@ -3667,10 +3720,13 @@ static void pass_draw_to_screen(struct gl_video *p, const struct ra_fbo *fbo, in
 
     pass_opt_hook_point(p, "OUTPUT", NULL);
 
-    if (flags & RENDER_SCREEN_COLOR)
+    if (fbo->yuv) {
+        pass_yuv_target(p, fbo, &p->dst_rect);
+    } else if (flags & RENDER_SCREEN_COLOR) {
         pass_dither(p, fbo);
+    }
     pass_describe(p, "output to screen");
-    finish_pass_fbo(p, fbo, false, &p->dst_rect);
+    finish_pass_fbo(p, fbo, fbo->yuv, &p->dst_rect);
 }
 
 // flags: bit set of RENDER_FRAME_* flags
@@ -3973,7 +4029,8 @@ void gl_video_render_frame(struct gl_video *p, struct vo_frame *frame,
     clear_color[0] *= clear_color[3];
     clear_color[1] *= clear_color[3];
     clear_color[2] *= clear_color[3];
-    p->ra->fns->clear(p->ra, fbo->tex, clear_color, &target_rc);
+    if (!fbo->yuv)
+        p->ra->fns->clear(p->ra, fbo->tex, clear_color, &target_rc);
 
     if (p->hwdec_overlay) {
         if (has_frame) {
@@ -4085,7 +4142,7 @@ done:
     }
 
     p->broken_frame |= gl_sc_error_state(p->sc);
-    if (p->broken_frame) {
+    if (p->broken_frame && !fbo->yuv) {
         // Make the screen solid blue to make it visually clear that an
         // error has occurred
         float color[4] = {0.0, 0.05, 0.5, 1.0};
@@ -4100,6 +4157,65 @@ done:
 
     p->frames_rendered++;
     pass_report_performance(p);
+}
+
+// Draws into a target that stores Y, U, V, in one pass if nothing but the plain
+// picture is wanted. Blending into such a target is not allowed, so with
+// subtitles (or anything else) the frame is first drawn as RGB, as always.
+// Returns whether the picture was drawn.
+bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
+                         const struct ra_fbo *fbo, int flags)
+{
+    gl_video_update_options(p);
+
+    bool direct = p->yuv_ready && p->dumb_mode && frame->current &&
+                  !p->hwdec_overlay && !p->has_alpha && !p->opts.blend_subs;
+
+    p->osd_generated = false;
+    if (direct && p->osd) {
+        // The same call pass_draw_osd() would make, which then skips it.
+        double pts = frame->frame_id == p->image.id && p->image.mpi ?
+                     p->osd_pts : frame->current->pts;
+        mpgl_osd_generate(p->osd, p->osd_rect, pts, p->image_params.stereo3d, 0);
+        p->osd_generated = true;
+        direct = !mpgl_osd_visible(p->osd);
+    }
+
+    if (direct) {
+        gl_video_render_frame(p, frame, fbo, flags);
+        p->yuv_direct++;
+    } else {
+        int w = fbo->tex->params.w, h = fbo->tex->params.h;
+        const struct ra_format *fmt = ra_find_unorm_format(p->ra, 1, 4);
+        if (!fmt || !ra_tex_resize(p->ra, p->log, &p->yuv_src_tex, w, h, fmt))
+            return false;
+        struct ra_fbo rgb = {.tex = p->yuv_src_tex, .color_space = fbo->color_space};
+        gl_video_render_frame(p, frame, &rgb, flags);
+
+        struct image img = image_wrap(p->yuv_src_tex, PLANE_RGB, 3);
+        copy_image(p, &(int){0}, img);
+        struct mp_rect all = {0, 0, w, h};
+        pass_yuv_target(p, fbo, &all);
+        pass_describe(p, "output as YUV");
+        finish_pass_fbo(p, fbo, true, &all);
+        p->yuv_via_rgb++;
+        // Both ways' shaders are built with the first two pictures, not when
+        // the first subtitle comes.
+        p->yuv_ready = true;
+    }
+    p->osd_generated = false;
+
+    int64_t now = mp_time_ns();
+    if (!p->yuv_since)
+        p->yuv_since = now;
+    if (now - p->yuv_since > MP_TIME_S_TO_NS(10)) {
+        MP_INFO(p, "YUV target 10s: %d pictures in one pass, %d through RGB "
+                "(subtitles)\n", p->yuv_direct, p->yuv_via_rgb);
+        p->yuv_since = now;
+        p->yuv_direct = p->yuv_via_rgb = 0;
+    }
+
+    return !p->broken_frame && !gl_sc_error_state(p->sc);
 }
 
 void gl_video_screenshot(struct gl_video *p, struct vo_frame *frame,
