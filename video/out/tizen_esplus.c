@@ -129,7 +129,9 @@ struct esplus {
     atomic_bool stopping;   // teardown: what the old player reports is void
     bool video_flushed;     // the video starts over at a keyframe
     double restart_at;      // mpv should jump here, or MP_NOPTS_VALUE
-    int64_t squeeze_to;     // see squeezed(), ms; 0: nothing to squeeze
+    int jump_kind;          // TEST: how the skipped part is hurried, see reopen()
+    int jumps;
+    double skip_to;         // the target of the jump the player was made for
     _Atomic(int64_t) seek_at;
     int64_t report_at;
     int streak[2];
@@ -934,8 +936,8 @@ static bool set_video(struct esplus *e, const struct esplus_video_info *info)
         .height = info->h,
         .max_width = MPMAX(info->w, 1920),
         .max_height = MPMAX(info->h, 1080),
-        .framerate_num = info->fps_num > 0 ? info->fps_num : 30,
-        .framerate_den = info->fps_den > 0 ? info->fps_den : 1,
+        .framerate_num = e->jump_kind ? 60 : info->fps_num > 0 ? info->fps_num : 30,
+        .framerate_den = e->jump_kind ? 1 : info->fps_den > 0 ? info->fps_den : 1,
     };
     int rc = fn.set_video_stream_info(e->h, &vi);
     if (bad(rc)) {
@@ -990,6 +992,14 @@ static bool reopen(struct esplus *e)
     teardown(e);
     if (!ensure_open(e))
         return false;
+    // TEST: the TV takes as long from the keyframe to the target as playing
+    // there. Jumps take turns: as before, a frame rate of 60, and that without
+    // the pictures nothing refers to.
+    if (esplus_pictures()) {
+        e->jump_kind = e->jumps++ % 3;
+        MP_INFO(e, "jump kind %d (0 as before, 1 at 60 fps, 2 at 60 fps and fewer "
+                "pictures)\n", e->jump_kind);
+    }
     if (video && !set_video(e, &e->vinfo)) {
         atomic_store(&e->failed, true);
         return false;
@@ -1138,24 +1148,26 @@ void esplus_poll(struct esplus *e)
     mp_mutex_unlock(&lock);
 }
 
-// A new player starts its clock at the first packet, the keyframe before the
-// target, and takes as long to get to the target as playing there would: the
-// picture stood for up to a GOP. A start position (esplusplayer_seek before
-// prepare) is honoured, but prepare then takes just as long. So what lies
-// before the target, which mpv drops anyway, gets timestamps close together
-// (still different and in order, in whole milliseconds).
-static int64_t squeezed(struct esplus *e, int64_t ms)
+// Whether no other picture needs this one (Annex B). HEVC: only without
+// temporal layers, where a picture of a higher layer could.
+static bool unreferenced(int mime, const unsigned char *data, int len)
 {
-    int64_t before = e->squeeze_to - ms;
-    // mpv may still show a frame a few ms early, and esplus_picture_take()
-    // accepts 4 ms either way: keep clear of both.
-    const int clear = 10;
-    if (e->squeeze_to <= 0 || before <= clear)
-        return ms;
-    double fps = e->vinfo.fps_num > 0 && e->vinfo.fps_den > 0
-        ? e->vinfo.fps_num / (double)e->vinfo.fps_den : 60;
-    int64_t factor = MPCLAMP((int64_t)(1000 / fps), 1, 40);
-    return MPMAX(e->squeeze_to - clear - 1 - before / factor, 0);
+    for (int n = 0; n + 5 < len; n++) {
+        if (data[n] || data[n + 1] || data[n + 2] != 1)
+            continue;
+        const unsigned char *nal = data + n + 3;
+        if (mime == 2) {
+            int type = nal[0] & 0x1F;
+            if (type >= 1 && type <= 5)
+                return !(nal[0] & 0x60);
+        } else {
+            int type = (nal[0] >> 1) & 0x3F;
+            if (type < 32)
+                return type < 16 && !(type & 1) && (nal[1] & 7) == 1;
+        }
+        n += 3;
+    }
+    return false;
 }
 
 enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
@@ -1200,7 +1212,6 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
             // set up from the first packets after the jump does.
             bool audio = e->configured[ESPLUS_AUDIO];
             res = ESPLUS_AGAIN;
-            e->squeeze_to = 0;
             if (!reopen(e) || (audio && !set_audio(e, e->audio_rate, e->audio_channels,
                                                    e->audio_bits))) {
                 MP_ERR(e, "no new player for the jump\n");
@@ -1209,7 +1220,11 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
             }
             e->configured[ESPLUS_AUDIO] = audio;
             e->seek_pending = e->video_flushed = false;
-            e->squeeze_to = ms;
+            // The video starts at the keyframe before; without this the clock
+            // does too, and the picture stands until it reaches the target.
+            int rc = fn.seek(e->h, ms);
+            MP_INFO(e, "start position %.3f -> %d\n", ms / 1e3, rc);
+            e->skip_to = ms / 1e3;
             maybe_prepare(e);
             MP_INFO(e, "jump to %.3f: a new player took %.0f ms\n", ms / 1e3,
                     (mp_time_ns() - now) / 1e6);
@@ -1228,12 +1243,15 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
     res = ESPLUS_AGAIN;
     if (!atomic_load(&e->ready[type]))
         goto done;
+    if (type == ESPLUS_VIDEO && e->jump_kind == 2 && pts != MP_NOPTS_VALUE &&
+        pts < e->skip_to - 0.1 && unreferenced(e->vinfo.mime, data, len))
+    {
+        res = ESPLUS_OK;
+        goto done;
+    }
     void *h = e->h;
     unsigned generation = e->generation;
     int count = e->submitted[type]++;
-    int64_t pts_ms = pts > 0 ? llrint(pts * 1e3) : 0;
-    if (type == ESPLUS_VIDEO && esplus_pictures())
-        pts_ms = squeezed(e, pts_ms);
     mp_mutex_lock(&e->submit_lock);
     e->submitting++;
     mp_mutex_unlock(&e->submit_lock);
@@ -1244,7 +1262,7 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
         .type = type,
         .buffer = data,
         .buffer_size = len,
-        .pts = legacy ? (pts > 0 ? llrint(pts * unit) : 0) : pts_ms,
+        .pts = pts > 0 ? llrint(pts * unit) : 0,
         .duration = duration > 0 ? llrint(duration * unit) : 0,
     };
     int64_t t0 = mp_time_ns();
@@ -1338,7 +1356,6 @@ void esplus_seek(double target, bool retry)
     }
 
     e->seek_pending = e->video_flushed = false;
-    e->squeeze_to = target != MP_NOPTS_VALUE ? llrint(MPMAX(0, target) * 1e3) : 0;
     // With pictures the player only gets ready once playback resumes (the sound
     // comes then), so a pause must not count as a failure.
     if (!esplus_pictures()) {
