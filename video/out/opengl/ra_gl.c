@@ -334,8 +334,10 @@ static struct ra_tex *gl_tex_create(struct ra *ra,
 
     tex_gl->own_objects = true;
 
+    gl_check_error(gl, ra->log, "before creating texture");
     gl->GenTextures(1, &tex_gl->texture);
     gl->BindTexture(tex_gl->target, tex_gl->texture);
+    GLenum bind_error = gl->GetError();
 
     GLint filter = params->src_linear ? GL_LINEAR : GL_NEAREST;
     GLint wrap = params->src_repeat ? GL_REPEAT : GL_CLAMP_TO_EDGE;
@@ -366,9 +368,17 @@ static struct ra_tex *gl_tex_create(struct ra *ra,
     }
     gl->PixelStorei(GL_UNPACK_ALIGNMENT, 4);
 
+    GLenum error = gl->GetError();
+    if (bind_error != GL_NO_ERROR || error != GL_NO_ERROR) {
+        // Seen on the S95C without a visible effect, while Fluxa's own buffer
+        // mapping in the same share group failed once in a while.
+        GLint unpack = 0;
+        gl->GetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack);
+        MP_ERR(ra, "creating texture %u: %dx%d %s, bind error 0x%x, image error 0x%x, "
+               "unpack buffer %d\n", tex_gl->texture, params->w, params->h,
+               params->format->name, bind_error, error, unpack);
+    }
     gl->BindTexture(tex_gl->target, 0);
-
-    gl_check_error(gl, ra->log, "after creating texture");
 
     // Even blitting needs an FBO in OpenGL for strange reasons.
     // Download is handled by reading from an FBO.
