@@ -72,6 +72,9 @@ struct mpgl_osd {
     struct mpgl_osd_part *parts[MAX_OSD_PARTS];
     const struct ra_format *fmt_table[SUBBITMAP_COUNT];
     bool formats[SUBBITMAP_COUNT];
+    // Counts the changes of what is to be drawn.
+    uint64_t state;
+    bool changed;
     // temporary
     int stereo_mode;
     struct mp_osd_res osd_res;
@@ -222,6 +225,7 @@ static void gen_osd_cb(void *pctx, struct sub_bitmaps *imgs)
 
     bool ok = true;
     if (imgs->change_id != osd->change_id) {
+        ctx->changed = true;
         // The same packed picture as last time (the packer shares it when a
         // frame has the same bitmaps): only the positions or colours changed.
         bool have = imgs->packed_id && imgs->packed_id == osd->packed_id &&
@@ -267,14 +271,53 @@ bool mpgl_osd_draw_prepare(struct mpgl_osd *ctx, int index,
     return true;
 }
 
-bool mpgl_osd_visible(struct mpgl_osd *ctx)
+uint64_t mpgl_osd_state(struct mpgl_osd *ctx)
 {
+    return ctx->state;
+}
+
+static double size_of(struct mp_rect rc)
+{
+    return mp_rect_w(rc) * (double)mp_rect_h(rc);
+}
+
+bool mpgl_osd_area(struct mpgl_osd *ctx, int w, int h, struct mp_rect area[2])
+{
+    bool any = false;
+    area[0] = area[1] = (struct mp_rect){0};
     for (int n = 0; n < MAX_OSD_PARTS; n++) {
         struct mpgl_osd_part *part = ctx->parts[n];
-        if (part->format && part->num_subparts && part->texture)
-            return true;
+        if (!part->format || !part->texture)
+            continue;
+        for (int i = 0; i < part->num_subparts; i++) {
+            struct sub_bitmap *b = &part->subparts[i];
+            struct mp_rect rc = {b->x, b->y, b->x + b->dw, b->y + b->dh};
+            if (!mp_rect_intersection(&rc, &(struct mp_rect){0, 0, w, h}))
+                continue;
+            // Mostly signs above and dialogue below: one area for each spares
+            // what is between them.
+            struct mp_rect *half = &area[rc.y0 + rc.y1 > h];
+            if (half->x1)
+                mp_rect_union(half, &rc);
+            else
+                *half = rc;
+            any = true;
+        }
     }
-    return false;
+    // Where the two overlap much, one is less than both.
+    struct mp_rect both = area[0];
+    mp_rect_union(&both, &area[1]);
+    if (area[0].x1 && area[1].x1 && size_of(both) <= size_of(area[0]) + size_of(area[1])) {
+        area[0] = both;
+        area[1] = (struct mp_rect){0};
+    }
+    int div[2];
+    mp_get_3d_side_by_side(ctx->stereo_mode, div);
+    if (any && (div[0] > 1 || div[1] > 1)) {
+        area[0] = (struct mp_rect){0, 0, w, h};
+        area[1] = (struct mp_rect){0};
+    }
+    return any;
 }
 
 static void write_quad(struct vertex *va, struct gl_transform t,
@@ -358,18 +401,28 @@ static void set_res(struct mpgl_osd *ctx, struct mp_osd_res res, int stereo_mode
 
     res.w /= div[0];
     res.h /= div[1];
+    ctx->changed |= !osd_res_equals(ctx->osd_res, res);
     ctx->osd_res = res;
 }
 
 void mpgl_osd_generate(struct mpgl_osd *ctx, struct mp_osd_res res, double pts,
                        int stereo_mode, int draw_flags)
 {
-    for (int n = 0; n < MAX_OSD_PARTS; n++)
+    int before[MAX_OSD_PARTS];
+    for (int n = 0; n < MAX_OSD_PARTS; n++) {
+        before[n] = ctx->parts[n]->num_subparts;
         ctx->parts[n]->num_subparts = 0;
+    }
 
     set_res(ctx, res, stereo_mode);
 
     osd_draw(ctx->osd, ctx->osd_res, pts, draw_flags, ctx->formats, gen_osd_cb, ctx);
+
+    for (int n = 0; n < MAX_OSD_PARTS; n++)
+        ctx->changed |= before[n] != ctx->parts[n]->num_subparts;
+    if (ctx->changed || ctx->stereo_mode != stereo_mode)
+        ctx->state++;
+    ctx->changed = false;
     ctx->stereo_mode = stereo_mode;
 }
 

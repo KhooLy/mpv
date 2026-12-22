@@ -75,6 +75,10 @@ struct ra_hwdec_mapper {
     // The single texture returns Y, U, V in this order (no mpv image format
     // has it), set by init().
     bool yuv_order;
+
+    // map() had no new picture and left an older one in tex; its time.
+    bool stayed;
+    double stayed_pts;
 };
 
 // This can be used to map frames of a specific hw format as GL textures.

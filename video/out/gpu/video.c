@@ -263,10 +263,21 @@ struct gl_video {
     struct mp_rect src_rect;    // displayed part of the source video
     struct mp_rect dst_rect;    // video rectangle on output window
     struct mp_osd_res osd_rect; // OSD size/margins
-    bool osd_generated;         // this frame's OSD was generated already
-    bool yuv_ready;             // the RGB way to a YUV target was used once
-    int yuv_direct, yuv_via_rgb; // pictures since the last report
-    int64_t yuv_since;
+
+    // Drawing into a YUV target (gl_video_render_yuv), where nothing can be
+    // blended: the subtitles go into a layer of their own, which the picture's
+    // shader puts on top of the video.
+    bool yuv_layer;             // this frame uses the layer
+    struct ra_tex *sub_tex;     // premultiplied RGB, right only within sub_area
+    struct mp_rect sub_area[2];
+    uint64_t sub_state;         // mpgl_osd_state() of what it holds, 0: nothing
+    bool yuv_warm;              // the shader with the layer was built
+    struct {
+        int64_t since;
+        int direct, via_rgb;    // pictures since the last report
+        int subs, redrawn;      // with subtitles, and how often they changed
+        double area;            // sum of their share of the picture
+    } yuv;
 
     // temporary during rendering
     struct compute_info pass_compute; // compute shader metadata for this pass
@@ -690,6 +701,7 @@ static void reinit_osd(struct gl_video *p)
 {
     mpgl_osd_destroy(p->osd);
     p->osd = NULL;
+    p->sub_state = 0;
     if (p->osd_state)
         p->osd = mpgl_osd_init(p->ra, p->log, p->osd_state);
 }
@@ -712,7 +724,8 @@ static void uninit_rendering(struct gl_video *p)
     ra_tex_free(p->ra, &p->blend_subs_tex);
     ra_tex_free(p->ra, &p->screen_tex);
     ra_tex_free(p->ra, &p->yuv_src_tex);
-    p->yuv_ready = false;
+    ra_tex_free(p->ra, &p->sub_tex);
+    p->yuv_warm = false;
     ra_tex_free(p->ra, &p->output_tex);
 
     for (int n = 0; n < 2; n++)
@@ -3479,20 +3492,9 @@ static void pass_dither(struct gl_video *p, const struct ra_fbo *fbo)
 
 // Draws the OSD, in scene-referred colors.. If cms is true, subtitles are
 // instead adapted to the display's gamut.
-static void pass_draw_osd(struct gl_video *p, int osd_flags, int frame_flags,
-                          double pts, struct mp_osd_res rect, const struct ra_fbo *fbo,
-                          bool cms)
+static void pass_draw_osd_parts(struct gl_video *p, int frame_flags,
+                                const struct ra_fbo *fbo, bool cms)
 {
-    if (frame_flags & RENDER_FRAME_VF_SUBS)
-        osd_flags |= OSD_DRAW_SUB_FILTER;
-
-    if ((osd_flags & OSD_DRAW_SUB_ONLY) && (osd_flags & OSD_DRAW_OSD_ONLY))
-        return;
-
-    if (!p->osd_generated)
-        mpgl_osd_generate(p->osd, rect, pts, p->image_params.stereo3d, osd_flags);
-    p->osd_generated = false;
-
     timer_pool_start(p->osd_timer);
     for (int n = 0; n < MAX_OSD_PARTS; n++) {
         // (This returns false if this part is empty with nothing to draw.)
@@ -3511,6 +3513,55 @@ static void pass_draw_osd(struct gl_video *p, int osd_flags, int frame_flags,
     pass_describe(p, "drawing osd");
     struct mp_pass_perf perf = timer_pool_measure(p->osd_timer);
     pass_record(p, &perf);
+}
+
+static void pass_draw_osd(struct gl_video *p, int osd_flags, int frame_flags,
+                          double pts, struct mp_osd_res rect, const struct ra_fbo *fbo,
+                          bool cms)
+{
+    if (frame_flags & RENDER_FRAME_VF_SUBS)
+        osd_flags |= OSD_DRAW_SUB_FILTER;
+
+    if ((osd_flags & OSD_DRAW_SUB_ONLY) && (osd_flags & OSD_DRAW_OSD_ONLY))
+        return;
+
+    mpgl_osd_generate(p->osd, rect, pts, p->image_params.stereo3d, osd_flags);
+    pass_draw_osd_parts(p, frame_flags, fbo, cms);
+}
+
+// The subtitles of the picture that was just uploaded, alone, for
+// pass_yuv_target() to put on top of it. Drawn again only if they changed.
+static void pass_draw_sub_layer(struct gl_video *p, int frame_flags)
+{
+    int w = p->sub_tex->params.w, h = p->sub_tex->params.h;
+    mpgl_osd_generate(p->osd, p->osd_rect, p->osd_pts, p->image_params.stereo3d, 0);
+    if (p->sub_state != mpgl_osd_state(p->osd)) {
+        p->sub_state = mpgl_osd_state(p->osd);
+        if (mpgl_osd_area(p->osd, w, h, p->sub_area)) {
+            // Only their area is made empty and right; the first pass drops
+            // everything else, so the GPU need not load what was there.
+            struct ra_fbo layer = {.tex = p->sub_tex};
+            bool first = true;
+            for (int n = 0; n < 2; n++) {
+                if (!p->sub_area[n].x1)
+                    continue;
+                GLSL(color = vec4(0.0);)
+                pass_describe(p, "empty subtitle layer");
+                finish_pass_fbo(p, &layer, first, &p->sub_area[n]);
+                first = false;
+            }
+            // Blended onto nothing, both kinds of bitmaps leave color * alpha
+            // and the alpha of all of them together.
+            pass_draw_osd_parts(p, frame_flags, &layer, true);
+            p->yuv.redrawn++;
+        }
+    }
+
+    double size = 0;
+    for (int n = 0; n < 2; n++)
+        size += mp_rect_w(p->sub_area[n]) * (double)mp_rect_h(p->sub_area[n]);
+    p->yuv.subs += size > 0;
+    p->yuv.area += size / (w * (double)h);
 }
 
 static float chroma_realign(int size, int pixel)
@@ -3572,6 +3623,9 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
     // try uploading the frame
     if (!pass_upload_image(p, mpi, id))
         return false;
+
+    if (p->yuv_layer)
+        pass_draw_sub_layer(p, flags);
 
     if (p->image_params.rotate % 180 == 90)
         MPSWAP(int, p->texture_w, p->texture_h);
@@ -3646,25 +3700,43 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
 // a little noise in Y that hides the steps of 8 bits (the target is 8 bit).
 // rc: where the picture is. The rest becomes black here: render_pass_quad() covers
 // all of such a target, so nothing in it is drawn twice or has to be cleared.
+// The subtitles (p->yuv_layer) come on top, in RGB, as blending would do it.
 static void pass_yuv_target(struct gl_video *p, const struct ra_fbo *fbo,
                             const struct mp_rect *rc)
 {
     GLSLF("// RGB to a YUV target\n");
     GLSL(color.rgb = clamp(color.rgb, 0.0, 1.0);)
+    int h = fbo->tex->params.h;
+    if (!covers(rc, fbo)) {
+        gl_sc_uniform_vec2(p->sc, "rc_from", (float[2]){rc->x0, fbo->flip ? h - rc->y1 : rc->y0});
+        gl_sc_uniform_vec2(p->sc, "rc_to", (float[2]){rc->x1, fbo->flip ? h - rc->y0 : rc->y1});
+        GLSL(if (any(lessThan(gl_FragCoord.xy, rc_from)) ||
+                 any(greaterThan(gl_FragCoord.xy, rc_to)))
+                 color.rgb = vec3(0.0);)
+    }
+    if (p->yuv_layer && (p->sub_area[0].x1 || p->sub_area[1].x1 || !p->yuv_warm)) {
+        gl_sc_uniform_texture(p->sc, "sub_layer", p->sub_tex);
+        GLSL(highp vec2 sub_at = gl_FragCoord.xy;)
+        if (fbo->flip)
+            GLSLF("sub_at.y = %d.0 - sub_at.y;\n", h);
+        for (int n = 0; n < 2; n++) {
+            struct mp_rect *a = &p->sub_area[n];
+            gl_sc_uniform_vec2(p->sc, n ? "sub_from1" : "sub_from0", (float[2]){a->x0, a->y0});
+            gl_sc_uniform_vec2(p->sc, n ? "sub_to1" : "sub_to0", (float[2]){a->x1, a->y1});
+        }
+        GLSL(if ((all(greaterThan(sub_at, sub_from0)) && all(lessThan(sub_at, sub_to0))) ||
+                 (all(greaterThan(sub_at, sub_from1)) && all(lessThan(sub_at, sub_to1)))) {
+                 vec4 sub = texelFetch(sub_layer, ivec2(sub_at), 0);
+                 color.rgb = color.rgb * (1.0 - sub.a) + sub.rgb;
+             })
+        p->yuv_warm = true;
+    }
     GLSL(highp float luma = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));)
     GLSL(highp float grain = fract(52.9829189 * fract(dot(gl_FragCoord.xy,
          vec2(0.06711056, 0.00583715)))) - 0.5;)
     GLSL(color = vec4(16.0 + 219.0 * luma + grain,
                       128.0 + 224.0 * (color.b - luma) / 1.8556,
                       128.0 + 224.0 * (color.r - luma) / 1.5748, 255.0) / 255.0;)
-    if (!covers(rc, fbo)) {
-        int h = fbo->tex->params.h;
-        gl_sc_uniform_vec2(p->sc, "rc_from", (float[2]){rc->x0, fbo->flip ? h - rc->y1 : rc->y0});
-        gl_sc_uniform_vec2(p->sc, "rc_to", (float[2]){rc->x1, fbo->flip ? h - rc->y0 : rc->y1});
-        GLSL(if (any(lessThan(gl_FragCoord.xy, rc_from)) ||
-                 any(greaterThan(gl_FragCoord.xy, rc_to)))
-                 color = vec4(16.0, 128.0, 128.0, 255.0) / 255.0;)
-    }
     gl_sc_yuv_target(p->sc);
 }
 
@@ -4159,35 +4231,36 @@ done:
     pass_report_performance(p);
 }
 
-// Draws into a target that stores Y, U, V, in one pass if nothing but the plain
-// picture is wanted. Blending into such a target is not allowed, so with
-// subtitles (or anything else) the frame is first drawn as RGB, as always.
-// Returns whether the picture was drawn.
+// Draws into a target that stores Y, U, V. Blending into such a target is not
+// allowed, so the subtitles are drawn beside it first (pass_draw_sub_layer) and
+// the video's one pass puts them on top. What that pass cannot do is drawn as RGB,
+// as always, and then converted. Returns whether the picture was drawn.
 bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
                          const struct ra_fbo *fbo, int flags)
 {
     gl_video_update_options(p);
 
-    bool direct = p->yuv_ready && p->dumb_mode && frame->current &&
-                  !p->hwdec_overlay && !p->has_alpha && !p->opts.blend_subs;
+    int w = fbo->tex->params.w, h = fbo->tex->params.h;
+    const struct ra_format *fmt = ra_find_unorm_format(p->ra, 1, 4);
+    bool direct = p->dumb_mode && frame->current && !p->hwdec_overlay &&
+                  !p->has_alpha && !p->opts.blend_subs;
 
-    p->osd_generated = false;
     if (direct && p->osd) {
-        // The same call pass_draw_osd() would make, which then skips it.
-        double pts = frame->frame_id == p->image.id && p->image.mpi ?
-                     p->osd_pts : frame->current->pts;
-        mpgl_osd_generate(p->osd, p->osd_rect, pts, p->image_params.stereo3d, 0);
-        p->osd_generated = true;
-        direct = !mpgl_osd_visible(p->osd);
+        if (!p->sub_tex || p->sub_tex->params.w != w || p->sub_tex->params.h != h) {
+            p->sub_state = 0;
+            p->sub_area[0] = p->sub_area[1] = (struct mp_rect){0};
+        }
+        direct = ra_tex_resize(p->ra, p->log, &p->sub_tex, w, h, fmt);
     }
 
     if (direct) {
-        gl_video_render_frame(p, frame, fbo, flags);
-        p->yuv_direct++;
+        p->yuv_layer = p->osd;
+        gl_video_render_frame(p, frame, fbo,
+                              flags & ~(RENDER_FRAME_SUBS | RENDER_FRAME_OSD));
+        p->yuv_layer = false;
+        p->yuv.direct++;
     } else {
-        int w = fbo->tex->params.w, h = fbo->tex->params.h;
-        const struct ra_format *fmt = ra_find_unorm_format(p->ra, 1, 4);
-        if (!fmt || !ra_tex_resize(p->ra, p->log, &p->yuv_src_tex, w, h, fmt))
+        if (!ra_tex_resize(p->ra, p->log, &p->yuv_src_tex, w, h, fmt))
             return false;
         struct ra_fbo rgb = {.tex = p->yuv_src_tex, .color_space = fbo->color_space};
         gl_video_render_frame(p, frame, &rgb, flags);
@@ -4198,21 +4271,19 @@ bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
         pass_yuv_target(p, fbo, &all);
         pass_describe(p, "output as YUV");
         finish_pass_fbo(p, fbo, true, &all);
-        p->yuv_via_rgb++;
-        // Both ways' shaders are built with the first two pictures, not when
-        // the first subtitle comes.
-        p->yuv_ready = true;
+        p->yuv.via_rgb++;
     }
-    p->osd_generated = false;
 
     int64_t now = mp_time_ns();
-    if (!p->yuv_since)
-        p->yuv_since = now;
-    if (now - p->yuv_since > MP_TIME_S_TO_NS(10)) {
-        MP_INFO(p, "YUV target 10s: %d pictures in one pass, %d through RGB "
-                "(subtitles)\n", p->yuv_direct, p->yuv_via_rgb);
-        p->yuv_since = now;
-        p->yuv_direct = p->yuv_via_rgb = 0;
+    if (!p->yuv.since)
+        p->yuv.since = now;
+    if (now - p->yuv.since > MP_TIME_S_TO_NS(10)) {
+        MP_INFO(p, "YUV target 10s: %d pictures in one pass, %d in two | %d with "
+                "subtitles, over %.0f%% of the picture, drawn %d times\n",
+                p->yuv.direct, p->yuv.via_rgb, p->yuv.subs,
+                p->yuv.subs ? 100 * p->yuv.area / p->yuv.subs : 0, p->yuv.redrawn);
+        memset(&p->yuv, 0, sizeof(p->yuv));
+        p->yuv.since = now;
     }
 
     return !p->broken_frame && !gl_sc_error_state(p->sc);
@@ -4424,6 +4495,8 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
         pass_record(p, &perf);
 
         if (ok) {
+            if (p->hwdec_mapper->stayed)
+                p->osd_pts = p->hwdec_mapper->stayed_pts;
             struct ra_tex **tex = p->hwdec_mapper->tex;
             for (int n = 0; n < p->plane_count; n++) {
                 vimg->planes[n] = (struct texplane){

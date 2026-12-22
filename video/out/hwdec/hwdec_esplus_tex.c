@@ -101,6 +101,7 @@ static bool load(void)
 // One imported picture.
 struct import {
     struct es_picture *pic;
+    double pts;
     unsigned generation;
     void *surfaces[2];          // our wrappers around its buffers
     void *images[2];
@@ -398,17 +399,21 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
     struct priv *p = mapper->priv;
     struct esplus_sink *sink = mapper->owner->priv;
     double pts = mapper->src->pts;
+    mapper->stayed = false;
     if (pts == MP_NOPTS_VALUE)
         return 0;
     unsigned generation = esplus_picture_generation();
     // The TV hands a picture over when its clock reaches it, about 20 ms before
-    // mpv's own time for it. Without one, the last picture stays.
+    // mpv's own time for it. Without one, the last picture stays, and so do
+    // the subtitles that belong to it.
     struct es_picture *pic = esplus_picture_take(sink->session, pts, 0.07);
+    mapper->stayed = p->now.pic;
+    mapper->stayed_pts = p->now.pts;
     if (!pic)
         return 0;
 
     int64_t start = mp_time_ns();
-    struct import im = {.pic = pic, .generation = generation};
+    struct import im = {.pic = pic, .pts = pts, .generation = generation};
     if (!import_picture(mapper, &im, esplus_picture_surface(pic))) {
         if (!p->logged)
             MP_ERR(mapper, "TV pictures: a picture could not be imported\n");
@@ -421,6 +426,7 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
         p->old[n] = p->old[n - 1];
     p->old[0] = p->now;
     p->now = im;
+    mapper->stayed = false;
     for (int n = 0; n < 2; n++)
         mapper->tex[n] = p->now.tex[n];
 
