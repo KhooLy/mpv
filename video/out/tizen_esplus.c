@@ -129,9 +129,7 @@ struct esplus {
     atomic_bool stopping;   // teardown: what the old player reports is void
     bool video_flushed;     // the video starts over at a keyframe
     double restart_at;      // mpv should jump here, or MP_NOPTS_VALUE
-    int jump_kind;          // TEST: how the skipped part is hurried, see reopen()
-    int jumps;
-    double skip_to;         // the target of the jump the player was made for
+    double skip_to;         // the target of the jump the player was made for, or 0
     _Atomic(int64_t) seek_at;
     int64_t report_at;
     int streak[2];
@@ -936,8 +934,8 @@ static bool set_video(struct esplus *e, const struct esplus_video_info *info)
         .height = info->h,
         .max_width = MPMAX(info->w, 1920),
         .max_height = MPMAX(info->h, 1080),
-        .framerate_num = e->jump_kind ? 60 : info->fps_num > 0 ? info->fps_num : 30,
-        .framerate_den = e->jump_kind ? 1 : info->fps_den > 0 ? info->fps_den : 1,
+        .framerate_num = info->fps_num > 0 ? info->fps_num : 30,
+        .framerate_den = info->fps_den > 0 ? info->fps_den : 1,
     };
     int rc = fn.set_video_stream_info(e->h, &vi);
     if (bad(rc)) {
@@ -992,14 +990,7 @@ static bool reopen(struct esplus *e)
     teardown(e);
     if (!ensure_open(e))
         return false;
-    // TEST: the TV takes as long from the keyframe to the target as playing
-    // there. Jumps take turns: as before, a frame rate of 60, and that without
-    // the pictures nothing refers to.
-    if (esplus_pictures()) {
-        e->jump_kind = e->jumps++ % 3;
-        MP_INFO(e, "jump kind %d (0 as before, 1 at 60 fps, 2 at 60 fps and fewer "
-                "pictures)\n", e->jump_kind);
-    }
+    e->skip_to = 0;
     if (video && !set_video(e, &e->vinfo)) {
         atomic_store(&e->failed, true);
         return false;
@@ -1243,7 +1234,10 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
     res = ESPLUS_AGAIN;
     if (!atomic_load(&e->ready[type]))
         goto done;
-    if (type == ESPLUS_VIDEO && e->jump_kind == 2 && pts != MP_NOPTS_VALUE &&
+    // The TV decodes about 24 pictures a second here, whatever frame rate it is
+    // told, so the way from the keyframe to the target took as long as playing
+    // it. Leaving out what nothing refers to made 5.8 s into 1.8 (HEVC).
+    if (type == ESPLUS_VIDEO && e->skip_to > 0 && pts != MP_NOPTS_VALUE &&
         pts < e->skip_to - 0.1 && unreferenced(e->vinfo.mime, data, len))
     {
         res = ESPLUS_OK;
