@@ -73,7 +73,7 @@
 #define PENDING_URGENT_MS 100
 #define PENDING_DUE_MS 2300
 // Lines that start up to this much later are taken along.
-#define PENDING_BATCH_MS 800
+#define PENDING_BATCH_MS 250
 
 struct render_entry {
     double pts;
