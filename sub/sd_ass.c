@@ -57,6 +57,9 @@
 // scene meet cold caches and take several times as long as the rest: with 0.27 s
 // they were not done in time, and the drawing thread had to render them itself.
 #define RENDER_AHEAD_SEC 0.7
+// But only as far as before once the finished ones take this much memory: a TV
+// has little of it.
+#define RENDER_AHEAD_BYTES (24 << 20)
 #define ASYNC_ENABLE_SEC 0.020
 #define LATE_AUTO_SYNC_SEC 0.060
 #define LATE_AUTO_SEC 0.25
@@ -144,6 +147,7 @@ struct sd_ass_priv {
     int num_pending;
     long long pending_start;
     int64_t resume_at;
+    size_t stat_queue_bytes;    // most the finished frames took, since the last log
     unsigned epoch;
     struct async_cfg cfg;
     bool cfg_valid;
@@ -1164,6 +1168,17 @@ static void entry_free(struct render_entry *e)
     *e = (struct render_entry){0};
 }
 
+static size_t queue_bytes(struct sd_ass_priv *ctx)
+{
+    size_t sum = 0;
+    for (int n = 0; n < ctx->num_queue; n++) {
+        struct sub_bitmaps *bm = ctx->queue[n].bm;
+        if (bm && bm->packed)
+            sum += (size_t)abs(bm->packed->stride[0]) * bm->packed->h;
+    }
+    return sum;
+}
+
 static void queue_drop(struct sd_ass_priv *ctx, int n)
 {
     entry_free(&ctx->queue[n]);
@@ -1293,7 +1308,11 @@ static MP_THREAD_VOID worker_main(void *arg)
         double r = ctx->async_ema > 0 ? ctx->async_ema : ctx->sync_ema;
         double base = ctx->req_pts + MPMIN((now - ctx->req_time) / 1e9, 0.5);
         double lo = base + r;
-        double hi = lo + MPMAX(MAX_WORKERS * ctx->step + 0.1, RENDER_AHEAD_SEC);
+        double hi = lo + MAX_WORKERS * ctx->step + 0.1;
+        size_t bytes = queue_bytes(ctx);
+        ctx->stat_queue_bytes = MPMAX(ctx->stat_queue_bytes, bytes);
+        if (bytes < RENDER_AHEAD_BYTES)
+            hi = MPMAX(hi, lo + RENDER_AHEAD_SEC);
         if (ctx->sched < lo - ctx->step || ctx->sched > hi + 1.0)
             ctx->sched = lo;
         if (ctx->sched > hi) {
@@ -1635,10 +1654,11 @@ static void log_stats(struct sd *sd, double rs)
     if (now - ctx->stat_time > 2000000000LL) {
         if (ctx->stat_time)
             MP_INFO(sd, "subtitle stats: %d on time, %d late, %d held, %d drawn now "
-                    "(slowest %.0f ms) | sync %.1f ms, async %.1f ms, %d threads, scale %.2f\n",
+                    "(slowest %.0f ms) | sync %.1f ms, async %.1f ms, %d threads, scale %.2f, up to %.1f MB ahead\n",
                     ctx->stat_exact, ctx->stat_late, ctx->stat_held, ctx->stat_misses,
                     ctx->stat_sync_max * 1000, ctx->sync_ema * 1000,
-                    ctx->async_ema * 1000, ctx->num_workers, rs);
+                    ctx->async_ema * 1000, ctx->num_workers, rs, ctx->stat_queue_bytes / 1048576.0);
+        ctx->stat_queue_bytes = 0;
         ctx->stat_hits = ctx->stat_misses = 0;
         ctx->stat_exact = ctx->stat_late = ctx->stat_held = 0;
         ctx->stat_sync_max = 0;
