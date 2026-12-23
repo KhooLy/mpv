@@ -9,6 +9,7 @@
 #include <libavutil/mem.h>
 
 #include "osdep/io.h"
+#include "osdep/timer.h"
 
 #include "common/common.h"
 #include "misc/hash.h"
@@ -646,7 +647,12 @@ static bool create_pass(struct gl_shader_cache *sc, struct sc_entry *entry)
         }
     }
 
+    int64_t start = mp_time_ns();
     entry->pass = sc->ra->fns->renderpass_create(sc->ra, &params);
+    MP_INFO(sc, "shader program %.8s made in %.1f ms, %s | blend %d, drops the target %d\n",
+            cache_filename ? mp_basename(cache_filename) : "-", (mp_time_ns() - start) / 1e6,
+            params.cached_program.len ? "stored" : "NEW", params.enable_blend,
+            params.invalidate_target);
     if (!entry->pass)
         goto error;
 

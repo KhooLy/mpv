@@ -278,6 +278,7 @@ struct gl_video {
         int subs, redrawn;      // with subtitles, and how often they changed
         double area;            // sum of their share of the picture
         int64_t image, sub;     // time this picture took so far, in ns
+        int64_t made;           // of sub: getting the bitmaps and uploading them
     } yuv;
 
     // temporary during rendering
@@ -3535,7 +3536,9 @@ static void pass_draw_osd(struct gl_video *p, int osd_flags, int frame_flags,
 static void pass_draw_sub_layer(struct gl_video *p, int frame_flags)
 {
     int w = p->sub_tex->params.w, h = p->sub_tex->params.h;
+    int64_t start = mp_time_ns();
     mpgl_osd_generate(p->osd, p->osd_rect, p->osd_pts, p->image_params.stereo3d, 0);
+    p->yuv.made = mp_time_ns() - start;
     if (p->sub_state != mpgl_osd_state(p->osd)) {
         p->sub_state = mpgl_osd_state(p->osd);
         if (mpgl_osd_area(p->osd, w, h, p->sub_area)) {
@@ -4283,8 +4286,10 @@ bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
 
     int64_t now = mp_time_ns();
     if (now - start > MP_TIME_MS_TO_NS(40)) {
-        MP_INFO(p, "slow picture: %.0f ms | image %.0f, subtitles %.0f, the rest %.0f\n",
+        MP_INFO(p, "slow picture: %.0f ms | image %.0f, subtitles %.0f (%.0f to get them, "
+                "%d areas), the rest %.0f\n",
                 (now - start) / 1e6, p->yuv.image / 1e6, p->yuv.sub / 1e6,
+                p->yuv.made / 1e6, (p->sub_area[0].x1 > 0) + (p->sub_area[1].x1 > 0),
                 (now - start - p->yuv.image - p->yuv.sub) / 1e6);
     }
     if (!p->yuv.since)
