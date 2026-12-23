@@ -190,6 +190,9 @@ static const m_option_t mp_vo_opt_list[] = {
     {"display-fps-override", OPT_DOUBLE(display_fps_override),
         M_RANGE(0, DBL_MAX)},
     {"video-timing-offset", OPT_DOUBLE(timing_offset), M_RANGE(0.0, 1.0)},
+    // Fluxa: hands timed frames to the VO this much earlier. The next one can be
+    // drawn that much sooner; for a VO that shows each frame at its time itself.
+    {"video-queue-offset", OPT_DOUBLE(queue_offset), M_RANGE(0.0, 0.1)},
     {"video-sync", OPT_CHOICE(video_sync,
         {"audio", VS_DEFAULT},
         {"display-resample", VS_DISP_RESAMPLE},

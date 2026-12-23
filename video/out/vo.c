@@ -183,6 +183,7 @@ struct vo_internal {
 
     int64_t flip_queue_offset; // queue flip events at most this much in advance
     int64_t timing_offset;     // same (but from options; not VO configured)
+    int64_t queue_offset;      // from options, on top of flip_queue_offset
 
     int64_t delayed_count;
     int64_t drop_count;
@@ -273,6 +274,7 @@ static void read_opts(struct vo *vo)
 
     mp_mutex_lock(&in->lock);
     in->timing_offset = (uint64_t)(MP_TIME_S_TO_NS(vo->opts->timing_offset));
+    in->queue_offset = MP_TIME_S_TO_NS(vo->opts->queue_offset);
     mp_mutex_unlock(&in->lock);
 }
 
@@ -958,7 +960,7 @@ bool vo_is_ready_for_frame(struct vo *vo, int64_t next_pts)
         // Actually render the frame at earliest the given offset before target
         // time.
         next_pts -= in->timing_offset;
-        next_pts -= in->flip_queue_offset;
+        next_pts -= in->flip_queue_offset + in->queue_offset;
         // The lead presents the frame that much earlier, see check_timed_frame_late().
         next_pts -= (int64_t)(in->vsync_interval * in->late.lead / 2);
         int64_t now = mp_time_ns();
@@ -1200,7 +1202,8 @@ static bool render_frame(struct vo *vo)
     int64_t end_time = pts + duration;
 
     // Time at which we should flip_page on the VO.
-    int64_t target = frame->display_synced ? sync_target : pts - in->flip_queue_offset;
+    int64_t target = frame->display_synced ? sync_target :
+                     pts - in->flip_queue_offset - in->queue_offset;
 
     // A display with a variable refresh rate refreshes when a frame is
     // presented, below its maximum rate, and shows it after its lag alone. A
