@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <limits.h>
+#include <stdatomic.h>
 
 #include "common/common.h"
 #include "osdep/timer.h"
@@ -49,6 +50,9 @@ static const struct ra_renderpass_input vertex_vao[] = {
     {"ass_color", RA_VARTYPE_BYTE_UNORM, 4, 1, offsetof(struct vertex, ass_color)},
 };
 
+// Test: "sub-ass-test-ring", textures used in turn.
+extern atomic_int mp_test_osd_ring;
+
 struct mpgl_osd_part {
     enum sub_bitmap_format format;
     int change_id;
@@ -57,7 +61,7 @@ struct mpgl_osd_part {
     // texture the GPU still draws the last picture with makes the driver wait
     // for it or copy it, so changes go round robin.
     struct ra_tex *texture;     // the one to draw with, in ring[]
-    struct ra_tex *ring[3];
+    struct ra_tex *ring[8];
     int next;
     int w, h;
     int num_subparts;
@@ -114,7 +118,7 @@ static void make_sub_textures(struct mpgl_osd *ctx)
     osd->w = osd->h = SIZE;
     void *empty = talloc_zero_size(NULL, SIZE * SIZE);
     int made = 0;
-    for (int i = 0; i < MP_ARRAY_SIZE(osd->ring); i++) {
+    for (int i = 0; i < 3; i++) {
         struct ra_tex_upload_params params = {
             .src = empty,
             .invalidate = true,
@@ -213,7 +217,7 @@ static bool upload_osd(struct mpgl_osd *ctx, struct mpgl_osd_part *osd,
     }
 
     struct ra_tex **slot = &osd->ring[osd->next];
-    osd->next = (osd->next + 1) % MP_ARRAY_SIZE(osd->ring);
+    osd->next = (osd->next + 1) % atomic_load(&mp_test_osd_ring);
     osd->texture = NULL;
     if (!*slot && !make_slot(ctx, osd, slot))
         goto done;

@@ -1203,6 +1203,15 @@ static void entry_free(struct sd_ass_priv *ctx, struct render_entry *e)
     *e = (struct render_entry){0};
 }
 
+// Tests: "sub-ass-test-ring" (read by video/out/gpu/osd.c) and "sub-ass-test-ahead".
+atomic_int mp_test_osd_ring = 3;
+static atomic_int test_ahead_mb = RENDER_AHEAD_BYTES >> 20;
+
+static size_t ahead_bytes(void)
+{
+    return (size_t)atomic_load(&test_ahead_mb) << 20;
+}
+
 static size_t queue_bytes(struct sd_ass_priv *ctx)
 {
     size_t sum = 0;
@@ -1363,8 +1372,8 @@ static MP_THREAD_VOID worker_main(void *arg)
         double base = ctx->req_pts + MPMIN((now - ctx->req_time) / 1e9, 0.5);
         double lo = base + r;
         size_t bytes = queue_bytes(ctx);
-        double hi = lo + (bytes < RENDER_AHEAD_BYTES ? RENDER_AHEAD_MAX_SEC :
-                          bytes < 2 * RENDER_AHEAD_BYTES ? RENDER_AHEAD_SEC : 0.4);
+        double hi = lo + (bytes < ahead_bytes() ? RENDER_AHEAD_MAX_SEC :
+                          bytes < 2 * ahead_bytes() ? RENDER_AHEAD_SEC : 0.4);
         ctx->stat_queue_bytes = MPMAX(ctx->stat_queue_bytes, bytes);
         // Beyond what is ever made ahead: the video jumped back. Not measured from hi,
         // which comes closer when the frames get large: everything that was ready was
@@ -1847,6 +1856,8 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
 #ifdef HAVE_NV_ENGINE
     nv_on = ctx->nv_engine_on && !converted && !no_ass && format != SUBBITMAP_BGRA;
 #endif
+    atomic_store(&mp_test_osd_ring, sd->opts->ass_test_ring);
+    atomic_store(&test_ahead_mb, sd->opts->ass_test_ahead);
     if (sd->opts->ass_adaptive_scale && !no_ass)
         adapt_render_scale(sd);
     else

@@ -5,6 +5,7 @@
 
 #include "formats.h"
 #include "utils.h"
+#include "osdep/timer.h"
 #include "ra_gl.h"
 
 static const struct ra_fns ra_fns_gl;
@@ -14,6 +15,10 @@ struct ra_gl {
     GL *gl;
     bool debug_enable;
     bool timer_active; // hack for GL_TIME_ELAPSED limitations
+    char work[480];    // test: the GPU's time for each step, for the log
+    int work_len;
+    double work_worst;
+    int64_t work_from;
 };
 
 // For ra_tex.priv
@@ -1149,6 +1154,7 @@ static void gl_renderpass_run(struct ra *ra,
 
 struct gl_timer {
     GLuint query[GL_QUERY_OBJECT_NUM];
+    int64_t at[GL_QUERY_OBJECT_NUM];
     int idx;
     uint64_t result;
     bool active;
@@ -1195,8 +1201,23 @@ static void gl_timer_start(struct ra *ra, ra_timer *ratimer)
     if (gl->IsQuery(timer->query[timer->idx])) {
         gl->GetQueryObjectui64v(timer->query[timer->idx], GL_QUERY_RESULT,
                                 &timer->result);
+        double ms = timer->result / 1e6;
+        int64_t now = mp_time_ns();
+        if (!p->work_len) {
+            p->work_from = timer->at[timer->idx];
+            p->work_worst = 0;
+        }
+        p->work_worst = MPMAX(p->work_worst, ms);
+        p->work_len += snprintf(p->work + p->work_len, sizeof(p->work) - p->work_len, " %u@%.0f:%.1f",
+                                timer->query[0], (timer->at[timer->idx] - p->work_from) / 1e6, ms);
+        if (p->work_len > 440) {
+            if (p->work_worst > 8)
+                MP_INFO(ra, "GPU work, from %.0f ms ago:%s\n", (now - p->work_from) / 1e6, p->work);
+            p->work_len = 0;
+        }
     }
 
+    timer->at[timer->idx] = mp_time_ns();
     gl->BeginQuery(GL_TIME_ELAPSED, timer->query[timer->idx++]);
     timer->idx %= GL_QUERY_OBJECT_NUM;
 
