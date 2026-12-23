@@ -134,8 +134,6 @@ struct mp_subtitle_opts {
     int ass_frame_threads;
     bool ass_adaptive_scale;
     double ass_render_scale;
-    int ass_test_ring;
-    int ass_test_ahead;
     double ass_late_frames;
     double ass_min_render_scale;
     bool ass_justify;

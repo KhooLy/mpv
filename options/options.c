@@ -351,9 +351,6 @@ const struct m_sub_options mp_subtitle_sub_opts = {
         {"sub-ass-frame-threads", OPT_INT(ass_frame_threads), M_RANGE(-1, 16)},
         {"sub-ass-adaptive-scale", OPT_BOOL(ass_adaptive_scale)},
         {"sub-ass-render-scale", OPT_DOUBLE(ass_render_scale), M_RANGE(0.25, 1.0)},
-        // Tests (Fluxa): textures in turn, and MB of finished frames kept ahead
-        {"sub-ass-test-ring", OPT_INT(ass_test_ring), M_RANGE(3, 8)},
-        {"sub-ass-test-ahead", OPT_INT(ass_test_ahead), M_RANGE(16, 256)},
         {"sub-ass-late-frames", OPT_DOUBLE(ass_late_frames), M_RANGE(-1, 2)},
         {"sub-ass-min-render-scale", OPT_DOUBLE(ass_min_render_scale), M_RANGE(0.35, 1.0)},
         {"sub-ass-justify", OPT_BOOL(ass_justify)},
@@ -384,8 +381,6 @@ const struct m_sub_options mp_subtitle_sub_opts = {
         .ass_frame_threads = -1,
         .ass_min_render_scale = 0.75,
         .ass_render_scale = 1.0,
-        .ass_test_ring = 3,
-        .ass_test_ahead = 48,
         .ass_late_frames = -1,
         .teletext_page = 0,
         .ass_vsfilter_color_compat = 1,
