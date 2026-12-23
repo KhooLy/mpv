@@ -140,6 +140,7 @@ struct gl_tone_map_opts {
 
 struct gl_video_opts {
     int sub_gpu_test;
+    bool sub_in_place;
     int dumb_mode;
     struct scaler_config scaler[4];
     float gamma;

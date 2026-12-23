@@ -422,6 +422,7 @@ static const struct m_opt_choice_alternatives filter_windows[] = {
 };
 
 static const struct gl_video_opts gl_video_opts_def = {
+    .sub_in_place = true,
     .dither_algo = DITHER_FRUIT,
     .dither_size = 6,
     .temporal_dither_period = 1,
@@ -499,7 +500,8 @@ static OPT_STRING_VALIDATE_FUNC(validate_target_gamut);
 
 const struct m_sub_options gl_video_conf = {
     .opts = (const m_option_t[]) {
-        {"sub-gpu-test", OPT_INT(sub_gpu_test), M_RANGE(0, 3)},
+        {"sub-gpu-test", OPT_INT(sub_gpu_test), M_RANGE(0, 4)},
+        {"sub-in-place", OPT_BOOL(sub_in_place)},
         {"gpu-dumb-mode", OPT_CHOICE(dumb_mode,
             {"auto", 0}, {"yes", 1}, {"no", -1})},
         {"gamma-factor", OPT_FLOAT(gamma), M_RANGE(0.1, 2.0)},
@@ -3564,6 +3566,7 @@ static void pass_draw_sub_layer(struct gl_video *p, int frame_flags)
 {
     int w = p->sub_tex->params.w, h = p->sub_tex->params.h;
     mpgl_osd_test = gpu_test(p);
+    mpgl_osd_direct = ((struct gl_video_opts *)p->opts_cache->opts)->sub_in_place;
     int64_t t0 = gpu_test_done(p);
     int64_t start = mp_time_ns();
     p->prepared = 0;

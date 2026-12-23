@@ -326,3 +326,146 @@ int tbm_dr_check(struct tbm_dr *dr, struct ra *ra, size_t off, int n)
     gl->DeleteFramebuffers(1, &fbo);
     return bad;
 }
+
+// Single channel textures the CPU writes and the GPU reads in place, for
+// subtitles: uploading 1 MB of them kept the S95C's GPU busy for 8 ms, however
+// little of it was drawn. The surface's memory is wrapped as R8, so that it can
+// be sampled like the texture it replaces.
+#define TBM_FORMAT_R8 0x20203852 // "R8  "
+
+static struct {
+    int (*get_info)(void *, tbm_info *);
+    void *(*get_bo)(void *, int);
+    void *(*with_bos)(tbm_info *, void **, int);
+} plane_fn;
+
+struct tbm_alpha *tbm_alpha_create(struct ra *ra, struct mp_log *log, int w, int h)
+{
+    const struct ra_format *fmt = ra_find_unorm_format(ra, 1, 1);
+    if (!ra_is_gl(ra) || !fmt || (w & 3) || !load(log))
+        return NULL;
+    GL *gl = ra_gl_get(ra);
+    if (!gl->FenceSync)
+        return NULL;
+    if (!plane_fn.with_bos) {
+        void *tbm = dlopen("libtbm.so.1", RTLD_NOW);
+        plane_fn.get_info = dlsym(tbm, "tbm_surface_get_info");
+        plane_fn.get_bo = dlsym(tbm, "tbm_surface_internal_get_bo");
+        plane_fn.with_bos = dlsym(tbm, "tbm_surface_internal_create_with_bos");
+        if (!plane_fn.get_info || !plane_fn.get_bo || !plane_fn.with_bos) {
+            plane_fn.with_bos = NULL;
+            return NULL;
+        }
+    }
+
+    struct tbm_alpha *a = talloc_zero(NULL, struct tbm_alpha);
+    tbm_info info = {0};
+    a->w = w;
+    a->h = h;
+    a->surface = fn.create(w / 4, h, TBM_FORMAT_ARGB8888);
+    if (!a->surface || fn.map(a->surface, 3, &info))
+        goto fail;
+    a->data = info.planes[0].ptr;
+    a->stride = info.planes[0].stride;
+    void *bo = plane_fn.get_bo(a->surface, 0);
+    if (!a->data || !bo || a->stride < w)
+        goto fail;
+    memset(a->data, 0, (size_t)a->stride * h);
+
+    tbm_info one = {
+        .width = w, .height = h, .format = TBM_FORMAT_R8, .bpp = 8, .num_planes = 1,
+        .size = a->stride * h,
+    };
+    one.planes[0].stride = a->stride;
+    one.planes[0].size = a->stride * h;
+    one.planes[0].offset = info.planes[0].offset;
+    a->plane = plane_fn.with_bos(&one, &bo, 1);
+    if (!a->plane)
+        goto fail;
+
+    const int attributes[] = {EGL_IMAGE_PRESERVED_KHR, 1, EGL_NONE};
+    a->image = fn.create_image(fn.get_display(), NULL, EGL_NATIVE_SURFACE_TIZEN,
+                               a->plane, attributes);
+    if (!a->image)
+        goto fail;
+    while (gl->GetError() != GL_NO_ERROR) {}
+    gl->GenTextures(1, &a->gl_texture);
+    gl->BindTexture(GL_TEXTURE_2D, a->gl_texture);
+    fn.target_texture(GL_TEXTURE_2D, a->image);
+    gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    gl->BindTexture(GL_TEXTURE_2D, 0);
+    if (gl->GetError() != GL_NO_ERROR)
+        goto fail;
+
+    struct ra_tex_params params = {
+        .dimensions = 2,
+        .w = w, .h = h, .d = 1,
+        .format = fmt,
+        .render_src = true,
+        .src_linear = true,
+    };
+    a->tex = ra_create_wrapped_tex(ra, &params, a->gl_texture);
+    if (a->tex && tbm_alpha_flush(a))
+        return a;
+
+fail:
+    mp_warn(log, "subtitles: no texture of %dx%d in shared memory\n", w, h);
+    tbm_alpha_free(a, ra);
+    return NULL;
+}
+
+// Unmapping makes the CPU's writes visible to the GPU.
+bool tbm_alpha_flush(struct tbm_alpha *a)
+{
+    tbm_info info = {0};
+    fn.unmap(a->surface);
+    a->data = fn.map(a->surface, 3, &info) ? NULL : info.planes[0].ptr;
+    return a->data;
+}
+
+void tbm_alpha_fence(struct tbm_alpha *a, struct ra *ra)
+{
+    GL *gl = ra_gl_get(ra);
+    if (a->fence)
+        gl->DeleteSync(a->fence);
+    a->fence = gl->FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+}
+
+bool tbm_alpha_done(struct tbm_alpha *a, struct ra *ra, bool wait)
+{
+    if (!a->fence)
+        return true;
+    GL *gl = ra_gl_get(ra);
+    GLenum res = gl->ClientWaitSync(a->fence, GL_SYNC_FLUSH_COMMANDS_BIT,
+                                    wait ? UINT64_C(1000000000) : 0);
+    if (res == GL_TIMEOUT_EXPIRED && !wait)
+        return false;
+    if (res != GL_ALREADY_SIGNALED && res != GL_CONDITION_SATISFIED)
+        gl->Finish();
+    gl->DeleteSync(a->fence);
+    a->fence = NULL;
+    return true;
+}
+
+void tbm_alpha_free(struct tbm_alpha *a, struct ra *ra)
+{
+    if (!a)
+        return;
+    tbm_alpha_done(a, ra, true);
+    ra_tex_free(ra, &a->tex);
+    if (a->gl_texture)
+        ra_gl_get(ra)->DeleteTextures(1, &a->gl_texture);
+    if (a->image)
+        fn.destroy_image(fn.get_display(), a->image);
+    if (a->plane)
+        fn.destroy(a->plane);
+    if (a->surface) {
+        if (a->data)
+            fn.unmap(a->surface);
+        fn.destroy(a->surface);
+    }
+    talloc_free(a);
+}

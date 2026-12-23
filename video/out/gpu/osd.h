@@ -8,7 +8,8 @@
 #include "shader_cache.h"
 #include "sub/osd.h"
 
-extern int mpgl_osd_test; // 1: time the steps, 2: pieces without area, 3: one piece
+extern bool mpgl_osd_direct;
+extern int mpgl_osd_test; // 1: time the steps, 2: pieces without area, 3: one piece, 4: no upload
 extern double mpgl_osd_test_pieces, mpgl_osd_test_pixels;
 
 struct mpgl_osd *mpgl_osd_init(struct ra *ra, struct mp_log *log,
