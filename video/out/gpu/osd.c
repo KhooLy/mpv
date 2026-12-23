@@ -25,6 +25,7 @@
 #include "video/csputils.h"
 #include "video/mp_image.h"
 #include "osd.h"
+#include "sub/osd_state.h"
 
 #define GLSL(x) gl_sc_add(sc, #x "\n");
 
