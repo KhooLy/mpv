@@ -46,8 +46,10 @@
 #include "packer.h"
 #include "nv_engine.h"
 #include "sd.h"
-#if HAVE_TIZEN_ESPLUS
+#ifdef __linux__
 #include <sys/resource.h>
+#endif
+#if HAVE_TIZEN_ESPLUS
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
