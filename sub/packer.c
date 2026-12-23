@@ -245,7 +245,13 @@ static bool pack(struct mp_sub_packer *p, struct sub_bitmaps *res, int imgfmt)
     res->packed_h = bb[1].y;
 
     talloc_free(p->cached_img);
-    p->cached_img = mp_image_pool_get(p->pool, imgfmt, p->packer->w, p->packer->h);
+    // As large as what is in it. The packer keeps the size of the largest frame so
+    // far (up to 4096x2048), and frames rendered ahead are kept by the dozen: on a
+    // TV that took 168 MB at once for one busy sign, and everything stalled.
+    int img_w = MPMIN(MP_ALIGN_UP(res->packed_w, 256), p->packer->w);
+    int img_h = MPMIN(MP_ALIGN_UP(res->packed_h, 64), p->packer->h);
+    p->cached_img = mp_image_pool_get(p->pool, imgfmt, MPMAX(img_w, res->packed_w),
+                                      MPMAX(img_h, res->packed_h));
     if (!p->cached_img) {
         packer_reset(p->packer);
         return false;
