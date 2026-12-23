@@ -65,7 +65,7 @@
 // Further while the finished frames are small: a sign can take three times as long
 // to draw as it is on screen, and the quiet seconds before it have time to spare.
 #define RENDER_AHEAD_MAX_SEC 2.0
-#define RENDER_AHEAD_BYTES (48 << 20)
+#define RENDER_AHEAD_BYTES (80 << 20)
 // Below this the render scale goes down, if frames take too long.
 #define RENDER_AHEAD_LOW_SEC 0.25
 #define ASYNC_ENABLE_SEC 0.020
@@ -1364,7 +1364,7 @@ static MP_THREAD_VOID worker_main(void *arg)
         double lo = base + r;
         size_t bytes = queue_bytes(ctx);
         double hi = lo + (bytes < RENDER_AHEAD_BYTES ? RENDER_AHEAD_MAX_SEC :
-                          bytes < 2 * RENDER_AHEAD_BYTES ? RENDER_AHEAD_SEC : 0.4);
+                          bytes < RENDER_AHEAD_BYTES * 3 / 2 ? RENDER_AHEAD_SEC : 0.4);
         ctx->stat_queue_bytes = MPMAX(ctx->stat_queue_bytes, bytes);
         // Beyond what is ever made ahead: the video jumped back. Not measured from hi,
         // which comes closer when the frames get large: everything that was ready was
