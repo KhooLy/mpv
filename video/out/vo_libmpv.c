@@ -501,11 +501,11 @@ int mpv_render_context_get_info(mpv_render_context *ctx,
                 (frame->display_synced && !frame->redraw ?
                     MPV_RENDER_FRAME_INFO_BLOCK_VSYNC : 0);
             // Bit 32 (Fluxa): the TV shows the video on its own plane, the
-            // picture only carries subtitles.
+            // picture only carries subtitles. Bit 33: the TV decodes the video,
+            // and mpv draws its pictures.
 #if HAVE_TIZEN_ESPLUS
-            if (frame->current && frame->current->imgfmt == IMGFMT_ESPLUS &&
-                !esplus_pictures())
-                info->flags |= UINT64_C(1) << 32;
+            if (frame->current && frame->current->imgfmt == IMGFMT_ESPLUS)
+                info->flags |= UINT64_C(1) << (esplus_pictures() ? 33 : 32);
 #endif
             info->target_time = frame->pts;
         }

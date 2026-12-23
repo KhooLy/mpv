@@ -272,9 +272,11 @@ struct gl_video {
     struct mp_rect sub_area[2];
     uint64_t sub_state;         // mpgl_osd_state() of what it holds, 0: nothing
     bool yuv_warm;              // the shader with the layer was built
+    bool yuv_target, yuv_kept;  // drawing into one, but there was nothing to draw
     struct {
         int64_t since;
         int direct, via_rgb;    // pictures since the last report
+        int kept;               // times there was none to draw
         int subs, redrawn;      // with subtitles, and how often they changed
         double area;            // sum of their share of the picture
         int64_t image, sub;     // time this picture took so far, in ns
@@ -3609,6 +3611,19 @@ static void pass_render_frame_dumb(struct gl_video *p)
     pass_convert_yuv(p);
 }
 
+// The TV's picture is not there, or no longer: after a jump, its player is a new
+// one and may already write into the old memory. What is on the screen stays.
+static bool tv_picture_gone(struct gl_video *p)
+{
+#if HAVE_TIZEN_ESPLUS
+    struct ra_hwdec_mapper *m = p->hwdec_mapper;
+    return m && m->tv_pictures &&
+           (m->tv_empty || m->tv_generation != esplus_picture_generation());
+#else
+    return false;
+#endif
+}
+
 // The main rendering function, takes care of everything up to and including
 // upscaling. p->image is rendered.
 // flags: bit set of RENDER_FRAME_* flags
@@ -3629,6 +3644,10 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
     if (!pass_upload_image(p, mpi, id))
         return false;
     p->yuv.image = mp_time_ns() - start;
+    if (p->yuv_target && tv_picture_gone(p)) {
+        p->yuv_kept = true;
+        return false;
+    }
 
     p->yuv.sub = 0;
     if (p->yuv_layer) {
@@ -4243,12 +4262,19 @@ done:
 // Draws into a target that stores Y, U, V. Blending into such a target is not
 // allowed, so the subtitles are drawn beside it first (pass_draw_sub_layer) and
 // the video's one pass puts them on top. What that pass cannot do is drawn as RGB,
-// as always, and then converted. Returns whether the picture was drawn.
+// as always, and then converted. Returns whether the picture was drawn; *kept is
+// set if there was none to draw and the last one should stay on the screen.
 bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
-                         const struct ra_fbo *fbo, int flags)
+                         const struct ra_fbo *fbo, int flags, bool *kept)
 {
     int64_t start = mp_time_ns();
     gl_video_update_options(p);
+
+    *kept = !frame->current && p->hwdec_mapper && p->hwdec_mapper->tv_pictures;
+    if (*kept)
+        return true;
+    p->yuv_target = true;
+    p->yuv_kept = false;
 
     int w = fbo->tex->params.w, h = fbo->tex->params.h;
     const struct ra_format *fmt = ra_find_unorm_format(p->ra, 1, 4);
@@ -4268,12 +4294,16 @@ bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
         gl_video_render_frame(p, frame, fbo,
                               flags & ~(RENDER_FRAME_SUBS | RENDER_FRAME_OSD));
         p->yuv_layer = false;
-        p->yuv.direct++;
+        p->yuv.direct += !p->yuv_kept;
     } else {
-        if (!ra_tex_resize(p->ra, p->log, &p->yuv_src_tex, w, h, fmt))
+        if (!ra_tex_resize(p->ra, p->log, &p->yuv_src_tex, w, h, fmt)) {
+            p->yuv_target = false;
             return false;
+        }
         struct ra_fbo rgb = {.tex = p->yuv_src_tex, .color_space = fbo->color_space};
         gl_video_render_frame(p, frame, &rgb, flags);
+        if (p->yuv_kept)
+            goto done;
 
         struct image img = image_wrap(p->yuv_src_tex, PLANE_RGB, 3);
         copy_image(p, &(int){0}, img);
@@ -4282,6 +4312,14 @@ bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
         pass_describe(p, "output as YUV");
         finish_pass_fbo(p, fbo, true, &all);
         p->yuv.via_rgb++;
+    }
+
+done:
+    p->yuv_target = false;
+    if (p->yuv_kept) {
+        *kept = true;
+        p->yuv.kept++;
+        return true;
     }
 
     int64_t now = mp_time_ns();
@@ -4296,9 +4334,11 @@ bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
         p->yuv.since = now;
     if (now - p->yuv.since > MP_TIME_S_TO_NS(10)) {
         MP_INFO(p, "YUV target 10s: %d pictures in one pass, %d in two | %d with "
-                "subtitles, over %.0f%% of the picture, drawn %d times\n",
+                "subtitles, over %.0f%% of the picture, drawn %d times | %d times the "
+                "TV had no picture, the last one stayed\n",
                 p->yuv.direct, p->yuv.via_rgb, p->yuv.subs,
-                p->yuv.subs ? 100 * p->yuv.area / p->yuv.subs : 0, p->yuv.redrawn);
+                p->yuv.subs ? 100 * p->yuv.area / p->yuv.subs : 0, p->yuv.redrawn,
+                p->yuv.kept);
         memset(&p->yuv, 0, sizeof(p->yuv));
         p->yuv.since = now;
     }

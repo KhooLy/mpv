@@ -355,6 +355,8 @@ static int mapper_init(struct ra_hwdec_mapper *mapper)
         yuv_works = check_yuv(mapper);
     p->yuv = mapper->yuv_order = p->external && yuv_works > 0;
 
+    mapper->tv_pictures = mapper->tv_empty = true;
+
     mapper->dst_params = mapper->src_params;
     mapper->dst_params.imgfmt = p->yuv ? pixfmt2imgfmt(AV_PIX_FMT_VUYX) :
                                 p->external ? IMGFMT_RGB0 : IMGFMT_NV12;
@@ -427,6 +429,8 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
     p->old[0] = p->now;
     p->now = im;
     mapper->stayed = false;
+    mapper->tv_empty = false;
+    mapper->tv_generation = generation;
     for (int n = 0; n < 2; n++)
         mapper->tex[n] = p->now.tex[n];
 

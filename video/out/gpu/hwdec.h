@@ -79,6 +79,11 @@ struct ra_hwdec_mapper {
     // map() had no new picture and left an older one in tex; its time.
     bool stayed;
     double stayed_pts;
+
+    // The textures are the TV's own memory, which it only lends: tv_empty is set
+    // until the first one came, tv_generation is the player they belong to.
+    bool tv_pictures, tv_empty;
+    unsigned tv_generation;
 };
 
 // This can be used to map frames of a specific hw format as GL textures.
