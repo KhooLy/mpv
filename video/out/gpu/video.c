@@ -291,7 +291,7 @@ struct gl_video {
         int64_t image, sub;     // time this picture took so far, in ns
         int64_t made;           // of sub: getting the bitmaps and uploading them
     } yuv;
-    struct { int64_t since; int n, nv; double up, draw, draw_max, video, video_max; } gputest;
+    struct { int64_t since; int n, nv; double up, clear, box, draw, draw_max, video, video_max; } gputest;
 
     // temporary during rendering
     struct compute_info pass_compute; // compute shader metadata for this pass
@@ -422,7 +422,6 @@ static const struct m_opt_choice_alternatives filter_windows[] = {
 };
 
 static const struct gl_video_opts gl_video_opts_def = {
-    .sub_in_place = true,
     .dither_algo = DITHER_FRUIT,
     .dither_size = 6,
     .temporal_dither_period = 1,
@@ -500,7 +499,7 @@ static OPT_STRING_VALIDATE_FUNC(validate_target_gamut);
 
 const struct m_sub_options gl_video_conf = {
     .opts = (const m_option_t[]) {
-        {"sub-gpu-test", OPT_INT(sub_gpu_test), M_RANGE(0, 4)},
+        {"sub-gpu-test", OPT_INT(sub_gpu_test), M_RANGE(0, 6)},
         {"sub-in-place", OPT_BOOL(sub_in_place)},
         {"gpu-dumb-mode", OPT_CHOICE(dumb_mode,
             {"auto", 0}, {"yes", 1}, {"no", -1})},
@@ -3580,20 +3579,31 @@ static void pass_draw_sub_layer(struct gl_video *p, int frame_flags)
             // everything else, so the GPU need not load what was there.
             struct ra_fbo layer = {.tex = p->sub_tex};
             bool first = true;
+            if (mpgl_osd_test == 6) {
+                p->sub_area[0] = (struct mp_rect){0, 0, w, h};
+                p->sub_area[1] = (struct mp_rect){0};
+            }
             for (int n = 0; n < 2; n++) {
-                if (!p->sub_area[n].x1)
+                if (!p->sub_area[n].x1 || mpgl_osd_test == 5)
                     continue;
                 GLSL(color = vec4(0.0);)
                 pass_describe(p, "empty subtitle layer");
                 finish_pass_fbo(p, &layer, first, &p->sub_area[n]);
                 first = false;
             }
+            int64_t tc = t1;
+            if (mpgl_osd_test) {
+                tc = gpu_test_done(p);
+                p->gputest.clear += (tc - t1) / 1e6;
+                for (int n = 0; n < 2; n++)
+                    p->gputest.box += mp_rect_w(p->sub_area[n]) * (double)mp_rect_h(p->sub_area[n]);
+            }
             // Blended onto nothing, both kinds of bitmaps leave color * alpha
             // and the alpha of all of them together.
             pass_draw_osd_parts(p, frame_flags, &layer, true);
             p->yuv.redrawn++;
             if (mpgl_osd_test) {
-                double ms = (gpu_test_done(p) - t1) / 1e6;
+                double ms = (gpu_test_done(p) - tc) / 1e6;
                 p->gputest.n++;
                 p->gputest.up += (t1 - t0) / 1e6;
                 p->gputest.draw += ms;
@@ -4450,9 +4460,10 @@ bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
                 p->gputest.since = t1;
             if (t1 - p->gputest.since > MP_TIME_S_TO_NS(5)) {
                 int n = MPMAX(1, p->gputest.n);
-                MP_INFO(p, "gpu test %d, 5s: %d layers, each %.0f pieces over %.2f screens | upload %.1f ms, drawing %.1f ms, max %.1f | %d pictures, video pass %.1f ms, max %.1f\n",
+                MP_INFO(p, "gpu test %d, 5s: %d layers, each %.0f pieces over %.2f screens | upload %.1f ms, emptying %.0f%% of the layer %.1f ms, drawing %.1f ms, max %.1f | %d pictures, video pass %.1f ms, max %.1f\n",
                         gpu_test(p), p->gputest.n, mpgl_osd_test_pieces / n,
                         mpgl_osd_test_pixels / n / (w * (double)h), p->gputest.up / n,
+                        100 * p->gputest.box / n / (w * (double)h), p->gputest.clear / n,
                         p->gputest.draw / n, p->gputest.draw_max, p->gputest.nv,
                         p->gputest.video / p->gputest.nv, p->gputest.video_max);
                 memset(&p->gputest, 0, sizeof(p->gputest));
