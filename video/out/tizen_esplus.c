@@ -653,6 +653,7 @@ static struct {
     int count, taken, missed, passed, bad_return;
     int64_t since, last, longest_gap;
     double waited;
+    uint64_t last_pts, before_pts; // of the pictures that came last, ms
     // When pictures come, less their time: see esplus_picture_due().
     int64_t clock;
     int clock_num, clock_off;
@@ -792,6 +793,7 @@ struct es_picture *esplus_picture_take(struct esplus *e, double pts, double time
     struct es_picture *pic = NULL;
     int64_t start = mp_time_ns(), until = start + (int64_t)(timeout * 1e9);
     int64_t want = llrint(pts * 1000);
+    int64_t next = 0; // the TV went on to a later picture without this one
     mp_mutex_lock(&frames.lock);
     while (frames.h) {
         // Whole milliseconds: a picture of the frame before is 16 or more away.
@@ -802,6 +804,8 @@ struct es_picture *esplus_picture_take(struct esplus *e, double pts, double time
         if (frames.num) {
             if ((int64_t)frames.queue[0]->pts <= want + 4)
                 pic = pop_picture();
+            else
+                next = frames.queue[0]->pts;
             break;
         }
         if (mp_cond_timedwait_until(&frames.wake, &frames.lock, until))
@@ -811,8 +815,15 @@ struct es_picture *esplus_picture_take(struct esplus *e, double pts, double time
         frames.taken++;
     else
         frames.missed++;
-    frames.waited += (mp_time_ns() - start) / 1e6;
+    int64_t now = mp_time_ns(), last = frames.last;
+    uint64_t last_pts = frames.last_pts, before_pts = frames.before_pts;
+    frames.waited += (now - start) / 1e6;
     mp_mutex_unlock(&frames.lock);
+    if (!pic)
+        MP_INFO(e, "no TV picture for %.3f: %s %.3f | waited %.0f ms | the TV's last two: "
+                "%.3f and %.3f, %.0f ms ago\n", want / 1e3, next ? "it went on to" : "none after",
+                (next ? next : (int64_t)last_pts) / 1e3, (now - start) / 1e6, before_pts / 1e3,
+                last_pts / 1e3, last ? (now - last) / 1e6 : -1);
     return pic;
 }
 
@@ -906,6 +917,8 @@ static void on_picture(const struct es_picture *pic, void *ctx)
     if (frames.last)
         frames.longest_gap = MPMAX(frames.longest_gap, now - frames.last);
     frames.last = now;
+    frames.before_pts = frames.last_pts;
+    frames.last_pts = pic->pts;
 
     if (frames.num == MAX_PICTURES) {
         frames.passed++;
