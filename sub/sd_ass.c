@@ -1229,6 +1229,7 @@ static void queue_clear(struct sd_ass_priv *ctx)
 {
     while (ctx->num_queue)
         queue_drop(ctx, ctx->num_queue - 1);
+    ctx->sched = 0; // nothing is ready: begin at the picture again
     talloc_free(ctx->hold);
     ctx->hold = NULL;
     ctx->hold_valid = false;
@@ -1364,7 +1365,10 @@ static MP_THREAD_VOID worker_main(void *arg)
         double hi = lo + (bytes < RENDER_AHEAD_BYTES ? RENDER_AHEAD_MAX_SEC :
                           bytes < 2 * RENDER_AHEAD_BYTES ? RENDER_AHEAD_SEC : 0.4);
         ctx->stat_queue_bytes = MPMAX(ctx->stat_queue_bytes, bytes);
-        if (ctx->sched < lo - ctx->step || ctx->sched > hi + 1.0)
+        // Beyond what is ever made ahead: the video jumped back. Not measured from hi,
+        // which comes closer when the frames get large: everything that was ready was
+        // then made a second time, in the heaviest scenes.
+        if (ctx->sched < lo - ctx->step || ctx->sched > lo + RENDER_AHEAD_MAX_SEC + 1.0)
             ctx->sched = lo;
         if (ctx->sched > hi) {
             mp_cond_timedwait(&ctx->cv, &ctx->mu, 10000000LL);
