@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <math.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -1016,6 +1017,46 @@ static struct {
     int next;
 } trace = {.lock = MP_STATIC_MUTEX_INITIALIZER};
 
+// Test: what the decoder logs for itself, kept in memory.
+#define TOLD 4096
+static struct {
+    mp_static_mutex lock;
+    const char *(*text)(void *message);
+    unsigned num;
+    struct { int64_t at; int line, level, tid; char text[168]; } l[TOLD];
+} told = {.lock = MP_STATIC_MUTEX_INITIALIZER};
+
+static void on_told(void *category, int level, const char *file, const char *function,
+                    int line, void *object, void *message, void *ud)
+{
+    const char *text = told.text(message);
+    mp_mutex_lock(&told.lock);
+    int n = told.num++ % TOLD;
+    told.l[n].at = mp_time_ns();
+    told.l[n].line = line;
+    told.l[n].level = level;
+    told.l[n].tid = syscall(SYS_gettid);
+    snprintf(told.l[n].text, sizeof(told.l[n].text), "%s: %s", function ? function : "", text ? text : "");
+    mp_mutex_unlock(&told.lock);
+}
+
+static void tell(struct esplus *e, int64_t from, int64_t to, int64_t now)
+{
+    mp_mutex_lock(&told.lock);
+    unsigned have = MPMIN(told.num, TOLD);
+    int printed = 0;
+    for (unsigned i = told.num - have; i != told.num && printed < 110; i++) {
+        int n = i % TOLD;
+        if (told.l[n].at < from || told.l[n].at > to)
+            continue;
+        printed++;
+        MP_INFO(e, "decoder %.1f ms ago, thread %d, line %d, level %d: %s\n", (now - told.l[n].at) / 1e6,
+                told.l[n].tid, told.l[n].line, told.l[n].level, told.l[n].text);
+    }
+    MP_INFO(e, "decoder: %d of %u lines\n", printed, told.num);
+    mp_mutex_unlock(&told.lock);
+}
+
 static int on_trace_buffer(void *pad, void *info, void *ud)
 {
     struct trace_pad *p = ud;
@@ -1052,7 +1093,8 @@ static void trace_element(void *element, const char *type)
 static void trace_report(struct esplus *e, int64_t want)
 {
     char line[900] = "";
-    int64_t now = mp_time_ns();
+    int64_t now = mp_time_ns(), from = 0, to = 0;
+    static int tells;
     mp_mutex_lock(&trace.lock);
     for (int i = 0; i < TRACE_PADS; i++) {
         struct trace_pad *p = &trace.pad[i];
@@ -1068,6 +1110,11 @@ static void trace_report(struct esplus *e, int64_t want)
             else if (d > 0 && d < 60)
                 after = n;
         }
+        if (at < 0 && before >= 0 && after >= 0 && strstr(p->name, "Decoder") == NULL &&
+            strstr(p->name, "VideoDec") && strstr(p->name, " out")) {
+            from = p->b[before].at - MP_TIME_MS_TO_NS(3);
+            to = p->b[after].at + MP_TIME_MS_TO_NS(3);
+        }
         size_t len = strlen(line);
         #define AGO(n) ((n) < 0 ? -1 : (int)((now - p->b[n].at) / 1000000))
         snprintf(line + len, sizeof(line) - len, " | %s: %s (%d ms ago; before it %d, after it %d)",
@@ -1076,6 +1123,8 @@ static void trace_report(struct esplus *e, int64_t want)
     }
     mp_mutex_unlock(&trace.lock);
     MP_INFO(e, "way of %.3f%s\n", want / 1e3, line);
+    if (from && tells++ < 12)
+        tell(e, from, to, now);
 }
 
 // "element-added" of any GstBin in the process: the bin, then the element.
@@ -1125,6 +1174,20 @@ static void find_sink(struct esplus *e)
         return;
     *(void **)&trace.static_pad = dlsym(gst, "gst_element_get_static_pad");
     *(void **)&trace.add_probe = dlsym(gst, "gst_pad_add_probe");
+    void (*active)(int) = (void (*)(int))dlsym(gst, "gst_debug_set_active");
+    void (*threshold)(const char *, int) =
+        (void (*)(const char *, int))dlsym(gst, "gst_debug_set_threshold_from_string");
+    void (*add_log)(void *, void *, void *) =
+        (void (*)(void *, void *, void *))dlsym(gst, "gst_debug_add_log_function");
+    unsigned (*remove_log)(void *) = (unsigned (*)(void *))dlsym(gst, "gst_debug_remove_log_function");
+    *(void **)&told.text = dlsym(gst, "gst_debug_message_get");
+    if (active && threshold && add_log && remove_log && told.text) {
+        remove_log(NULL); // the one that writes to stderr
+        add_log((void *)on_told, NULL, NULL);
+        threshold("*omx*:6,*OMX*:6,*Omx*:6", 0);
+        active(1);
+        MP_INFO(e, "decoder: its own log goes to memory\n");
+    }
     weak_init(&late.sink, NULL);
     class_ref(bin_type()); // the signal exists once the class does
     unsigned id = lookup("element-added", bin_type());
