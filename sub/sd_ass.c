@@ -1348,7 +1348,8 @@ static MP_THREAD_VOID worker_main(void *arg)
         double base = ctx->req_pts + MPMIN((now - ctx->req_time) / 1e9, 0.5);
         double lo = base + r;
         size_t bytes = queue_bytes(ctx);
-        double hi = lo + (bytes < RENDER_AHEAD_BYTES ? RENDER_AHEAD_MAX_SEC : RENDER_AHEAD_SEC);
+        double hi = lo + (bytes < RENDER_AHEAD_BYTES ? RENDER_AHEAD_MAX_SEC :
+                          bytes < 2 * RENDER_AHEAD_BYTES ? RENDER_AHEAD_SEC : 0.4);
         ctx->stat_queue_bytes = MPMAX(ctx->stat_queue_bytes, bytes);
         if (ctx->sched < lo - ctx->step || ctx->sched > hi + 1.0)
             ctx->sched = lo;

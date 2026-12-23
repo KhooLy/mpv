@@ -32,7 +32,10 @@
 #include <subrandr/subrandr.h>
 #endif
 
+#include <libavutil/mem.h>
+
 #include "common/common.h"
+#include "osdep/threads.h"
 #include "packer.h"
 #include "nv_engine.h"
 #include "img_convert.h"
@@ -41,14 +44,11 @@
 #include "video/mp_image.h"
 #include "video/mp_image_pool.h"
 
-// Finished pictures kept for the next frame that fits.
-#define KEEP_IMGS 8
-// Frames after which an unused one goes.
-#define KEEP_FRAMES 48
+// Memory of finished pictures, kept for the next ones.
+#define KEEP_BLOCKS 128
+#define KEEP_BYTES (48 << 20)   // at most this much unused
 
 struct mp_sub_packer {
-    struct { struct mp_image *img; int64_t used; } kept[KEEP_IMGS];
-    int64_t frames;
     struct sub_bitmap *cached_parts; // only for the array memory
     struct sub_bitmap *cached_subrandr_images;
     struct mp_image_pool *pool;
@@ -70,10 +70,62 @@ struct packed_src {
     int first, num;             // its parts in cached_parts
 };
 
+// All packers share it: the threads that render ahead make dozens of pictures of
+// up to 4 MB, of a different size each. Fresh memory for each of them was 1300 page
+// faults a picture, and those hold up every other thread that needs the memory map.
+static struct {
+    mp_mutex lock;
+    int packers;
+    struct block { uint8_t *mem; size_t size; bool used; } b[KEEP_BLOCKS];
+} mem = {.lock = MP_STATIC_MUTEX_INITIALIZER};
+
+static void trim_blocks(size_t most)
+{
+    size_t idle = 0;
+    for (int n = 0; n < KEEP_BLOCKS; n++) {
+        struct block *b = &mem.b[n];
+        if (!b->mem || b->used)
+            continue;
+        idle += b->size;
+        if (idle > most) {
+            idle -= b->size;
+            av_free(b->mem);
+            *b = (struct block){0};
+        }
+    }
+}
+
+static void block_done(void *opaque, uint8_t *data)
+{
+    mp_mutex_lock(&mem.lock);
+    for (int n = 0; n < KEEP_BLOCKS; n++) {
+        if (mem.b[n].mem == data) {
+            mem.b[n].used = false;
+            data = NULL;
+            break;
+        }
+    }
+    trim_blocks(mem.packers ? KEEP_BYTES : 0);
+    mp_mutex_unlock(&mem.lock);
+    av_free(data);
+}
+
+static void packer_free(void *ptr)
+{
+    mp_mutex_lock(&mem.lock);
+    if (!--mem.packers)
+        trim_blocks(0);
+    mp_mutex_unlock(&mem.lock);
+}
+
 // Free with talloc_free().
 struct mp_sub_packer *mp_sub_packer_alloc(void *ta_parent)
 {
     struct mp_sub_packer *p = talloc_zero(ta_parent, struct mp_sub_packer);
+    talloc_set_destructor(p, packer_free);
+    mp_mutex_lock(&mem.lock);
+    mem.packers++;
+    mp_mutex_unlock(&mem.lock);
     p->packer = talloc_zero(p, struct bitmap_packer);
     p->packer->padding = 1; // assume bilinear sampling
     p->pool = mp_image_pool_new(p);
@@ -246,34 +298,49 @@ static int img_size(int size, int least)
 
 // A picture of at least this size. New ones are cleared by the system page by page,
 // megabytes for each frame, so those nobody uses any more are taken again.
-static struct mp_image *get_img(struct mp_sub_packer *p, int fmt, int w, int h)
+static struct mp_image *get_img(int fmt, int w, int h)
 {
-    w = img_size(w, 64);
-    h = img_size(h, 64);
-    p->frames++;
-    int found = -1, room = -1;
-    for (int n = 0; n < KEEP_IMGS; n++) {
-        struct mp_image *img = p->kept[n].img;
-        if (img && mp_image_is_writeable(img)) {
-            if (found < 0 && img->imgfmt == fmt && img->w == w && img->h >= h && img->h <= 2 * h) {
-                found = n;
-            } else if (p->frames - p->kept[n].used > KEEP_FRAMES) {
-                TA_FREEP(&p->kept[n].img);
-            }
-        }
-        if (!p->kept[n].img || (room < 0 && mp_image_is_writeable(p->kept[n].img)))
+    w = MP_ALIGN_UP(w, 64);
+    int need = mp_image_get_alloc_size(fmt, w, h, 64);
+    if (need < 0)
+        return NULL;
+    uint8_t *found = NULL;
+    size_t size = 0;
+    mp_mutex_lock(&mem.lock);
+    int best = -1, room = -1;
+    for (int n = 0; n < KEEP_BLOCKS; n++) {
+        struct block *b = &mem.b[n];
+        if (!b->mem) {
             room = n;
+        } else if (!b->used && b->size >= need && b->size / 8 <= need &&
+                   (best < 0 || b->size < mem.b[best].size)) {
+            best = n;
+        }
     }
-    if (found < 0) {
-        struct mp_image *img = mp_image_alloc(fmt, w, h);
-        if (!img || room < 0)
-            return img;
-        talloc_free(p->kept[room].img);
-        p->kept[room].img = talloc_steal(p, img);
-        found = room;
+    if (best >= 0) {
+        mem.b[best].used = true;
+        found = mem.b[best].mem;
+        size = mem.b[best].size;
     }
-    p->kept[found].used = p->frames;
-    return mp_image_new_ref(p->kept[found].img);
+    mp_mutex_unlock(&mem.lock);
+    if (!found) {
+        size = img_size(need, 64 << 10);
+        found = av_malloc(size);
+        if (!found)
+            return NULL;
+        if (room >= 0) {
+            mp_mutex_lock(&mem.lock);
+            for (room = 0; room < KEEP_BLOCKS && mem.b[room].mem;)
+                room++;
+            if (room < KEEP_BLOCKS)
+                mem.b[room] = (struct block){found, size, true};
+            mp_mutex_unlock(&mem.lock);
+        }
+    }
+    struct mp_image *img = mp_image_from_buffer(fmt, w, h, 64, found, size, NULL, block_done);
+    if (!img)
+        block_done(NULL, found);
+    return img;
 }
 
 static bool pack(struct mp_sub_packer *p, struct sub_bitmaps *res, int imgfmt)
@@ -296,7 +363,7 @@ static bool pack(struct mp_sub_packer *p, struct sub_bitmaps *res, int imgfmt)
     // As large as what is in it. The packer keeps the size of the largest frame so
     // far (up to 4096x2048), and frames rendered ahead are kept by the dozen: on a
     // TV that took 168 MB at once for one busy sign, and everything stalled.
-    p->cached_img = get_img(p, imgfmt, res->packed_w, res->packed_h);
+    p->cached_img = get_img(imgfmt, res->packed_w, res->packed_h);
     if (!p->cached_img) {
         packer_reset(p->packer);
         return false;
