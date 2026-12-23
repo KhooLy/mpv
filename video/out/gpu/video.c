@@ -47,6 +47,7 @@
 #if HAVE_TIZEN_ESPLUS
 #include <stdio.h>
 #include "video/out/opengl/tbm_dr.h"
+#include "video/out/opengl/ra_gl.h"
 #include "video/out/tizen_esplus.h"
 #endif
 
@@ -290,6 +291,7 @@ struct gl_video {
         int64_t image, sub;     // time this picture took so far, in ns
         int64_t made;           // of sub: getting the bitmaps and uploading them
     } yuv;
+    struct { int64_t since; int n, nv; double up, draw, draw_max, video, video_max; } gputest;
 
     // temporary during rendering
     struct compute_info pass_compute; // compute shader metadata for this pass
@@ -497,6 +499,7 @@ static OPT_STRING_VALIDATE_FUNC(validate_target_gamut);
 
 const struct m_sub_options gl_video_conf = {
     .opts = (const m_option_t[]) {
+        {"sub-gpu-test", OPT_INT(sub_gpu_test), M_RANGE(0, 3)},
         {"gpu-dumb-mode", OPT_CHOICE(dumb_mode,
             {"auto", 0}, {"yes", 1}, {"no", -1})},
         {"gamma-factor", OPT_FLOAT(gamma), M_RANGE(0.1, 2.0)},
@@ -3544,13 +3547,23 @@ static void pass_draw_osd(struct gl_video *p, int osd_flags, int frame_flags,
 
 // The subtitles of the picture that was just uploaded, alone, for
 // pass_yuv_target() to put on top of it. Drawn again only if they changed.
+static int64_t gpu_test_done(struct gl_video *p)
+{
+    if (p->opts.sub_gpu_test && ra_is_gl(p->ra))
+        ra_gl_get(p->ra)->Finish();
+    return mp_time_ns();
+}
+
 static void pass_draw_sub_layer(struct gl_video *p, int frame_flags)
 {
     int w = p->sub_tex->params.w, h = p->sub_tex->params.h;
+    mpgl_osd_test = p->opts.sub_gpu_test;
+    int64_t t0 = gpu_test_done(p);
     int64_t start = mp_time_ns();
     p->prepared = 0;
     mpgl_osd_generate(p->osd, p->osd_rect, p->osd_pts, p->image_params.stereo3d, 0);
     p->yuv.made = mp_time_ns() - start;
+    int64_t t1 = gpu_test_done(p);
     if (p->sub_state != mpgl_osd_state(p->osd)) {
         p->sub_state = mpgl_osd_state(p->osd);
         if (mpgl_osd_area(p->osd, w, h, p->sub_area)) {
@@ -3570,6 +3583,13 @@ static void pass_draw_sub_layer(struct gl_video *p, int frame_flags)
             // and the alpha of all of them together.
             pass_draw_osd_parts(p, frame_flags, &layer, true);
             p->yuv.redrawn++;
+            if (mpgl_osd_test) {
+                double ms = (gpu_test_done(p) - t1) / 1e6;
+                p->gputest.n++;
+                p->gputest.up += (t1 - t0) / 1e6;
+                p->gputest.draw += ms;
+                p->gputest.draw_max = MPMAX(p->gputest.draw_max, ms);
+            }
         }
     }
 
@@ -4408,8 +4428,29 @@ bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
 
     if (direct) {
         p->yuv_layer = p->osd;
+        int64_t t0 = gpu_test_done(p);
         gl_video_render_frame(p, frame, fbo,
                               flags & ~(RENDER_FRAME_SUBS | RENDER_FRAME_OSD));
+        if (p->opts.sub_gpu_test) {
+            int64_t t1 = gpu_test_done(p);
+            double ms = (t1 - t0) / 1e6;
+            p->gputest.nv++;
+            p->gputest.video += ms;
+            p->gputest.video_max = MPMAX(p->gputest.video_max, ms);
+            if (!p->gputest.since)
+                p->gputest.since = t1;
+            if (t1 - p->gputest.since > MP_TIME_S_TO_NS(5)) {
+                int n = MPMAX(1, p->gputest.n);
+                MP_INFO(p, "gpu test %d, 5s: %d layers, each %.0f pieces over %.2f screens | upload %.1f ms, drawing %.1f ms, max %.1f | %d pictures, video pass %.1f ms, max %.1f\n",
+                        p->opts.sub_gpu_test, p->gputest.n, mpgl_osd_test_pieces / n,
+                        mpgl_osd_test_pixels / n / (w * (double)h), p->gputest.up / n,
+                        p->gputest.draw / n, p->gputest.draw_max, p->gputest.nv,
+                        p->gputest.video / p->gputest.nv, p->gputest.video_max);
+                memset(&p->gputest, 0, sizeof(p->gputest));
+                p->gputest.since = t1;
+                mpgl_osd_test_pieces = mpgl_osd_test_pixels = 0;
+            }
+        }
         p->yuv_layer = false;
         p->yuv.direct += !p->yuv_kept;
     } else {

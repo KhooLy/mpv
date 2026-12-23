@@ -8,6 +8,9 @@
 #include "shader_cache.h"
 #include "sub/osd.h"
 
+extern int mpgl_osd_test; // 1: time the steps, 2: pieces without area, 3: one piece
+extern double mpgl_osd_test_pieces, mpgl_osd_test_pixels;
+
 struct mpgl_osd *mpgl_osd_init(struct ra *ra, struct mp_log *log,
                                struct osd_state *osd);
 void mpgl_osd_destroy(struct mpgl_osd *ctx);

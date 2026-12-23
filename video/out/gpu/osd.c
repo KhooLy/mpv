@@ -376,10 +376,27 @@ static void write_quad(struct vertex *va, struct gl_transform t,
 #undef COLOR_INIT
 }
 
+int mpgl_osd_test;
+double mpgl_osd_test_pieces, mpgl_osd_test_pixels;
+
 static void generate_verts(struct mpgl_osd_part *part, struct gl_transform t)
 {
     MP_TARRAY_GROW(part, part->vertices,
                    part->num_vertices + part->num_subparts * 6);
+
+    double pixels = 0;
+    for (int n = 0; mpgl_osd_test && n < part->num_subparts; n++)
+        pixels += part->subparts[n].dw * (double)part->subparts[n].dh;
+    mpgl_osd_test_pieces += part->num_subparts;
+    mpgl_osd_test_pixels += pixels;
+    if (mpgl_osd_test == 3) {
+        // as many painted pixels, from one piece
+        const uint8_t color[4] = {200, 200, 200, 3};
+        write_quad(&part->vertices[part->num_vertices], t, 0, 0, 1920, pixels / 1920,
+                   0, 0, 1920, pixels / 1920, part->w, part->h, color);
+        part->num_vertices += 6;
+        return;
+    }
 
     for (int n = 0; n < part->num_subparts; n++) {
         struct sub_bitmap *b = &part->subparts[n];
@@ -392,7 +409,8 @@ static void generate_verts(struct mpgl_osd_part *part, struct gl_transform t)
                             (c >> 8) & 0xff, 255 - (c & 0xff) };
 
         write_quad(va, t,
-                   b->x, b->y, b->x + b->dw, b->y + b->dh,
+                   b->x, b->y, mpgl_osd_test == 2 ? b->x : b->x + b->dw,
+                   mpgl_osd_test == 2 ? b->y : b->y + b->dh,
                    b->src_x, b->src_y, b->src_x + b->w, b->src_y + b->h,
                    part->w, part->h, color);
 
