@@ -48,6 +48,9 @@
 #include "sd.h"
 #if HAVE_TIZEN_ESPLUS
 #include <sys/resource.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include "video/out/tizen_esplus.h"
 #endif
 
@@ -1501,6 +1504,17 @@ static void workers_start(struct sd *sd)
     want = MPMIN(want, MAX_WORKERS);
     if (want <= 0)
         return;
+#if HAVE_TIZEN_ESPLUS && defined(__GLIBC__)
+    // Memory a frame frees is needed for the next one. By default all of it goes back to
+    // the system each time: thousands of new pages a frame, and whoever maps memory
+    // in this process waits for them.
+    static atomic_flag set = ATOMIC_FLAG_INIT;
+    if (!atomic_flag_test_and_set(&set)) {
+        mallopt(M_MMAP_THRESHOLD, 512 << 10);
+        mallopt(M_TRIM_THRESHOLD, 16 << 20);
+        mallopt(M_TOP_PAD, 512 << 10);
+    }
+#endif
     ctx->planned_workers = want;
     ctx->workers = talloc_zero_array(ctx, struct sub_worker, want);
     for (int n = 0; n < want; n++) {

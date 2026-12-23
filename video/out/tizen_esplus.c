@@ -409,7 +409,7 @@ struct esplus *esplus_get(struct mp_log *log)
 }
 
 static void drop_pictures(void *h);
-static void give_back(void *h);
+static void give_back(void *h, bool all);
 
 static void teardown(struct esplus *e)
 {
@@ -429,7 +429,7 @@ static void teardown(struct esplus *e)
             mp_cond_wait(&e->submit_idle, &e->submit_lock);
         mp_mutex_unlock(&e->submit_lock);
         if (pictures)
-            give_back(h);   // came while it stopped
+            give_back(h, true);   // came while it stopped
         fn.close(h);
         if (fn.destroy)
             fn.destroy(h);
@@ -646,8 +646,10 @@ static struct {
     unsigned generation;        // changes with the player
     struct es_picture *queue[MAX_PICTURES];
     int num;
-    struct es_picture *back[MAX_BACK];
-    int num_back;
+    struct { struct es_picture *pic; void *fence; int64_t since; } back[MAX_BACK];
+    int num_back, still_read;
+    bool (*fence_done)(void *fence);
+    void (*fence_drop)(void *fence);
     int count, taken, missed, passed, bad_return;
     int64_t since, last, longest_gap;
     double waited;
@@ -657,25 +659,45 @@ static struct {
 } frames = {.lock = MP_STATIC_MUTEX_INITIALIZER};
 
 // Give a picture back soon; frames.lock is held.
-static void return_picture(struct es_picture *pic)
+static void return_picture(struct es_picture *pic, void *fence)
 {
     if (pic && frames.num_back < MAX_BACK) {
-        frames.back[frames.num_back++] = pic;
+        if (fence && frames.fence_done(fence)) {
+            frames.fence_drop(fence);
+            fence = NULL;
+        }
+        frames.still_read += !!fence;
+        frames.back[frames.num_back].pic = pic;
+        frames.back[frames.num_back].fence = fence;
+        frames.back[frames.num_back++].since = mp_time_ns();
         if (frames.ready)
             mp_cond_signal(&frames.back_wake);
+    } else if (fence) {
+        frames.fence_drop(fence);
     }
 }
 
-// Hand the collected ones to the player. The session lock is held.
-static void give_back(void *h)
+// Hand the collected ones to the player, unless the GPU still reads them (`all`: even
+// then, the player goes). The session lock is held.
+static void give_back(void *h, bool all)
 {
     mp_mutex_lock(&frames.lock);
-    while (frames.num_back) {
-        struct es_picture *pic = frames.back[--frames.num_back];
+    for (int n = 0; n < frames.num_back;) {
+        struct es_picture *pic = frames.back[n].pic;
+        void *fence = frames.back[n].fence;
+        if (fence && !all && !frames.fence_done(fence) &&
+            mp_time_ns() - frames.back[n].since < MP_TIME_S_TO_NS(1)) {
+            n++;
+            continue;
+        }
+        if (fence)
+            frames.fence_drop(fence);
+        MP_TARRAY_REMOVE_AT(frames.back, frames.num_back, n);
         mp_mutex_unlock(&frames.lock);
         int rc = fn.decoded_buffer_destroy(h, pic);
         mp_mutex_lock(&frames.lock);
         frames.bad_return += bad(rc);
+        n = 0;
     }
     mp_mutex_unlock(&frames.lock);
 }
@@ -693,8 +715,13 @@ static MP_THREAD_VOID return_thread(void *arg)
         mp_mutex_unlock(&frames.lock);
         mp_mutex_lock(&lock);
         if (session && session->h)
-            give_back(session->h);
+            give_back(session->h, false);
         mp_mutex_unlock(&lock);
+        // What the GPU still reads: ask again soon.
+        mp_mutex_lock(&frames.lock);
+        if (frames.num_back)
+            mp_cond_timedwait(&frames.back_wake, &frames.lock, MP_TIME_MS_TO_NS(2));
+        mp_mutex_unlock(&frames.lock);
     }
     MP_THREAD_RETURN();
 }
@@ -717,7 +744,7 @@ static void drop_pictures(void *h)
     bool any = !!frames.h;
     if (any) {
         while (frames.num)
-            return_picture(pop_picture());
+            return_picture(pop_picture(), NULL);
         frames.h = NULL;
         frames.generation++;
         frames.clock_num = frames.clock_off = 0;
@@ -725,7 +752,7 @@ static void drop_pictures(void *h)
     }
     mp_mutex_unlock(&frames.lock);
     if (any)
-        give_back(h);
+        give_back(h, true);
 }
 
 unsigned esplus_picture_generation(void)
@@ -741,11 +768,22 @@ void *esplus_picture_surface(struct es_picture *pic)
     return pic->surface;
 }
 
-void esplus_picture_return(struct esplus *e, struct es_picture *pic, unsigned generation)
+void esplus_picture_fences(bool (*done)(void *fence), void (*drop)(void *fence))
+{
+    mp_mutex_lock(&frames.lock);
+    frames.fence_done = done;
+    frames.fence_drop = drop;
+    mp_mutex_unlock(&frames.lock);
+}
+
+void esplus_picture_return(struct esplus *e, struct es_picture *pic, unsigned generation,
+                           void *fence)
 {
     mp_mutex_lock(&frames.lock);
     if (generation == frames.generation)
-        return_picture(pic);
+        return_picture(pic, fence);
+    else if (fence)
+        frames.fence_drop(fence);
     mp_mutex_unlock(&frames.lock);
 }
 
@@ -759,7 +797,7 @@ struct es_picture *esplus_picture_take(struct esplus *e, double pts, double time
         // Whole milliseconds: a picture of the frame before is 16 or more away.
         while (frames.num && (int64_t)frames.queue[0]->pts < want - 4) {
             frames.passed++;
-            return_picture(pop_picture());
+            return_picture(pop_picture(), NULL);
         }
         if (frames.num) {
             if ((int64_t)frames.queue[0]->pts <= want + 4)
@@ -843,7 +881,7 @@ static void on_picture(const struct es_picture *pic, void *ctx)
     // No session lock and no call into the player here: this is its streaming thread.
     mp_mutex_lock(&frames.lock);
     if (!frames.h) {
-        return_picture((struct es_picture *)pic);
+        return_picture((struct es_picture *)pic, NULL);
         mp_mutex_unlock(&frames.lock);
         return;
     }
@@ -871,16 +909,16 @@ static void on_picture(const struct es_picture *pic, void *ctx)
 
     if (frames.num == MAX_PICTURES) {
         frames.passed++;
-        return_picture(pop_picture());
+        return_picture(pop_picture(), NULL);
     }
     if (frames.num < MAX_PICTURES)
         frames.queue[frames.num++] = (struct es_picture *)pic;
     mp_cond_broadcast(&frames.wake);
     if (now - frames.since > MP_TIME_S_TO_NS(10)) {
         MP_INFO(e, "TV pictures 10s: %d came (longest gap %.0f ms), %d drawn, %d not "
-                "there in time, %d passed over, %d refused back | waited %.1f ms per "
+                "there in time, %d passed over, %d refused back, %d still read by the GPU | waited %.1f ms per "
                 "frame\n", frames.count, frames.longest_gap / 1e6, frames.taken,
-                frames.missed, frames.passed, frames.bad_return,
+                frames.missed, frames.passed, frames.bad_return, frames.still_read,
                 frames.waited / MPMAX(frames.taken + frames.missed, 1));
         frames.since = 0;
         frames.longest_gap = 0;
@@ -918,7 +956,7 @@ static void ask_for_pictures(struct esplus *e)
             mp_thread_detach(thread);
     }
     frames.h = e->h;
-    frames.num = frames.count = frames.bad_return = 0;
+    frames.num = frames.count = frames.bad_return = frames.still_read = 0;
     frames.taken = frames.missed = frames.passed = 0;
     frames.waited = 0;
     frames.since = frames.last = frames.longest_gap = 0;
@@ -1196,7 +1234,7 @@ static void advance(struct esplus *e)
     if (!e->h || atomic_load(&e->failed))
         return;
     if (esplus_pictures())
-        give_back(e->h);
+        give_back(e->h, false);
     apply_roi(e);
     report(e);
     if (e->preparing && !e->prepared && atomic_load(&e->prepare_result) > 0) {

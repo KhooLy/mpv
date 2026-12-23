@@ -64,7 +64,21 @@ static struct {
     void *(*create_image)(void *, void *, unsigned, void *, const int *);
     unsigned (*destroy_image)(void *, void *);
     void (*target_texture)(unsigned, void *);
+    void *(*create_sync)(void *, unsigned, const int *);
+    unsigned (*destroy_sync)(void *, void *);
+    int (*wait_sync)(void *, void *, int, uint64_t);
+    void *display;              // of the fences
 } fn;
+
+static bool fence_done(void *fence)
+{
+    return fn.wait_sync(fn.display, fence, 0, 0) != 0x30F5; // EGL_TIMEOUT_EXPIRED_KHR
+}
+
+static void fence_drop(void *fence)
+{
+    fn.destroy_sync(fn.display, fence);
+}
 
 static bool load(void)
 {
@@ -94,6 +108,13 @@ static bool load(void)
     if (!fn.create_image || !fn.destroy_image)
         return false;
     fn.bufmgr_init(-1);
+    fn.create_sync = fn.get_proc("eglCreateSyncKHR");
+    fn.destroy_sync = fn.get_proc("eglDestroySyncKHR");
+    fn.wait_sync = fn.get_proc("eglClientWaitSyncKHR");
+    fn.display = fn.get_display();
+    if (!fn.destroy_sync || !fn.wait_sync || !fn.display)
+        fn.create_sync = NULL;
+    esplus_picture_fences(fence_done, fence_drop);
     fn.target_texture = fn.get_proc("glEGLImageTargetTexture2DOES");
     return !!fn.target_texture;
 }
@@ -101,6 +122,7 @@ static bool load(void)
 // One imported picture.
 struct import {
     struct es_picture *pic;
+    void *fence;                // done once the GPU has read it for the last time
     double pts;
     unsigned generation;
     void *surfaces[2];          // our wrappers around its buffers
@@ -185,7 +207,7 @@ static void drop_import(struct ra_hwdec_mapper *mapper, struct import *im)
             fn.destroy(im->surfaces[n]);
     }
     if (im->pic)
-        esplus_picture_return(sink->session, im->pic, im->generation);
+        esplus_picture_return(sink->session, im->pic, im->generation, im->fence);
     *im = (struct import){0};
 }
 
@@ -430,6 +452,10 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
     for (int n = KEEP - 1; n > 0; n--)
         p->old[n] = p->old[n - 1];
     p->old[0] = p->now;
+    // The GPU can be 100 ms behind. The TV then decoded into the picture it was
+    // reading, and parts of two pictures were on screen.
+    if (p->old[0].pic && fn.create_sync)
+        p->old[0].fence = fn.create_sync(fn.display, 0x30F9, NULL); // EGL_SYNC_FENCE_KHR
     p->now = im;
     mapper->stayed = false;
     mapper->tv_empty = false;

@@ -80,7 +80,12 @@ struct es_picture;
 struct es_picture *esplus_picture_take(struct esplus *e, double pts, double timeout);
 void *esplus_picture_surface(struct es_picture *pic);   // tbm_surface_h
 // generation: esplus_picture_generation() when it was taken.
-void esplus_picture_return(struct esplus *e, struct es_picture *pic, unsigned generation);
+// `fence`, if any, tells when the GPU has read it: the TV gets it back only then, since
+// it decodes the next picture into it. It is dropped here in any case.
+void esplus_picture_return(struct esplus *e, struct es_picture *pic, unsigned generation,
+                           void *fence);
+// How to ask for a fence and drop it, from any thread.
+void esplus_picture_fences(bool (*done)(void *fence), void (*drop)(void *fence));
 unsigned esplus_picture_generation(void);
 int64_t esplus_picture_due(double pts);  // mp_time_ns, 0: not known
 double esplus_time(struct esplus *e);
