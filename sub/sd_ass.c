@@ -1521,7 +1521,11 @@ static void workers_start(struct sd *sd)
     if (!atomic_flag_test_and_set(&set)) {
         mallopt(M_MMAP_THRESHOLD, 512 << 10);
         mallopt(M_TRIM_THRESHOLD, 16 << 20);
-        mallopt(M_TOP_PAD, 512 << 10);
+        // More than a thread's heap (1 MB): those are then kept, not grown again 4 KB at a time.
+        mallopt(M_TOP_PAD, 4 << 20);
+        // Samsung's libc gives the pages of a freed block back at once, whatever is set
+        // above. This option of theirs turns that off.
+        mallopt(-9, 1);
     }
 #endif
     ctx->planned_workers = want;
