@@ -35,8 +35,8 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
                             int preferred_osd_format, struct sub_bitmaps *out);
 
 // Leave the empty blocks of the images out of the packed picture and draw their
-// opaque insides as stretched parts (dw, dh > w, h). Only for a VO that draws
-// the parts at their size (no later scaling, which would show the seams).
+// opaque insides as stretched parts (dw, dh > w, h). When the parts are
+// enlarged later, their edges have to be rounded so that neighbours still meet.
 void mp_sub_packer_set_sparse(struct mp_sub_packer *p, bool sparse);
 
 #ifdef ASS_NV_SPLIT

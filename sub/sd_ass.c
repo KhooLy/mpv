@@ -442,10 +442,12 @@ static void upscale_parts(struct sub_bitmaps *bm, double s)
         struct sub_bitmap *b = &bm->parts[n];
         // dw/dh, not w/h: the Nuvio split's soft parts are already drawn
         // NV_SPLIT_K times their bitmap size.
-        int x0 = floor(b->x / s);
-        int y0 = floor(b->y / s);
-        int x1 = ceil((b->x + b->dw) / s);
-        int y1 = ceil((b->y + b->dh) / s);
+        // Rounded the same way on both sides, so the blocks of a sparse image
+        // still meet: no gap, and no line that is drawn twice.
+        int x0 = lrint(b->x / s);
+        int y0 = lrint(b->y / s);
+        int x1 = MPMAX(lrint((b->x + b->dw) / s), x0 + 1);
+        int y1 = MPMAX(lrint((b->y + b->dh) / s), y0 + 1);
         b->x = x0;
         b->y = y0;
         b->dw = x1 - x0;
@@ -1405,7 +1407,7 @@ static MP_THREAD_VOID worker_main(void *arg)
 #endif
             if (!dep) {
                 struct sub_bitmaps res = {0};
-                mp_sub_packer_set_sparse(w->packer, cfg.render_scale >= 1.0);
+                mp_sub_packer_set_sparse(w->packer, true);
 #ifdef ASS_NV_SPLIT
                 if (rb)
                     mp_sub_packer_pack_ass_split(w->packer, imgs, imgs_b, NV_SPLIT_K,
@@ -1912,7 +1914,7 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
     {
     ASS_Image *imgs = ass_render_frame(renderer, track, ts, &changed);
 #endif
-    mp_sub_packer_set_sparse(ctx->packer, rs >= 1.0);
+    mp_sub_packer_set_sparse(ctx->packer, true);
 #ifdef ASS_NV_SPLIT
     if (renderer_b) {
         int changed_b;
