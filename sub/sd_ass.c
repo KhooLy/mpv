@@ -1258,12 +1258,13 @@ static void worker_configure(struct sd *sd, struct sub_worker *w,
 }
 
 // The workers render ahead of time. When all of them start at once with a heavy
-// scene, the threads that draw and hand over the pictures have to go first. Not
+// scene, the threads that draw and hand over the pictures have to go first. The GPU's driver too:
+// it was up to 200 ms late when they took three of the four cores. Not
 // while the processor decodes the video: that would leave them too little.
 static bool worker_yield(void)
 {
 #if HAVE_TIZEN_ESPLUS
-    return esplus_pictures_playing() && !setpriority(PRIO_PROCESS, 0, 5);
+    return esplus_pictures_playing() && !setpriority(PRIO_PROCESS, 0, 15);
 #else
     return false;
 #endif
@@ -1361,7 +1362,7 @@ static MP_THREAD_VOID worker_main(void *arg)
         if (!yields) {
             yields = worker_yield();
             if (yields)
-                MP_INFO(sd, "render-ahead: this thread lets the picture go first\n");
+                MP_INFO(sd, "render-ahead: this thread lets everything else go first\n");
         }
         int64_t t0 = mp_time_ns();
         struct rusage before = {0}, after = {0};
