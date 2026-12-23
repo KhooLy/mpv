@@ -3547,9 +3547,15 @@ static void pass_draw_osd(struct gl_video *p, int osd_flags, int frame_flags,
 
 // The subtitles of the picture that was just uploaded, alone, for
 // pass_yuv_target() to put on top of it. Drawn again only if they changed.
+// Simple mode keeps only some of the options in p->opts.
+static int gpu_test(struct gl_video *p)
+{
+    return ((struct gl_video_opts *)p->opts_cache->opts)->sub_gpu_test;
+}
+
 static int64_t gpu_test_done(struct gl_video *p)
 {
-    if (p->opts.sub_gpu_test && ra_is_gl(p->ra))
+    if (gpu_test(p) && ra_is_gl(p->ra))
         ra_gl_get(p->ra)->Finish();
     return mp_time_ns();
 }
@@ -3557,7 +3563,7 @@ static int64_t gpu_test_done(struct gl_video *p)
 static void pass_draw_sub_layer(struct gl_video *p, int frame_flags)
 {
     int w = p->sub_tex->params.w, h = p->sub_tex->params.h;
-    mpgl_osd_test = p->opts.sub_gpu_test;
+    mpgl_osd_test = gpu_test(p);
     int64_t t0 = gpu_test_done(p);
     int64_t start = mp_time_ns();
     p->prepared = 0;
@@ -4431,7 +4437,7 @@ bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
         int64_t t0 = gpu_test_done(p);
         gl_video_render_frame(p, frame, fbo,
                               flags & ~(RENDER_FRAME_SUBS | RENDER_FRAME_OSD));
-        if (p->opts.sub_gpu_test) {
+        if (gpu_test(p)) {
             int64_t t1 = gpu_test_done(p);
             double ms = (t1 - t0) / 1e6;
             p->gputest.nv++;
@@ -4442,7 +4448,7 @@ bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
             if (t1 - p->gputest.since > MP_TIME_S_TO_NS(5)) {
                 int n = MPMAX(1, p->gputest.n);
                 MP_INFO(p, "gpu test %d, 5s: %d layers, each %.0f pieces over %.2f screens | upload %.1f ms, drawing %.1f ms, max %.1f | %d pictures, video pass %.1f ms, max %.1f\n",
-                        p->opts.sub_gpu_test, p->gputest.n, mpgl_osd_test_pieces / n,
+                        gpu_test(p), p->gputest.n, mpgl_osd_test_pieces / n,
                         mpgl_osd_test_pixels / n / (w * (double)h), p->gputest.up / n,
                         p->gputest.draw / n, p->gputest.draw_max, p->gputest.nv,
                         p->gputest.video / p->gputest.nv, p->gputest.video_max);
