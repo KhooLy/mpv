@@ -525,6 +525,7 @@ struct vo {
     struct mp_vo_opts *opts;
 
     bool want_redraw;   // redraw as soon as possible
+    bool caller_times;  // the libmpv user shows each frame at its pts by itself
     int64_t previous_redraw_time;
 
     // current window state

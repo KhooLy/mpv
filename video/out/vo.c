@@ -1334,6 +1334,7 @@ static bool render_frame(struct vo *vo)
         // timer instead, but possibly benefits from preparing a frame early.
         bool can_queue = !in->frame_queued &&
             (in->current_frame->num_vsyncs < 1 || !use_vsync);
+        int64_t early = in->timing_offset;
         // This draw covers every redraw request made so far.
         in->request_redraw = false;
         mp_mutex_unlock(&in->lock);
@@ -1347,7 +1348,9 @@ static bool render_frame(struct vo *vo)
 
         stats_time_end(in->stats, "video-draw");
 
-        wait_until(target, follows);
+        // Such a frame need not wait here for its time, and the next one can be
+        // drawn that much sooner. Waiting left at most one frame duration for it.
+        wait_until(vo->caller_times ? target - early : target, follows);
 
         stats_time_start(in->stats, "video-flip");
 
