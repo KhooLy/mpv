@@ -1,4 +1,6 @@
 #include <dlfcn.h>
+#include <stdio.h>
+#include <sys/mman.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -730,6 +732,43 @@ static MP_THREAD_VOID return_thread(void *arg)
     MP_THREAD_RETURN();
 }
 
+// Test: how long an ordinary thread of this process waits for a core, and for the
+// memory map, which every mmap() and new page of any thread needs. The TV's decoder
+// runs in this process too.
+static MP_THREAD_VOID probe_thread(void *arg)
+{
+    mp_thread_set_name("esplus-probe");
+    int64_t since = mp_time_ns(), core_max = 0, map_max = 0;
+    int core_n = 0, map_n = 0;
+    for (;;) {
+        int64_t t0 = mp_time_ns();
+        mp_sleep_ns(MP_TIME_MS_TO_NS(3));
+        int64_t t1 = mp_time_ns();
+        void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m != MAP_FAILED) {
+            *(volatile char *)m = 1;
+            munmap(m, 4096);
+        }
+        int64_t t2 = mp_time_ns();
+        int64_t core = t1 - t0 - MP_TIME_MS_TO_NS(3), map = t2 - t1;
+        core_max = MPMAX(core_max, core);
+        map_max = MPMAX(map_max, map);
+        core_n += core > MP_TIME_MS_TO_NS(4);
+        map_n += map > MP_TIME_MS_TO_NS(4);
+        if (core > MP_TIME_MS_TO_NS(12) || map > MP_TIME_MS_TO_NS(12)) {
+            fprintf(stderr, "probe: waited %.0f ms for a core, %.0f ms for memory\n",
+                    core / 1e6, map / 1e6);
+        }
+        if (t2 - since > MP_TIME_S_TO_NS(5)) {
+            fprintf(stderr, "probe 5s: core max %.1f ms, %d over 4 | memory max %.1f ms, %d over 4\n",
+                    core_max / 1e6, core_n, map_max / 1e6, map_n);
+            since = t2;
+            core_max = map_max = core_n = map_n = 0;
+        }
+    }
+    MP_THREAD_RETURN();
+}
+
 static struct es_picture *pop_picture(void)
 {
     if (!frames.num)
@@ -981,6 +1020,8 @@ static void ask_for_pictures(struct esplus *e)
         frames.ready = true;
         mp_thread thread;
         if (!mp_thread_create(&thread, return_thread, NULL))
+            mp_thread_detach(thread);
+        if (!mp_thread_create(&thread, probe_thread, NULL))
             mp_thread_detach(thread);
     }
     frames.h = e->h;
