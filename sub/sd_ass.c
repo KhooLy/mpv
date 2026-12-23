@@ -73,7 +73,8 @@
 #define LATE_AUTO_SEC 0.25
 #define MAX_PENDING 32768
 #define PENDING_URGENT_MS 100
-#define PENDING_DUE_MS 2300
+// More than frames are made ahead, or the last ones have to be made again.
+#define PENDING_DUE_MS 2800
 // Lines that start up to this much later are taken along.
 #define PENDING_BATCH_MS 250
 
@@ -1376,6 +1377,12 @@ static MP_THREAD_VOID worker_main(void *arg)
         }
         double pts = ctx->req_pts + round((ctx->sched - ctx->req_pts) / ctx->step) * ctx->step;
         ctx->sched = pts + ctx->step;
+        // Never what is ready, whatever moved `sched` back.
+        bool ready = false;
+        for (int n = 0; n < ctx->num_queue; n++)
+            ready |= fabs(ctx->queue[n].pts - pts) < ctx->step / 2;
+        if (ready)
+            continue;
 
         struct async_cfg cfg = ctx->cfg;
         ASS_Track *track = ctx->ass_track;
@@ -1564,6 +1571,7 @@ static void async_pause(struct sd *sd)
     ctx->paused++;
     ctx->epoch++;
     queue_clear(ctx);
+    ctx->req_time = 0; // idle until the next picture: after a jump it is elsewhere
     while (ctx->busy)
         mp_cond_wait(&ctx->cv, &ctx->mu);
     apply_pending(sd, LLONG_MAX);
@@ -1591,7 +1599,8 @@ static void merge_pending(struct sd *sd, bool wait, long long until)
     while (wait && ctx->busy)
         mp_cond_wait(&ctx->cv, &ctx->mu);
     if (!ctx->busy) {
-        long long from = ctx->pending_start - sd->opts->sub_fix_timing_threshold;
+        long long from = ctx->pending_start -
+            (sd->opts->sub_fix_timing ? sd->opts->sub_fix_timing_threshold : 0);
         for (int n = ctx->num_queue - 1; n >= 0; n--) {
             if (ctx->queue[n].ts >= from) {
                 ctx->sched = MPMIN(ctx->sched, ctx->queue[n].pts); // make it again
@@ -1673,6 +1682,9 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
         // frames itself.
         ctx->cfg.render_scale = cfg->render_scale;
     }
+    // Back: the frames from here on are missing, however far ahead the workers are.
+    if (pts < ctx->req_pts - ctx->step / 2)
+        ctx->sched = 0;
     ctx->req_pts = pts;
     ctx->req_time = now;
 
