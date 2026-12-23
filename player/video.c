@@ -43,6 +43,9 @@
 #include "filters/f_decoder_wrapper.h"
 #include "filters/f_enhancement_pair.h"
 #include "video/out/vo.h"
+#if HAVE_TIZEN_ESPLUS
+#include "video/out/tizen_esplus.h"
+#endif
 
 #include "core.h"
 #include "command.h"
@@ -1187,6 +1190,35 @@ static void trace_picture(struct MPContext *mpctx, int64_t due)
     trace.last = now;
 }
 
+#if HAVE_TIZEN_ESPLUS
+// How far mpv's own time for a picture was from the TV's, every 10 s.
+static void trace_tv_clock(struct MPContext *mpctx, int64_t due, int64_t own)
+{
+    static int64_t since;
+    static double least, most;
+    static int num, unknown, far_off;
+    int64_t now = mp_time_ns();
+    double off = (own - due) / 1e6;
+    if (!since)
+        since = now;
+    if (!due) {
+        unknown++;
+    } else if (fabs(off) >= 150) {
+        far_off++;
+    } else {
+        least = num ? MPMIN(least, off) : off;
+        most = num ? MPMAX(most, off) : off;
+        num++;
+    }
+    if (now - since > MP_TIME_S_TO_NS(10)) {
+        MP_INFO(mpctx, "TV clock 10s: mpv would have been %.0f to %.0f ms off it | not "
+                "known %d times, too far off %d times\n", least, most, unknown, far_off);
+        since = now;
+        num = unknown = far_off = 0;
+    }
+}
+#endif
+
 void write_video(struct MPContext *mpctx)
 {
     struct MPOpts *opts = mpctx->opts;
@@ -1377,6 +1409,19 @@ void write_video(struct MPContext *mpctx)
 
     double time_frame = MPMAX(mpctx->time_frame, -1);
     int64_t pts = mp_time_ns() + (int64_t)(time_frame * 1e9);
+#if HAVE_TIZEN_ESPLUS
+    // Pictures the TV decodes for us are timed by its own clock.
+    if (mpctx->next_frames[0]->imgfmt == IMGFMT_ESPLUS && esplus_pictures() &&
+        mpctx->video_speed == 1)
+    {
+        int64_t due = esplus_picture_due(mpctx->next_frames[0]->pts);
+        trace_tv_clock(mpctx, due, pts);
+        if (due && llabs(due - pts) < MP_TIME_MS_TO_NS(150)) {
+            time_frame = MPMAX((due - mp_time_ns()) / 1e9, -1);
+            pts = due;
+        }
+    }
+#endif
 
     // wait until VO wakes us up to get more frames
     // (NB: in theory, the 1st frame after display sync mode change uses the

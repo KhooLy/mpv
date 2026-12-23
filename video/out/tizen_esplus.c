@@ -650,6 +650,9 @@ static struct {
     int count, taken, missed, passed, bad_return;
     int64_t since, last, longest_gap;
     double waited;
+    // When pictures come, less their time: see esplus_picture_due().
+    int64_t clock;
+    int clock_num, clock_off;
 } frames = {.lock = MP_STATIC_MUTEX_INITIALIZER};
 
 // Give a picture back soon; frames.lock is held.
@@ -694,6 +697,7 @@ static void drop_pictures(void *h)
             return_picture(pop_picture());
         frames.h = NULL;
         frames.generation++;
+        frames.clock_num = frames.clock_off = 0;
         mp_cond_broadcast(&frames.wake);
     }
     mp_mutex_unlock(&frames.lock);
@@ -751,6 +755,40 @@ struct es_picture *esplus_picture_take(struct esplus *e, double pts, double time
     return pic;
 }
 
+// Follows the TV's clock by the arrival of its pictures; frames.lock is held. The
+// first ones can come late, so the earliest counts; later a single one that is
+// more than 10 ms off does not, but four in a row are a new clock.
+static void note_clock(int64_t now, uint64_t pts_ms)
+{
+    int64_t at = now - (int64_t)pts_ms * 1000000, off = at - frames.clock;
+    if (!frames.clock_num || (frames.clock_num < 6 && off < 0)) {
+        frames.clock = at;
+        frames.clock_off = 0;
+    } else if (llabs(off) > MP_TIME_MS_TO_NS(10)) {
+        if (++frames.clock_off < 4)
+            return;
+        frames.clock = at;
+        frames.clock_num = frames.clock_off = 0;
+    } else {
+        frames.clock += off / 32;
+        frames.clock_off = 0;
+    }
+    frames.clock_num++;
+}
+
+// When the picture for pts is due (mp_time_ns), 0 if not known: a little after the
+// TV hands it over. Its clock is even, while mpv's own A/V sync still moves by up
+// to 30 ms for seconds after a jump, and every move was an uneven step.
+int64_t esplus_picture_due(double pts)
+{
+    int64_t due = 0;
+    mp_mutex_lock(&frames.lock);
+    if (frames.h && frames.clock_num >= 2)
+        due = frames.clock + llrint(pts * 1e9) + MP_TIME_MS_TO_NS(22);
+    mp_mutex_unlock(&frames.lock);
+    return due;
+}
+
 static void on_picture(const struct es_picture *pic, void *ctx)
 {
     struct esplus *e = ctx;
@@ -790,6 +828,7 @@ static void on_picture(const struct es_picture *pic, void *ctx)
                 i.planes[0].offset, i.planes[1].offset, i.planes[2].offset,
                 i.planes[0].size, i.planes[1].size, i.planes[2].size);
     }
+    note_clock(now, pic->pts);
     if (!frames.since)
         frames.since = now;
     if (frames.last)
