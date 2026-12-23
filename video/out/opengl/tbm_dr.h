@@ -43,22 +43,3 @@ struct ra_tex *tbm_dr_plane(struct tbm_dr *dr, struct ra *ra, int n, int w, int 
 void tbm_dr_free(struct tbm_dr *dr, struct ra *ra);
 // Test mode: GPU readback of n texels at byte offset off against the CPU bytes.
 int tbm_dr_check(struct tbm_dr *dr, struct ra *ra, size_t off, int n);
-
-// A single channel texture the CPU writes and the GPU reads in place.
-struct tbm_alpha {
-    void *surface, *plane;    // the memory, and the same as R8
-    void *image;              // EGLImage
-    unsigned char *data;      // CPU address
-    int w, h, stride;
-    GLuint gl_texture;
-    struct ra_tex *tex;
-    void *fence;              // GLsync after the last drawing that read it
-};
-struct tbm_alpha *tbm_alpha_create(struct ra *ra, struct mp_log *log, int w, int h);
-// After writing, before the GPU reads. False if the memory is gone.
-bool tbm_alpha_flush(struct tbm_alpha *a);
-// After the drawing just issued that read it.
-void tbm_alpha_fence(struct tbm_alpha *a, struct ra *ra);
-// Whether the GPU is done reading; with wait, wait for it.
-bool tbm_alpha_done(struct tbm_alpha *a, struct ra *ra, bool wait);
-void tbm_alpha_free(struct tbm_alpha *a, struct ra *ra);

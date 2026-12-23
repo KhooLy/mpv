@@ -25,7 +25,6 @@
 #include "video/csputils.h"
 #include "video/mp_image.h"
 #include "osd.h"
-#include "video/out/opengl/tbm_dr.h"
 #include "sub/osd_state.h"
 
 #define GLSL(x) gl_sc_add(sc, #x "\n");
@@ -59,9 +58,6 @@ struct mpgl_osd_part {
     // for it or copy it, so changes go round robin.
     struct ra_tex *texture;     // the one to draw with, in ring[]
     struct ra_tex *ring[3];
-    // The same in memory the GPU reads in place, if the TV can: nothing to upload.
-    struct tbm_alpha *direct[4];
-    struct tbm_alpha *drawn;    // that of texture, if it is one of them
     int next;
     int w, h;
     int num_subparts;
@@ -107,28 +103,15 @@ static bool make_slot(struct mpgl_osd *ctx, struct mpgl_osd_part *osd,
 // around that took up to 0.1 s on a TV. So their textures are made in a size that
 // is enough for 1080p before the first picture, and filled once so that the driver
 // has their memory.
-enum { SIZE = 2048 };
-bool mpgl_osd_direct = true;
-int mpgl_osd_test;
-double mpgl_osd_test_pieces, mpgl_osd_test_pixels;
-
 static void make_sub_textures(struct mpgl_osd *ctx)
 {
     struct mpgl_osd_part *osd = ctx->parts[OSDTYPE_SUB];
+    enum { SIZE = 2048 };
     if (!ctx->fmt_table[SUBBITMAP_LIBASS] || ctx->ra->max_texture_wh < SIZE)
         return;
     int64_t start = mp_time_ns();
     osd->format = SUBBITMAP_LIBASS;
     osd->w = osd->h = SIZE;
-    int direct = 0;
-    while (mpgl_osd_direct && direct < MP_ARRAY_SIZE(osd->direct) &&
-           (osd->direct[direct] = tbm_alpha_create(ctx->ra, ctx->log, SIZE, SIZE)))
-        direct++;
-    if (direct) {
-        MP_INFO(ctx, "subtitle textures: %d of %dx%d in shared memory made in %.1f ms\n",
-                direct, SIZE, SIZE, (mp_time_ns() - start) / 1e6);
-        return;
-    }
     void *empty = talloc_zero_size(NULL, SIZE * SIZE);
     int made = 0;
     for (int i = 0; i < MP_ARRAY_SIZE(osd->ring); i++) {
@@ -181,8 +164,6 @@ void mpgl_osd_destroy(struct mpgl_osd *ctx)
         struct mpgl_osd_part *p = ctx->parts[n];
         for (int i = 0; i < MP_ARRAY_SIZE(p->ring); i++)
             ra_tex_free(ctx->ra, &p->ring[i]);
-        for (int i = 0; i < MP_ARRAY_SIZE(p->direct); i++)
-            tbm_alpha_free(p->direct[i], ctx->ra);
     }
     talloc_free(ctx);
 }
@@ -194,42 +175,6 @@ static int next_pow2(int v)
             return 1 << x;
     }
     return INT_MAX;
-}
-
-// Copies the picture to where the GPU reads it. Returns false if it has to be
-// uploaded instead.
-static bool write_direct(struct mpgl_osd *ctx, struct mpgl_osd_part *osd,
-                         struct sub_bitmaps *imgs)
-{
-    if (!mpgl_osd_direct || !osd->direct[0] || imgs->format != SUBBITMAP_LIBASS ||
-        osd->w != SIZE || osd->h != SIZE)
-        return false;
-    // The one the GPU was done with first; it may be 100 ms behind.
-    int count = 0;
-    while (count < MP_ARRAY_SIZE(osd->direct) && osd->direct[count])
-        count++;
-    struct tbm_alpha *a = NULL;
-    for (int n = 0; n < count && !a; n++) {
-        struct tbm_alpha *other = osd->direct[(osd->next + n) % count];
-        if (tbm_alpha_done(other, ctx->ra, false)) {
-            a = other;
-            osd->next = (osd->next + n + 1) % count;
-        }
-    }
-    if (!a) {
-        a = osd->direct[osd->next % count];
-        osd->next = (osd->next + 1) % count;
-        tbm_alpha_done(a, ctx->ra, true);
-    }
-    if (!a->data)
-        return false;
-    memcpy_pic(a->data, imgs->packed->planes[0], imgs->packed_w, imgs->packed_h,
-               a->stride, imgs->packed->stride[0]);
-    if (!tbm_alpha_flush(a))
-        return false;
-    osd->texture = a->tex;
-    osd->drawn = a;
-    return true;
 }
 
 static bool upload_osd(struct mpgl_osd *ctx, struct mpgl_osd_part *osd,
@@ -267,17 +212,9 @@ static bool upload_osd(struct mpgl_osd *ctx, struct mpgl_osd_part *osd,
         }
     }
 
-    if (mpgl_osd_test == 4 && osd->texture)
-        return true;
-    int64_t start = mp_time_ns();
-    osd->texture = NULL;
-    osd->drawn = NULL;
-    ok = write_direct(ctx, osd, imgs);
-    if (ok)
-        goto uploaded;
-
-    struct ra_tex **slot = &osd->ring[osd->next % MP_ARRAY_SIZE(osd->ring)];
+    struct ra_tex **slot = &osd->ring[osd->next];
     osd->next = (osd->next + 1) % MP_ARRAY_SIZE(osd->ring);
+    osd->texture = NULL;
     if (!*slot && !make_slot(ctx, osd, slot))
         goto done;
 
@@ -289,10 +226,9 @@ static bool upload_osd(struct mpgl_osd *ctx, struct mpgl_osd_part *osd,
         .stride = imgs->packed->stride[0],
     };
 
+    int64_t start = mp_time_ns();
     ok = ra->fns->tex_upload(ra, &params);
     osd->texture = *slot;
-
-uploaded:;
 
     // How much of the drawing time goes into subtitle bitmaps, every 10 s.
     static struct { int64_t since, sum, max; double mb; int n; } up;
@@ -300,13 +236,13 @@ uploaded:;
     up.n++;
     up.sum += now - start;
     up.max = MPMAX(up.max, now - start);
-    up.mb += imgs->packed->stride[0] * (double)imgs->packed_h / 1e6;
+    up.mb += params.stride * (double)imgs->packed_h / 1e6;
     if (!up.since)
         up.since = now;
     if (now - up.since > MP_TIME_S_TO_NS(10)) {
         MP_INFO(ctx, "subtitle upload 10s: %d uploads, avg %.1f ms, max %.1f "
-                "ms, avg %.2f MB, texture %dx%d%s\n", up.n, up.sum / 1e6 / up.n,
-                up.max / 1e6, up.mb / up.n, osd->w, osd->h, osd->drawn ? ", in place" : "");
+                "ms, avg %.2f MB, texture %dx%d\n", up.n, up.sum / 1e6 / up.n,
+                up.max / 1e6, up.mb / up.n, osd->w, osd->h);
         up.since = now;
         up.sum = up.max = up.n = 0;
         up.mb = 0;
@@ -445,20 +381,6 @@ static void generate_verts(struct mpgl_osd_part *part, struct gl_transform t)
     MP_TARRAY_GROW(part, part->vertices,
                    part->num_vertices + part->num_subparts * 6);
 
-    double pixels = 0;
-    for (int n = 0; mpgl_osd_test && n < part->num_subparts; n++)
-        pixels += part->subparts[n].dw * (double)part->subparts[n].dh;
-    mpgl_osd_test_pieces += part->num_subparts;
-    mpgl_osd_test_pixels += pixels;
-    if (mpgl_osd_test == 3) {
-        // as many painted pixels, from one piece
-        const uint8_t color[4] = {200, 200, 200, 3};
-        write_quad(&part->vertices[part->num_vertices], t, 0, 0, 1920, pixels / 1920,
-                   0, 0, 1920, pixels / 1920, part->w, part->h, color);
-        part->num_vertices += 6;
-        return;
-    }
-
     for (int n = 0; n < part->num_subparts; n++) {
         struct sub_bitmap *b = &part->subparts[n];
         struct vertex *va = &part->vertices[part->num_vertices];
@@ -470,8 +392,7 @@ static void generate_verts(struct mpgl_osd_part *part, struct gl_transform t)
                             (c >> 8) & 0xff, 255 - (c & 0xff) };
 
         write_quad(va, t,
-                   b->x, b->y, mpgl_osd_test == 2 ? b->x : b->x + b->dw,
-                   mpgl_osd_test == 2 ? b->y : b->y + b->dh,
+                   b->x, b->y, b->x + b->dw, b->y + b->dh,
                    b->src_x, b->src_y, b->src_x + b->w, b->src_y + b->h,
                    part->w, part->h, color);
 
@@ -509,8 +430,6 @@ void mpgl_osd_draw_finish(struct mpgl_osd *ctx, int index,
 
     gl_sc_dispatch_draw(sc, fbo->tex, false, vertex_vao, MP_ARRAY_SIZE(vertex_vao),
                         sizeof(struct vertex), part->vertices, part->num_vertices);
-    if (part->drawn)
-        tbm_alpha_fence(part->drawn, ctx->ra);
 }
 
 static void set_res(struct mpgl_osd *ctx, struct mp_osd_res res, int stereo_mode)
