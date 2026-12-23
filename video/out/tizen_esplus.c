@@ -792,6 +792,7 @@ void esplus_picture_return(struct esplus *e, struct es_picture *pic, unsigned ge
 }
 
 static void keep_late_pictures(struct esplus *e);
+static void trace_report(struct esplus *e, int64_t want);
 
 struct es_picture *esplus_picture_take(struct esplus *e, double pts, double timeout)
 {
@@ -837,6 +838,8 @@ struct es_picture *esplus_picture_take(struct esplus *e, double pts, double time
                 "%.3f and %.3f, %.0f ms ago | came:%s\n", want / 1e3, next ? "it went on to" : "none after",
                 (next ? next : (int64_t)last_pts) / 1e3, (now - start) / 1e6, before_pts / 1e3,
                 last_pts / 1e3, last ? (now - last) / 1e6 : -1, came);
+    if (!pic && next)
+        trace_report(e, want);
     return pic;
 }
 
@@ -997,6 +1000,84 @@ static struct {
 
 int esplus_test_drop_late; // test: 1 leaves the player's own rule
 
+// Test: where in the player a picture gets lost. The times of the last buffers that went
+// through each pad of each element, told when a picture is missing.
+#define TRACE_PADS 24
+#define TRACE_PTS 64
+static struct {
+    mp_static_mutex lock;
+    void *(*static_pad)(void *element, const char *name);
+    unsigned long (*add_probe)(void *pad, int mask, void *cb, void *ud, void *destroy);
+    struct trace_pad {
+        char name[40];
+        int num;
+        struct { int ms; int64_t at; } b[TRACE_PTS];
+    } pad[TRACE_PADS];
+    int next;
+} trace = {.lock = MP_STATIC_MUTEX_INITIALIZER};
+
+static int on_trace_buffer(void *pad, void *info, void *ud)
+{
+    struct trace_pad *p = ud;
+    // GstPadProbeInfo: type, id, data. GstBuffer: a GstMiniObject (36 bytes here), the
+    // pool, then the time in ns.
+    const char *buffer = ((void **)info)[2];
+    uint64_t pts = buffer ? *(const uint64_t *)(buffer + 40) : UINT64_MAX;
+    mp_mutex_lock(&trace.lock);
+    int n = p->num++ % TRACE_PTS;
+    p->b[n].ms = pts == UINT64_MAX ? -1 : (int)(pts / 1000000);
+    p->b[n].at = mp_time_ns();
+    mp_mutex_unlock(&trace.lock);
+    return 1; // GST_PAD_PROBE_OK
+}
+
+static void trace_element(void *element, const char *type)
+{
+    static const char *const names[] = {"sink", "src"};
+    for (int n = 0; n < 2 && trace.static_pad && trace.add_probe; n++) {
+        void *pad = trace.static_pad(element, names[n]);
+        if (!pad)
+            continue;
+        mp_mutex_lock(&trace.lock);
+        struct trace_pad *p = &trace.pad[trace.next++ % TRACE_PADS];
+        snprintf(p->name, sizeof(p->name), "%s %s", type, n ? "out" : "in");
+        p->num = 0;
+        mp_mutex_unlock(&trace.lock);
+        trace.add_probe(pad, 1 << 4, (void *)on_trace_buffer, p, NULL); // buffers
+        late.unref(pad);
+    }
+}
+
+// Which pads the picture of this time went through, and when.
+static void trace_report(struct esplus *e, int64_t want)
+{
+    char line[900] = "";
+    int64_t now = mp_time_ns();
+    mp_mutex_lock(&trace.lock);
+    for (int i = 0; i < TRACE_PADS; i++) {
+        struct trace_pad *p = &trace.pad[i];
+        int have = MPMIN(p->num, TRACE_PTS), at = -1, before = -1, after = -1;
+        if (!have || now - p->b[(p->num - 1) % TRACE_PTS].at > MP_TIME_S_TO_NS(1))
+            continue;
+        for (int n = 0; n < have; n++) {
+            int d = p->b[n].ms - (int)want;
+            if (abs(d) <= 4)
+                at = n;
+            else if (d < 0 && d > -60)
+                before = n;
+            else if (d > 0 && d < 60)
+                after = n;
+        }
+        size_t len = strlen(line);
+        #define AGO(n) ((n) < 0 ? -1 : (int)((now - p->b[n].at) / 1000000))
+        snprintf(line + len, sizeof(line) - len, " | %s: %s (%d ms ago; before it %d, after it %d)",
+                 p->name, at < 0 ? "MISSING" : "seen", AGO(at), AGO(before), AGO(after));
+        #undef AGO
+    }
+    mp_mutex_unlock(&trace.lock);
+    MP_INFO(e, "way of %.3f%s\n", want / 1e3, line);
+}
+
 // "element-added" of any GstBin in the process: the bin, then the element.
 static int on_element_added(void *hint, unsigned num, const void *values, void *ud)
 {
@@ -1005,6 +1086,8 @@ static int on_element_added(void *hint, unsigned num, const void *values, void *
     void *element = num > 1 ? late.value_object(value) : NULL;
     const char *name = element ? late.type_name(element) : NULL;
     // The audio has other sinks; the player uses this one only for pictures it gives away.
+    if (name)
+        trace_element(element, name);
     if (name && !strcmp(name, "GstFakeSink")) {
         late.weak_set(&late.sink, element);
         late.now = 0;
@@ -1040,6 +1123,8 @@ static void find_sink(struct esplus *e)
         !late.weak_set || !late.unref || !late.value_object || !late.type_name ||
         !late.set_lateness || !late.get_lateness || sizeof(void *) != 4)
         return;
+    *(void **)&trace.static_pad = dlsym(gst, "gst_element_get_static_pad");
+    *(void **)&trace.add_probe = dlsym(gst, "gst_pad_add_probe");
     weak_init(&late.sink, NULL);
     class_ref(bin_type()); // the signal exists once the class does
     unsigned id = lookup("element-added", bin_type());
