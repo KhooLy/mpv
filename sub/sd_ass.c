@@ -1704,7 +1704,12 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
     if (opts->sub_forced_events_only)
         goto done;
 
+    int64_t drain_from = mp_time_ns();
+    int waiting = ctx->num_pending;
     drain_events(sd, pts);
+    int64_t drained = mp_time_ns() - drain_from;
+    if (drained > MP_TIME_MS_TO_NS(8))
+        MP_INFO(sd, "subtitles: adding %d lines took %.0f ms\n", waiting, drained / 1e6);
 
     double scale = dim.display_par;
     if (!converted && (!shared_opts->ass_style_override[sd->order] ||
@@ -1784,7 +1789,12 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
             .nv_gen = ctx->nv_gen, .nv_events = ctx->nv_events,
         };
         bool hit;
+        int64_t look_from = mp_time_ns();
         struct sub_bitmaps *r = async_lookup(sd, &cfg, pts, find_timestamp(sd, pts), &hit);
+        int64_t looked = mp_time_ns() - look_from;
+        if (looked > MP_TIME_MS_TO_NS(8))
+            MP_INFO(sd, "subtitles: taking a finished frame took %.0f ms, %d were ready\n",
+                    looked / 1e6, ctx->num_queue);
         ctx->stat_hits += hit;
         if (hit) {
             if (r && !converted)

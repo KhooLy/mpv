@@ -430,7 +430,12 @@ void sub_redecode_cached_packets(struct dec_sub *sub)
 struct sub_bitmaps *sub_get_bitmaps(struct dec_sub *sub, struct mp_osd_res dim,
                                     int format, double pts)
 {
+    int64_t asked = mp_time_ns();
     mp_mutex_lock(&sub->lock);
+    int64_t locked = mp_time_ns();
+    if (locked - asked > MP_TIME_MS_TO_NS(8))
+        MP_INFO(sub, "subtitles: the picture waited %.0f ms while lines were read\n",
+                (locked - asked) / 1e6);
 
     pts = pts_to_subtitle(sub, pts);
 
