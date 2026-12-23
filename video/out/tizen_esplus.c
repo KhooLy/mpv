@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "common/common.h"
@@ -1064,6 +1065,28 @@ static int on_trace_buffer(void *pad, void *info, void *ud)
     // pool, then the time in ns.
     const char *buffer = ((void **)info)[2];
     uint64_t pts = buffer ? *(const uint64_t *)(buffer + 40) : UINT64_MAX;
+    // How early the decoder gives its pictures out, against the player's clock. That
+    // clock is learnt from pictures that come at their time.
+    if (strstr(p->name, "VideoDec") && strstr(p->name, " out") && pts != UINT64_MAX) {
+        static double min, max, sum;
+        static int num;
+        static int64_t since;
+        int64_t now = mp_time_ns();
+        mp_mutex_lock(&frames.lock);
+        double early = frames.clock_num ? (frames.clock + (int64_t)pts - now) / 1e6 : 0;
+        mp_mutex_unlock(&frames.lock);
+        min = num ? MPMIN(min, early) : early;
+        max = num ? MPMAX(max, early) : early;
+        sum += early;
+        num++;
+        if (now - since > MP_TIME_S_TO_NS(2)) {
+            fprintf(stderr, "decoder lead at %.2f: %.1f ms on average, %.1f to %.1f, %d pictures\n",
+                    pts / 1e9, sum / num, min, max, num);
+            since = now;
+            num = 0;
+            sum = 0;
+        }
+    }
     mp_mutex_lock(&trace.lock);
     int n = p->num++ % TRACE_PTS;
     p->b[n].ms = pts == UINT64_MAX ? -1 : (int)(pts / 1000000);
