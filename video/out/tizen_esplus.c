@@ -776,6 +776,17 @@ static void note_clock(int64_t now, uint64_t pts_ms)
     frames.clock_num++;
 }
 
+// How much later than its video the TV gets the sound, ms. It hands a picture over
+// when its clock reaches it, and drawing a heavy one takes longer than the 22 ms
+// that were left. With this the pictures come earlier, and esplus_time() and
+// esplus_picture_due() make up for it: picture and sound stay together.
+#define PICTURES_AHEAD_MS 40
+
+static int pictures_ahead_ms(struct esplus *e)
+{
+    return e->configured[ESPLUS_VIDEO] && esplus_pictures() ? PICTURES_AHEAD_MS : 0;
+}
+
 // When the picture for pts is due (mp_time_ns), 0 if not known: a little after the
 // TV hands it over. Its clock is even, while mpv's own A/V sync still moves by up
 // to 30 ms for seconds after a jump, and every move was an uneven step.
@@ -784,7 +795,7 @@ int64_t esplus_picture_due(double pts)
     int64_t due = 0;
     mp_mutex_lock(&frames.lock);
     if (frames.h && frames.clock_num >= 2)
-        due = frames.clock + llrint(pts * 1e9) + MP_TIME_MS_TO_NS(22);
+        due = frames.clock + llrint(pts * 1e9) + MP_TIME_MS_TO_NS(22 + PICTURES_AHEAD_MS);
     mp_mutex_unlock(&frames.lock);
     return due;
 }
@@ -1296,6 +1307,12 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
     void *h = e->h;
     unsigned generation = e->generation;
     int count = e->submitted[type]++;
+    if (type == ESPLUS_AUDIO && pts != MP_NOPTS_VALUE) {
+        int ahead = pictures_ahead_ms(e);
+        if (!count && ahead)
+            MP_INFO(e, "the TV hands over pictures %d ms ahead of the sound\n", ahead);
+        pts += ahead / 1e3;
+    }
     mp_mutex_lock(&e->submit_lock);
     e->submitting++;
     mp_mutex_unlock(&e->submit_lock);
@@ -1487,7 +1504,7 @@ double esplus_time(struct esplus *e)
     mp_mutex_lock(&lock);
     uint64_t ms;
     if (e->h && e->started && !bad(fn.get_playing_time(e->h, &ms)))
-        t = ms / 1e3;
+        t = (ms - (double)pictures_ahead_ms(e)) / 1e3;
     mp_mutex_unlock(&lock);
     return t;
 }
@@ -1499,7 +1516,7 @@ double esplus_time_nowait(struct esplus *e)
         return t;
     uint64_t ms;
     if (e->h && e->started && !bad(fn.get_playing_time(e->h, &ms)))
-        t = ms / 1e3;
+        t = (ms - (double)pictures_ahead_ms(e)) / 1e3;
     mp_mutex_unlock(&lock);
     return t;
 }
