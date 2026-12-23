@@ -46,6 +46,10 @@
 #include "packer.h"
 #include "nv_engine.h"
 #include "sd.h"
+#if HAVE_TIZEN_ESPLUS
+#include <sys/resource.h>
+#include "video/out/tizen_esplus.h"
+#endif
 
 #define MAX_QUEUE 24
 #define MAX_WORKERS 4
@@ -1214,6 +1218,18 @@ static void worker_configure(struct sd *sd, struct sub_worker *w,
     w->cfg_valid = true;
 }
 
+// The workers render ahead of time. When all of them start at once with a heavy
+// scene, the threads that draw and hand over the pictures have to go first. Not
+// while the processor decodes the video: that would leave them too little.
+static bool worker_yield(void)
+{
+#if HAVE_TIZEN_ESPLUS
+    return esplus_pictures_playing() && !setpriority(PRIO_PROCESS, 0, 5);
+#else
+    return false;
+#endif
+}
+
 static MP_THREAD_VOID worker_main(void *arg)
 {
     struct sub_worker *w = arg;
@@ -1259,6 +1275,7 @@ static MP_THREAD_VOID worker_main(void *arg)
 #endif
     w->packer = mp_sub_packer_alloc(NULL);
 
+    bool yields = false;
     mp_mutex_lock(&ctx->mu);
     while (!ctx->stop) {
         int64_t now = mp_time_ns();
@@ -1289,6 +1306,11 @@ static MP_THREAD_VOID worker_main(void *arg)
         ctx->busy++;
         mp_mutex_unlock(&ctx->mu);
 
+        if (!yields) {
+            yields = worker_yield();
+            if (yields)
+                MP_INFO(sd, "render-ahead: this thread lets the picture go first\n");
+        }
         int64_t t0 = mp_time_ns();
         worker_configure(sd, w, &cfg, track);
         int changed;
