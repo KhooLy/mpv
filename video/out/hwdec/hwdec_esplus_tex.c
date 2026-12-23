@@ -135,6 +135,7 @@ struct import {
 // over 80 ms after it. One more, and the TV ran out of buffers and left a
 // picture out when a scene got heavy.
 #define KEEP 1
+int esplus_test_keep; // test: 1 holds the one before as well, 0 gives it back when read
 
 struct priv {
     bool external;              // one external texture instead of two planes
@@ -456,6 +457,8 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
     // reading, and parts of two pictures were on screen.
     if (p->old[0].pic && fn.create_sync)
         p->old[0].fence = fn.create_sync(fn.display, 0x30F9, NULL); // EGL_SYNC_FENCE_KHR
+    if (!esplus_test_keep)
+        drop_import(mapper, &p->old[0]);
     p->now = im;
     mapper->stayed = false;
     mapper->tv_empty = false;

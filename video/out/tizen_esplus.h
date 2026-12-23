@@ -87,6 +87,7 @@ void esplus_picture_return(struct esplus *e, struct es_picture *pic, unsigned ge
 // How to ask for a fence and drop it, from any thread.
 void esplus_picture_fences(bool (*done)(void *fence), void (*drop)(void *fence));
 unsigned esplus_picture_generation(void);
+extern int esplus_test_keep;
 int64_t esplus_picture_due(double pts);  // mp_time_ns, 0: not known
 double esplus_time(struct esplus *e);
 // esplus_time() for the render thread: MP_NOPTS_VALUE instead of waiting

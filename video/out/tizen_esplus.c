@@ -654,6 +654,8 @@ static struct {
     int64_t since, last, longest_gap;
     double waited;
     uint64_t last_pts, before_pts; // of the pictures that came last, ms
+    int out;                    // pictures the TV has not got back
+    struct { uint64_t pts; int late, out; } came[6]; // the last ones, the newest first
     // When pictures come, less their time: see esplus_picture_due().
     int64_t clock;
     int clock_num, clock_off;
@@ -697,6 +699,7 @@ static void give_back(void *h, bool all)
         mp_mutex_unlock(&frames.lock);
         int rc = fn.decoded_buffer_destroy(h, pic);
         mp_mutex_lock(&frames.lock);
+        frames.out--;
         frames.bad_return += bad(rc);
         n = 0;
     }
@@ -818,12 +821,19 @@ struct es_picture *esplus_picture_take(struct esplus *e, double pts, double time
     int64_t now = mp_time_ns(), last = frames.last;
     uint64_t last_pts = frames.last_pts, before_pts = frames.before_pts;
     frames.waited += (now - start) / 1e6;
+    // How late each of the last ones came, and how many the TV was without then.
+    char came[200] = "";
+    for (int n = 0; !pic && n < 6; n++) {
+        size_t len = strlen(came);
+        snprintf(came + len, sizeof(came) - len, " %.3f %+d ms %d out,", frames.came[n].pts / 1e3,
+                 frames.came[n].late, frames.came[n].out);
+    }
     mp_mutex_unlock(&frames.lock);
     if (!pic)
         MP_INFO(e, "no TV picture for %.3f: %s %.3f | waited %.0f ms | the TV's last two: "
-                "%.3f and %.3f, %.0f ms ago\n", want / 1e3, next ? "it went on to" : "none after",
+                "%.3f and %.3f, %.0f ms ago | came:%s\n", want / 1e3, next ? "it went on to" : "none after",
                 (next ? next : (int64_t)last_pts) / 1e3, (now - start) / 1e6, before_pts / 1e3,
-                last_pts / 1e3, last ? (now - last) / 1e6 : -1);
+                last_pts / 1e3, last ? (now - last) / 1e6 : -1, came);
     return pic;
 }
 
@@ -892,6 +902,7 @@ static void on_picture(const struct es_picture *pic, void *ctx)
     // No session lock and no call into the player here: this is its streaming thread.
     mp_mutex_lock(&frames.lock);
     if (!frames.h) {
+        frames.out++;
         return_picture((struct es_picture *)pic, NULL);
         mp_mutex_unlock(&frames.lock);
         return;
@@ -912,6 +923,10 @@ static void on_picture(const struct es_picture *pic, void *ctx)
                 i.planes[0].size, i.planes[1].size, i.planes[2].size);
     }
     note_clock(now, pic->pts);
+    memmove(&frames.came[1], &frames.came[0], sizeof(frames.came) - sizeof(frames.came[0]));
+    frames.came[0].pts = pic->pts;
+    frames.came[0].late = (now - (int64_t)pic->pts * 1000000 - frames.clock) / 1000000;
+    frames.came[0].out = ++frames.out;
     if (!frames.since)
         frames.since = now;
     if (frames.last)
@@ -970,6 +985,7 @@ static void ask_for_pictures(struct esplus *e)
     }
     frames.h = e->h;
     frames.num = frames.count = frames.bad_return = frames.still_read = 0;
+    frames.out = 0;
     frames.taken = frames.missed = frames.passed = frames.still_read = 0;
     frames.waited = 0;
     frames.since = frames.last = frames.longest_gap = 0;
