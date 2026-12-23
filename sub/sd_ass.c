@@ -1309,7 +1309,7 @@ static MP_THREAD_VOID worker_main(void *arg)
     mp_ass_configure_fonts(w->renderer, sd->opts->sub_style, sd->global, sd->log);
     int bitmaps = sd->opts->sub_bitmap_max_size;
     ass_set_cache_limits(w->renderer, sd->opts->sub_glyph_limit,
-                         bitmaps > 0 ? MPMAX(bitmaps / 4, 16) : 32);
+                         bitmaps > 0 ? MPMAX(bitmaps / 4, 16) : 16);
 #if HAVE_ASS_RENDER_AHEAD
     ass_set_stateless(w->renderer, 1);
 #endif
