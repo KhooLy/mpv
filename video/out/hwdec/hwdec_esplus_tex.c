@@ -109,7 +109,10 @@ struct import {
     struct ra_tex *tex[2];
 };
 
-#define KEEP 2                  // pictures the GPU may still be reading
+// Pictures the GPU may still be reading, besides the last one: that is drawn
+// over 80 ms after it. One more, and the TV ran out of buffers and left a
+// picture out when a scene got heavy.
+#define KEEP 1
 
 struct priv {
     bool external;              // one external texture instead of two planes

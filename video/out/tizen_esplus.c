@@ -633,8 +633,8 @@ struct tbm_info {
 //
 // Never call into the player from its own streaming thread or with frames.lock
 // held: stopping it waits for that thread, and the app hung (S95C). Pictures to
-// give back are collected and handed over by advance() and teardown(), which
-// both hold the session lock.
+// give back are collected and handed over by who holds the session
+// lock: advance(), teardown() and, if it is free, esplus_picture_return().
 #define MAX_PICTURES 4
 #define MAX_BACK 64
 static struct {
@@ -724,6 +724,13 @@ void esplus_picture_return(struct esplus *e, struct es_picture *pic, unsigned ge
     if (generation == frames.generation)
         return_picture(pic);
     mp_mutex_unlock(&frames.lock);
+    // At once if nobody else is busy with the player: advance() can be late when
+    // the processor is loaded.
+    if (!mp_mutex_trylock(&lock)) {
+        if (e == session && e->h && e->h == atomic_load(&live))
+            give_back(e->h);
+        mp_mutex_unlock(&lock);
+    }
 }
 
 struct es_picture *esplus_picture_take(struct esplus *e, double pts, double timeout)
