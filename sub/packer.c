@@ -41,7 +41,14 @@
 #include "video/mp_image.h"
 #include "video/mp_image_pool.h"
 
+// Finished pictures kept for the next frame that fits.
+#define KEEP_IMGS 8
+// Frames after which an unused one goes.
+#define KEEP_FRAMES 48
+
 struct mp_sub_packer {
+    struct { struct mp_image *img; int64_t used; } kept[KEEP_IMGS];
+    int64_t frames;
     struct sub_bitmap *cached_parts; // only for the array memory
     struct sub_bitmap *cached_subrandr_images;
     struct mp_image_pool *pool;
@@ -228,6 +235,47 @@ static void add_sparse(struct mp_sub_packer *p, struct sub_bitmaps *res,
         add_run(p, res, img, open[o]);
 }
 
+// Up to a quarter more, so that similar frames share pictures.
+static int img_size(int size, int least)
+{
+    int step = least;
+    while (step * 8 <= size)
+        step *= 2;
+    return MP_ALIGN_UP(size, step);
+}
+
+// A picture of at least this size. New ones are cleared by the system page by page,
+// megabytes for each frame, so those nobody uses any more are taken again.
+static struct mp_image *get_img(struct mp_sub_packer *p, int fmt, int w, int h)
+{
+    w = img_size(w, 64);
+    h = img_size(h, 64);
+    p->frames++;
+    int found = -1, room = -1;
+    for (int n = 0; n < KEEP_IMGS; n++) {
+        struct mp_image *img = p->kept[n].img;
+        if (img && mp_image_is_writeable(img)) {
+            if (found < 0 && img->imgfmt == fmt && img->w == w && img->h >= h && img->h <= 2 * h) {
+                found = n;
+            } else if (p->frames - p->kept[n].used > KEEP_FRAMES) {
+                TA_FREEP(&p->kept[n].img);
+            }
+        }
+        if (!p->kept[n].img || (room < 0 && mp_image_is_writeable(p->kept[n].img)))
+            room = n;
+    }
+    if (found < 0) {
+        struct mp_image *img = mp_image_alloc(fmt, w, h);
+        if (!img || room < 0)
+            return img;
+        talloc_free(p->kept[room].img);
+        p->kept[room].img = talloc_steal(p, img);
+        found = room;
+    }
+    p->kept[found].used = p->frames;
+    return mp_image_new_ref(p->kept[found].img);
+}
+
 static bool pack(struct mp_sub_packer *p, struct sub_bitmaps *res, int imgfmt)
 {
     packer_set_size(p->packer, res->num_parts);
@@ -248,10 +296,7 @@ static bool pack(struct mp_sub_packer *p, struct sub_bitmaps *res, int imgfmt)
     // As large as what is in it. The packer keeps the size of the largest frame so
     // far (up to 4096x2048), and frames rendered ahead are kept by the dozen: on a
     // TV that took 168 MB at once for one busy sign, and everything stalled.
-    int img_w = MPMIN(MP_ALIGN_UP(res->packed_w, 256), p->packer->w);
-    int img_h = MPMIN(MP_ALIGN_UP(res->packed_h, 64), p->packer->h);
-    p->cached_img = mp_image_pool_get(p->pool, imgfmt, MPMAX(img_w, res->packed_w),
-                                      MPMAX(img_h, res->packed_h));
+    p->cached_img = get_img(p, imgfmt, res->packed_w, res->packed_h);
     if (!p->cached_img) {
         packer_reset(p->packer);
         return false;

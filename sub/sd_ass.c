@@ -1693,7 +1693,7 @@ static void log_stats(struct sd *sd, double rs)
     if (now - ctx->stat_time > 2000000000LL) {
         if (ctx->stat_time)
             MP_INFO(sd, "subtitle stats: %d on time, %d late, %d held, %d drawn now "
-                    "(slowest %.0f ms) | sync %.1f ms, async %.1f ms, %d threads, scale %.2f, up to %.1f MB ahead | %ld frames made, each %.1f + %.1f ms of processor, %ld new pages\n",
+                    "(slowest %.0f ms) | sync %.1f ms, async %.1f ms, %d threads, scale %.2f, up to %.1f MB ahead | %ld frames made, each %.1f + %.1f ms of processor, %ld new pages a frame\n",
                     ctx->stat_exact, ctx->stat_late, ctx->stat_held, ctx->stat_misses,
                     ctx->stat_sync_max * 1000, ctx->sync_ema * 1000,
                     ctx->async_ema * 1000, ctx->num_workers, rs, ctx->stat_queue_bytes / 1048576.0,
