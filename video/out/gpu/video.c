@@ -4800,6 +4800,8 @@ static void check_gl_features(struct gl_video *p)
         p->dumb_mode = true;
         // Most things don't work, so whitelist all options that still work.
         p->opts = (struct gl_video_opts){
+            .shader_cache = p->opts.shader_cache,
+            .shader_cache_dir = p->opts.shader_cache_dir,
             .scaler = {
                 [SCALER_SCALE] = {
                     {SCALER_BILINEAR, .params = {NAN, NAN}, .functions = scale_filters},
