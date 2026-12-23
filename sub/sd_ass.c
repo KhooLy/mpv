@@ -57,6 +57,8 @@
 // scene meet cold caches and take several times as long as the rest: with 0.27 s
 // they were not done in time, and the drawing thread had to render them itself.
 #define RENDER_AHEAD_SEC 0.7
+// Below this the render scale goes down, if frames take too long.
+#define RENDER_AHEAD_LOW_SEC 0.25
 #define ASYNC_ENABLE_SEC 0.020
 #define LATE_AUTO_SYNC_SEC 0.060
 #define LATE_AUTO_SEC 0.25
@@ -458,7 +460,11 @@ static void adapt_render_scale(struct sd *sd)
         cur++;
     int next = cur;
     double dwell = (now - ctx->scale_changed) / 1e9;
-    if (cost > 0.85 * ctx->step && dwell > 0.7) {
+    // Expensive frames do no harm while enough of them are ready.
+    double ahead = 0;
+    for (int n = 0; n < ctx->num_queue; n++)
+        ahead = MPMAX(ahead, ctx->queue[n].pts - ctx->req_pts);
+    if (cost > 0.85 * ctx->step && dwell > 0.7 && ahead < RENDER_AHEAD_LOW_SEC) {
         if (cur + 1 < MP_ARRAY_SIZE(render_scales) && render_scales[cur + 1] >= floor_scale - 1e-6)
             next = cur + 1;
     } else if (cur > 0 && dwell > 1.5) {
@@ -472,8 +478,8 @@ static void adapt_render_scale(struct sd *sd)
         ctx->scale_changed = now;
         ctx->sync_ema *= r * r;
         ctx->async_ema *= r * r;
-        MP_VERBOSE(sd, "subtitle render scale %.2f (cost %.1f ms, frame %.1f ms)\n",
-                   ctx->render_scale, cost * 1000, ctx->step * 1000);
+        MP_INFO(sd, "subtitle render scale %.2f (cost %.1f ms, frame %.1f ms, %.2f s ahead)\n",
+                ctx->render_scale, cost * 1000, ctx->step * 1000, ahead);
     }
     mp_mutex_unlock(&ctx->mu);
 }
@@ -1170,7 +1176,12 @@ static size_t queue_bytes(struct sd_ass_priv *ctx)
     size_t sum = 0;
     for (int n = 0; n < ctx->num_queue; n++) {
         struct sub_bitmaps *bm = ctx->queue[n].bm;
-        if (bm && bm->packed)
+        bool shared = false;    // the same picture as another frame
+        for (int k = 0; k < n && bm; k++) {
+            struct sub_bitmaps *o = ctx->queue[k].bm;
+            shared |= o && o->packed_id == bm->packed_id;
+        }
+        if (bm && bm->packed && !shared)
             sum += (size_t)abs(bm->packed->stride[0]) * bm->packed->h;
     }
     return sum;
@@ -1569,7 +1580,6 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
     if (!ctx->cfg_valid || ctx->cfg.format != cfg->format ||
         !osd_res_equals(ctx->cfg.dim, cfg->dim) || ctx->cfg.scale != cfg->scale ||
         ctx->cfg.converted != cfg->converted ||
-        ctx->cfg.render_scale != cfg->render_scale ||
         ctx->cfg.storage_w != cfg->storage_w || ctx->cfg.storage_h != cfg->storage_h ||
         ctx->cfg.split != cfg->split || ctx->cfg.nv_on != cfg->nv_on ||
         ctx->cfg.nv_gen != cfg->nv_gen || ctx->cfg.nv_events != cfg->nv_events)
@@ -1580,6 +1590,11 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
         ctx->cfg_valid = true;
         ctx->epoch++;
         queue_clear(ctx);
+    } else {
+        // Finished frames are in display pixels already: only new ones change.
+        // Dropping them here made the drawing thread render the heaviest
+        // frames itself.
+        ctx->cfg.render_scale = cfg->render_scale;
     }
     ctx->req_pts = pts;
     ctx->req_time = now;
@@ -1747,17 +1762,23 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
         ctx->applied_scale != rs)
     {
         struct mp_osd_res sdim = scale_dim(dim, rs);
-        async_pause(sd);
+        // Only the scale: that touches this thread's renderer, not the track.
+        bool only_scale = ctx->ass_configured && osd_res_equals(old_osd, ctx->osd) &&
+                          !converted && !nv_on;
+        if (!only_scale)
+            async_pause(sd);
         configure_ass(sd, &sdim, converted, track, renderer, 1);
 #ifdef ASS_NV_SPLIT
         if (renderer_b)
             configure_ass(sd, &sdim, converted, track, renderer_b,
                           1.0 / NV_SPLIT_K);
 #endif
-        async_resume(sd);
+        if (!only_scale) {
+            async_resume(sd);
+            ctx->nv_gen++;
+        }
         ctx->ass_configured = true;
         ctx->applied_scale = rs;
-        ctx->nv_gen++;
     }
     ass_set_pixel_aspect(renderer, scale);
     int storage_w = 0, storage_h = 0;
