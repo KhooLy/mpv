@@ -3567,7 +3567,7 @@ static void pass_draw_sub_layer(struct gl_video *p, int frame_flags)
 {
     int w = p->sub_tex->params.w, h = p->sub_tex->params.h;
     int test = gpu_test(p);
-    esplus_test_keep = test == 4;
+    esplus_test_drop_late = test == 4;
     if (test == 4)
         test = 0;
     int64_t t0 = gpu_test_done(p);

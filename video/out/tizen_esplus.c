@@ -1,6 +1,4 @@
 #include <dlfcn.h>
-#include <stdio.h>
-#include <sys/mman.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -652,7 +650,7 @@ static struct {
     int num_back, still_read;
     bool (*fence_done)(void *fence);
     void (*fence_drop)(void *fence);
-    int count, taken, missed, passed, bad_return;
+    int count, taken, missed, passed, bad_return, latest;
     int64_t since, last, longest_gap;
     double waited;
     uint64_t last_pts, before_pts; // of the pictures that came last, ms
@@ -732,43 +730,6 @@ static MP_THREAD_VOID return_thread(void *arg)
     MP_THREAD_RETURN();
 }
 
-// Test: how long an ordinary thread of this process waits for a core, and for the
-// memory map, which every mmap() and new page of any thread needs. The TV's decoder
-// runs in this process too.
-static MP_THREAD_VOID probe_thread(void *arg)
-{
-    mp_thread_set_name("esplus-probe");
-    int64_t since = mp_time_ns(), core_max = 0, map_max = 0;
-    int core_n = 0, map_n = 0;
-    for (;;) {
-        int64_t t0 = mp_time_ns();
-        mp_sleep_ns(MP_TIME_MS_TO_NS(3));
-        int64_t t1 = mp_time_ns();
-        void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (m != MAP_FAILED) {
-            *(volatile char *)m = 1;
-            munmap(m, 4096);
-        }
-        int64_t t2 = mp_time_ns();
-        int64_t core = t1 - t0 - MP_TIME_MS_TO_NS(3), map = t2 - t1;
-        core_max = MPMAX(core_max, core);
-        map_max = MPMAX(map_max, map);
-        core_n += core > MP_TIME_MS_TO_NS(4);
-        map_n += map > MP_TIME_MS_TO_NS(4);
-        if (core > MP_TIME_MS_TO_NS(12) || map > MP_TIME_MS_TO_NS(12)) {
-            fprintf(stderr, "probe: waited %.0f ms for a core, %.0f ms for memory\n",
-                    core / 1e6, map / 1e6);
-        }
-        if (t2 - since > MP_TIME_S_TO_NS(5)) {
-            fprintf(stderr, "probe 5s: core max %.1f ms, %d over 4 | memory max %.1f ms, %d over 4\n",
-                    core_max / 1e6, core_n, map_max / 1e6, map_n);
-            since = t2;
-            core_max = map_max = core_n = map_n = 0;
-        }
-    }
-    MP_THREAD_RETURN();
-}
-
 static struct es_picture *pop_picture(void)
 {
     if (!frames.num)
@@ -830,8 +791,11 @@ void esplus_picture_return(struct esplus *e, struct es_picture *pic, unsigned ge
     mp_mutex_unlock(&frames.lock);
 }
 
+static void keep_late_pictures(struct esplus *e);
+
 struct es_picture *esplus_picture_take(struct esplus *e, double pts, double timeout)
 {
+    keep_late_pictures(e);
     struct es_picture *pic = NULL;
     int64_t start = mp_time_ns(), until = start + (int64_t)(timeout * 1e9);
     int64_t want = llrint(pts * 1000);
@@ -966,6 +930,7 @@ static void on_picture(const struct es_picture *pic, void *ctx)
     frames.came[0].pts = pic->pts;
     frames.came[0].late = (now - (int64_t)pic->pts * 1000000 - frames.clock) / 1000000;
     frames.came[0].out = ++frames.out;
+    frames.latest = MPMAX(frames.latest, frames.came[0].late);
     if (!frames.since)
         frames.since = now;
     if (frames.last)
@@ -982,13 +947,13 @@ static void on_picture(const struct es_picture *pic, void *ctx)
         frames.queue[frames.num++] = (struct es_picture *)pic;
     mp_cond_broadcast(&frames.wake);
     if (now - frames.since > MP_TIME_S_TO_NS(10)) {
-        MP_INFO(e, "TV pictures 10s: %d came (longest gap %.0f ms), %d drawn, %d not "
+        MP_INFO(e, "TV pictures 10s: %d came (longest gap %.0f ms, up to %d ms late), %d drawn, %d not "
                 "there in time, %d passed over, %d refused back, %d still read by the GPU | waited %.1f ms per "
-                "frame\n", frames.count, frames.longest_gap / 1e6, frames.taken,
+                "frame\n", frames.count, frames.longest_gap / 1e6, frames.latest, frames.taken,
                 frames.missed, frames.passed, frames.bad_return, frames.still_read,
                 frames.waited / MPMAX(frames.taken + frames.missed, 1));
         frames.since = 0;
-        frames.longest_gap = 0;
+        frames.longest_gap = frames.latest = 0;
         frames.count = 4;       // past the first ones, which are described
         frames.taken = frames.missed = frames.passed = frames.still_read = 0;
         frames.waited = 0;
@@ -1011,8 +976,99 @@ bool esplus_pictures_playing(void)
     return r;
 }
 
+// The player throws away each picture that its sink gets after the picture's time, be
+// it by a fraction of a millisecond (max-lateness 0, set in CreateVideoSink_ of
+// libtrackrenderer.so), and then shows one a second until it has caught up. That suits a
+// sink that shows them. We ask for them PICTURES_AHEAD_MS early and show them
+// ourselves, so a late one is still in time. The player has no call for this, and
+// makes the sink itself: learn of it from GStreamer when it joins the pipeline.
+static struct {
+    union { void *p; } sink;    // GWeakRef
+    bool ready;
+    int now;                    // 0: not set yet, 1: keeps late ones, 2: the player's own rule
+    void *(*weak_get)(void *ref);
+    void (*weak_set)(void *ref, void *object);
+    void (*unref)(void *object);
+    void *(*value_object)(const void *value);
+    const char *(*type_name)(void *instance);
+    void (*set_lateness)(void *sink, int64_t ns);
+    int64_t (*get_lateness)(void *sink);
+} late;
+
+int esplus_test_drop_late; // test: 1 leaves the player's own rule
+
+// "element-added" of any GstBin in the process: the bin, then the element.
+static int on_element_added(void *hint, unsigned num, const void *values, void *ud)
+{
+    // A GValue is a type (a long) and 16 bytes, aligned to 8.
+    const char *value = (const char *)values + 24;
+    void *element = num > 1 ? late.value_object(value) : NULL;
+    const char *name = element ? late.type_name(element) : NULL;
+    // The audio has other sinks; the player uses this one only for pictures it gives away.
+    if (name && !strcmp(name, "GstFakeSink")) {
+        late.weak_set(&late.sink, element);
+        late.now = 0;
+    }
+    return 1; // stay
+}
+
+static void find_sink(struct esplus *e)
+{
+    if (late.ready)
+        return;
+    void *gobject = dlopen("libgobject-2.0.so.0", RTLD_NOW);
+    void *gst = dlopen("libgstreamer-1.0.so.0", RTLD_NOW);
+    void *base = dlopen("libgstbase-1.0.so.0", RTLD_NOW);
+    if (!gobject || !gst || !base)
+        return;
+    unsigned long (*bin_type)(void) = (unsigned long (*)(void))dlsym(gst, "gst_bin_get_type");
+    unsigned (*lookup)(const char *, unsigned long) =
+        (unsigned (*)(const char *, unsigned long))dlsym(gobject, "g_signal_lookup");
+    void *(*class_ref)(unsigned long) = (void *(*)(unsigned long))dlsym(gobject, "g_type_class_ref");
+    unsigned long (*add_hook)(unsigned, unsigned, void *, void *, void *) =
+        (unsigned long (*)(unsigned, unsigned, void *, void *, void *))
+            dlsym(gobject, "g_signal_add_emission_hook");
+    void (*weak_init)(void *, void *) = (void (*)(void *, void *))dlsym(gobject, "g_weak_ref_init");
+    *(void **)&late.weak_get = dlsym(gobject, "g_weak_ref_get");
+    *(void **)&late.weak_set = dlsym(gobject, "g_weak_ref_set");
+    *(void **)&late.unref = dlsym(gobject, "g_object_unref");
+    *(void **)&late.value_object = dlsym(gobject, "g_value_get_object");
+    *(void **)&late.type_name = dlsym(gobject, "g_type_name_from_instance");
+    *(void **)&late.set_lateness = dlsym(base, "gst_base_sink_set_max_lateness");
+    *(void **)&late.get_lateness = dlsym(base, "gst_base_sink_get_max_lateness");
+    if (!bin_type || !lookup || !class_ref || !add_hook || !weak_init || !late.weak_get ||
+        !late.weak_set || !late.unref || !late.value_object || !late.type_name ||
+        !late.set_lateness || !late.get_lateness || sizeof(void *) != 4)
+        return;
+    weak_init(&late.sink, NULL);
+    class_ref(bin_type()); // the signal exists once the class does
+    unsigned id = lookup("element-added", bin_type());
+    late.ready = id && add_hook(id, 0, (void *)on_element_added, NULL, NULL);
+    MP_INFO(e, "late pictures: %s\n", late.ready ? "looking for the player's sink"
+                                                 : "GStreamer does not tell of new elements");
+}
+
+// On the renderer's thread, for each picture.
+static void keep_late_pictures(struct esplus *e)
+{
+    int want = esplus_test_drop_late ? 2 : 1;
+    if (!late.ready || late.now == want)
+        return;
+    void *sink = late.weak_get(&late.sink);
+    if (!sink)
+        return;
+    int64_t was = late.get_lateness(sink);
+    late.set_lateness(sink, want == 1 ? -1 : 0);
+    MP_INFO(e, "late pictures: %s (max-lateness %lld -> %lld)\n",
+            want == 1 ? "kept" : "thrown away by the TV", (long long)was,
+            (long long)late.get_lateness(sink));
+    late.unref(sink);
+    late.now = want;
+}
+
 static void ask_for_pictures(struct esplus *e)
 {
+    find_sink(e);
     mp_mutex_lock(&frames.lock);
     if (!frames.ready) {
         mp_cond_init(&frames.wake);
@@ -1021,15 +1077,13 @@ static void ask_for_pictures(struct esplus *e)
         mp_thread thread;
         if (!mp_thread_create(&thread, return_thread, NULL))
             mp_thread_detach(thread);
-        if (!mp_thread_create(&thread, probe_thread, NULL))
-            mp_thread_detach(thread);
     }
     frames.h = e->h;
     frames.num = frames.count = frames.bad_return = frames.still_read = 0;
     frames.out = 0;
     frames.taken = frames.missed = frames.passed = frames.still_read = 0;
     frames.waited = 0;
-    frames.since = frames.last = frames.longest_gap = 0;
+    frames.since = frames.last = frames.longest_gap = frames.latest = 0;
     mp_mutex_unlock(&frames.lock);
     int cb = fn.set_media_packet_video_decoded_cb(e->h, on_picture, e);
     // The player reserves an output of the TV even though it shows nothing there.
