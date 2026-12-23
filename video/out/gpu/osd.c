@@ -81,6 +81,54 @@ struct mpgl_osd {
     void *scratch;
 };
 
+static bool make_slot(struct mpgl_osd *ctx, struct mpgl_osd_part *osd,
+                      struct ra_tex **slot)
+{
+    struct ra_tex_params params = {
+        .dimensions = 2,
+        .w = osd->w,
+        .h = osd->h,
+        .d = 1,
+        .format = ctx->fmt_table[osd->format],
+        .render_src = true,
+        .src_linear = true,
+        .host_mutable = true,
+    };
+    *slot = ra_tex_create(ctx->ra, &params);
+    return *slot;
+}
+
+// Subtitles start small and grow in the middle of playback, and pictures drawn
+// around that took up to 0.1 s on a TV. So their textures are made in a size that
+// is enough for 1080p before the first picture, and filled once so that the driver
+// has their memory.
+static void make_sub_textures(struct mpgl_osd *ctx)
+{
+    struct mpgl_osd_part *osd = ctx->parts[OSDTYPE_SUB];
+    enum { SIZE = 2048 };
+    if (!ctx->fmt_table[SUBBITMAP_LIBASS] || ctx->ra->max_texture_wh < SIZE)
+        return;
+    int64_t start = mp_time_ns();
+    osd->format = SUBBITMAP_LIBASS;
+    osd->w = osd->h = SIZE;
+    void *empty = talloc_zero_size(NULL, SIZE * SIZE);
+    int made = 0;
+    for (int i = 0; i < MP_ARRAY_SIZE(osd->ring); i++) {
+        struct ra_tex_upload_params params = {
+            .src = empty,
+            .invalidate = true,
+            .stride = SIZE,
+        };
+        if (!make_slot(ctx, osd, &osd->ring[i]))
+            break;
+        params.tex = osd->ring[i];
+        made += ctx->ra->fns->tex_upload(ctx->ra, &params);
+    }
+    talloc_free(empty);
+    MP_INFO(ctx, "subtitle textures: %d of %dx%d made in %.1f ms\n", made, SIZE, SIZE,
+            (mp_time_ns() - start) / 1e6);
+}
+
 struct mpgl_osd *mpgl_osd_init(struct ra *ra, struct mp_log *log,
                                struct osd_state *osd)
 {
@@ -100,6 +148,8 @@ struct mpgl_osd *mpgl_osd_init(struct ra *ra, struct mp_log *log,
 
     for (int n = 0; n < SUBBITMAP_COUNT; n++)
         ctx->formats[n] = !!ctx->fmt_table[n];
+
+    make_sub_textures(ctx);
 
     return ctx;
 }
@@ -140,7 +190,7 @@ static bool upload_osd(struct mpgl_osd *ctx, struct mpgl_osd_part *osd,
     const struct ra_format *fmt = ctx->fmt_table[imgs->format];
     mp_assert(fmt);
 
-    if (!osd->texture || req_w > osd->w || req_h > osd->h ||
+    if (!osd->w || req_w > osd->w || req_h > osd->h ||
         osd->format != imgs->format)
     {
         for (int i = 0; i < MP_ARRAY_SIZE(osd->ring); i++)
@@ -151,7 +201,7 @@ static bool upload_osd(struct mpgl_osd *ctx, struct mpgl_osd_part *osd,
         osd->w = MPMAX(32, req_w);
         osd->h = MPMAX(32, req_h);
 
-        MP_VERBOSE(ctx, "Reallocating OSD texture to %dx%d.\n", osd->w, osd->h);
+        MP_INFO(ctx, "Reallocating OSD texture to %dx%d.\n", osd->w, osd->h);
 
         if (osd->w > ra->max_texture_wh || osd->h > ra->max_texture_wh) {
             MP_ERR(ctx, "OSD bitmaps do not fit on a surface with the maximum "
@@ -164,21 +214,8 @@ static bool upload_osd(struct mpgl_osd *ctx, struct mpgl_osd_part *osd,
     struct ra_tex **slot = &osd->ring[osd->next];
     osd->next = (osd->next + 1) % MP_ARRAY_SIZE(osd->ring);
     osd->texture = NULL;
-    if (!*slot) {
-        struct ra_tex_params params = {
-            .dimensions = 2,
-            .w = osd->w,
-            .h = osd->h,
-            .d = 1,
-            .format = fmt,
-            .render_src = true,
-            .src_linear = true,
-            .host_mutable = true,
-        };
-        *slot = ra_tex_create(ra, &params);
-        if (!*slot)
-            goto done;
-    }
+    if (!*slot && !make_slot(ctx, osd, slot))
+        goto done;
 
     struct ra_tex_upload_params params = {
         .tex = *slot,

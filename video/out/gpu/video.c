@@ -277,6 +277,7 @@ struct gl_video {
         int direct, via_rgb;    // pictures since the last report
         int subs, redrawn;      // with subtitles, and how often they changed
         double area;            // sum of their share of the picture
+        int64_t image, sub;     // time this picture took so far, in ns
     } yuv;
 
     // temporary during rendering
@@ -3621,11 +3622,16 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
     p->use_linear = false;
 
     // try uploading the frame
+    int64_t start = mp_time_ns();
     if (!pass_upload_image(p, mpi, id))
         return false;
+    p->yuv.image = mp_time_ns() - start;
 
-    if (p->yuv_layer)
+    p->yuv.sub = 0;
+    if (p->yuv_layer) {
         pass_draw_sub_layer(p, flags);
+        p->yuv.sub = mp_time_ns() - start - p->yuv.image;
+    }
 
     if (p->image_params.rotate % 180 == 90)
         MPSWAP(int, p->texture_w, p->texture_h);
@@ -4238,6 +4244,7 @@ done:
 bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
                          const struct ra_fbo *fbo, int flags)
 {
+    int64_t start = mp_time_ns();
     gl_video_update_options(p);
 
     int w = fbo->tex->params.w, h = fbo->tex->params.h;
@@ -4275,6 +4282,11 @@ bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
     }
 
     int64_t now = mp_time_ns();
+    if (now - start > MP_TIME_MS_TO_NS(40)) {
+        MP_INFO(p, "slow picture: %.0f ms | image %.0f, subtitles %.0f, the rest %.0f\n",
+                (now - start) / 1e6, p->yuv.image / 1e6, p->yuv.sub / 1e6,
+                (now - start - p->yuv.image - p->yuv.sub) / 1e6);
+    }
     if (!p->yuv.since)
         p->yuv.since = now;
     if (now - p->yuv.since > MP_TIME_S_TO_NS(10)) {
