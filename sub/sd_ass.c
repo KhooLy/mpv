@@ -57,9 +57,6 @@
 // scene meet cold caches and take several times as long as the rest: with 0.27 s
 // they were not done in time, and the drawing thread had to render them itself.
 #define RENDER_AHEAD_SEC 0.7
-// But only as far as before once the finished ones take this much memory: a TV
-// has little of it.
-#define RENDER_AHEAD_BYTES (24 << 20)
 #define ASYNC_ENABLE_SEC 0.020
 #define LATE_AUTO_SYNC_SEC 0.060
 #define LATE_AUTO_SEC 0.25
@@ -1308,11 +1305,8 @@ static MP_THREAD_VOID worker_main(void *arg)
         double r = ctx->async_ema > 0 ? ctx->async_ema : ctx->sync_ema;
         double base = ctx->req_pts + MPMIN((now - ctx->req_time) / 1e9, 0.5);
         double lo = base + r;
-        double hi = lo + MAX_WORKERS * ctx->step + 0.1;
-        size_t bytes = queue_bytes(ctx);
-        ctx->stat_queue_bytes = MPMAX(ctx->stat_queue_bytes, bytes);
-        if (bytes < RENDER_AHEAD_BYTES)
-            hi = MPMAX(hi, lo + RENDER_AHEAD_SEC);
+        double hi = lo + MPMAX(MAX_WORKERS * ctx->step + 0.1, RENDER_AHEAD_SEC);
+        ctx->stat_queue_bytes = MPMAX(ctx->stat_queue_bytes, queue_bytes(ctx));
         if (ctx->sched < lo - ctx->step || ctx->sched > hi + 1.0)
             ctx->sched = lo;
         if (ctx->sched > hi) {

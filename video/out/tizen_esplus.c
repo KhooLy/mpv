@@ -634,12 +634,13 @@ struct tbm_info {
 // Never call into the player from its own streaming thread or with frames.lock
 // held: stopping it waits for that thread, and the app hung (S95C). Pictures to
 // give back are collected and handed over by who holds the session
-// lock: advance(), teardown() and, if it is free, esplus_picture_return().
+// lock: advance(), teardown() and return_thread().
 #define MAX_PICTURES 4
 #define MAX_BACK 64
 static struct {
     mp_static_mutex lock;
     mp_cond wake;
+    mp_cond back_wake;
     bool ready;
     void *h;                    // player they belong to, NULL: none
     unsigned generation;        // changes with the player
@@ -658,8 +659,11 @@ static struct {
 // Give a picture back soon; frames.lock is held.
 static void return_picture(struct es_picture *pic)
 {
-    if (pic && frames.num_back < MAX_BACK)
+    if (pic && frames.num_back < MAX_BACK) {
         frames.back[frames.num_back++] = pic;
+        if (frames.ready)
+            mp_cond_signal(&frames.back_wake);
+    }
 }
 
 // Hand the collected ones to the player. The session lock is held.
@@ -674,6 +678,25 @@ static void give_back(void *h)
         frames.bad_return += bad(rc);
     }
     mp_mutex_unlock(&frames.lock);
+}
+
+// Gives them back at once: the decoder leaves pictures out when it runs out of
+// buffers, and advance() can be late. On a thread of its own, since the player
+// took over 100 ms for it once, which made the drawing thread late.
+static MP_THREAD_VOID return_thread(void *arg)
+{
+    mp_thread_set_name("esplus-back");
+    for (;;) {
+        mp_mutex_lock(&frames.lock);
+        while (!frames.h || !frames.num_back)
+            mp_cond_wait(&frames.back_wake, &frames.lock);
+        mp_mutex_unlock(&frames.lock);
+        mp_mutex_lock(&lock);
+        if (session && session->h)
+            give_back(session->h);
+        mp_mutex_unlock(&lock);
+    }
+    MP_THREAD_RETURN();
 }
 
 static struct es_picture *pop_picture(void)
@@ -724,13 +747,6 @@ void esplus_picture_return(struct esplus *e, struct es_picture *pic, unsigned ge
     if (generation == frames.generation)
         return_picture(pic);
     mp_mutex_unlock(&frames.lock);
-    // At once if nobody else is busy with the player: advance() can be late when
-    // the processor is loaded.
-    if (!mp_mutex_trylock(&lock)) {
-        if (e == session && e->h && e->h == atomic_load(&live))
-            give_back(e->h);
-        mp_mutex_unlock(&lock);
-    }
 }
 
 struct es_picture *esplus_picture_take(struct esplus *e, double pts, double timeout)
@@ -895,7 +911,11 @@ static void ask_for_pictures(struct esplus *e)
     mp_mutex_lock(&frames.lock);
     if (!frames.ready) {
         mp_cond_init(&frames.wake);
+        mp_cond_init(&frames.back_wake);
         frames.ready = true;
+        mp_thread thread;
+        if (!mp_thread_create(&thread, return_thread, NULL))
+            mp_thread_detach(thread);
     }
     frames.h = e->h;
     frames.num = frames.count = frames.bad_return = 0;
