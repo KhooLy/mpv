@@ -62,7 +62,7 @@
 #define LATE_AUTO_SEC 0.25
 #define MAX_PENDING 4096
 #define PENDING_URGENT_MS 100
-#define PENDING_DUE_MS 600
+#define PENDING_DUE_MS 900
 
 struct render_entry {
     double pts;
