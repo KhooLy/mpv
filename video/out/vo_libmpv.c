@@ -7,8 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <libavutil/macros.h>
-
 #include "mpv_talloc.h"
 #include "common/common.h"
 #include "misc/bstr.h"
@@ -29,7 +27,6 @@
 
 #include "config.h"
 #include "libmpv.h"
-#include "mpv/render_gl.h"
 #if HAVE_TIZEN_ESPLUS
 #include "tizen_esplus.h"
 #endif
@@ -97,7 +94,6 @@ struct mpv_render_context {
     int64_t expected_flip_count;    // next vsync event for next_frame
     bool redrawing;                 // next_frame was a redraw request
     int64_t flip_count;
-    bool yuv_target;                // the last target was a YUV picture (Fluxa)
     struct vo_frame *cur_frame;
     struct mp_image_params img_params;
     int vp_w, vp_h;
@@ -368,9 +364,6 @@ int mpv_render_context_render(mpv_render_context *ctx, mpv_render_param *params)
     int do_render =
         !GET_MPV_RENDER_PARAM(params, MPV_RENDER_PARAM_SKIP_RENDERING, int, 0);
 
-    mpv_opengl_fbo *fbo = get_mpv_render_param(params, MPV_RENDER_PARAM_OPENGL_FBO, NULL);
-    ctx->yuv_target = fbo && fbo->internal_format == MKTAG('N', 'V', '1', '2');
-
     if (do_render) {
         int vp_w, vp_h;
         int err = ctx->renderer->fns->get_target_size(ctx->renderer, params,
@@ -571,11 +564,6 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     }
     ctx->expected_flip_count = ctx->flip_count + 1;
     ctx->redrawing = frame->redraw || !frame->current;
-#if HAVE_TIZEN_ESPLUS
-    // Fluxa hands these to the TV's picture chip at their time.
-    vo->caller_times = ctx->yuv_target && frame->current &&
-                       frame->current->imgfmt == IMGFMT_ESPLUS;
-#endif
     mp_mutex_unlock(&ctx->lock);
 
     update(ctx);
