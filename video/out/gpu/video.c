@@ -3745,6 +3745,8 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
 // all of such a target, so nothing in it is drawn twice or has to be cleared.
 // The subtitles (p->yuv_layer) come on top, in RGB, as blending would do it.
 // Last the colour table: the TV leaves its colour space setting to its main plane.
+// video-output-levels=full: 0-255 instead, for a plane whose engine leaves video
+// levels as they are, which makes black grey.
 static void pass_yuv_target(struct gl_video *p, const struct ra_fbo *fbo,
                             const struct mp_rect *rc)
 {
@@ -3787,9 +3789,15 @@ static void pass_yuv_target(struct gl_video *p, const struct ra_fbo *fbo,
     GLSL(highp float luma = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));)
     GLSL(highp float grain = fract(52.9829189 * fract(dot(gl_FragCoord.xy,
          vec2(0.06711056, 0.00583715)))) - 0.5;)
-    GLSL(color = vec4(16.0 + 219.0 * luma + grain,
-                      128.0 + 224.0 * (color.b - luma) / 1.8556,
-                      128.0 + 224.0 * (color.r - luma) / 1.5748, 255.0) / 255.0;)
+    struct mp_csp_params csp = MP_CSP_PARAMS_DEFAULTS;
+    mp_csp_equalizer_state_get(p->video_eq, &csp);
+    bool full = csp.levels_out == PL_COLOR_LEVELS_FULL;
+    // Uniforms, so that a change needs no new program.
+    gl_sc_uniform_f(p->sc, "y_from", full ? 0.0 : 16.0);
+    gl_sc_uniform_vec2(p->sc, "yc_range", full ? (float[2]){255.0, 255.0} : (float[2]){219.0, 224.0});
+    GLSL(color = vec4(y_from + yc_range.x * luma + grain,
+                      128.0 + yc_range.y * (color.b - luma) / 1.8556,
+                      128.0 + yc_range.y * (color.r - luma) / 1.5748, 255.0) / 255.0;)
     gl_sc_yuv_target(p->sc);
 }
 
