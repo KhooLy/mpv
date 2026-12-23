@@ -1300,7 +1300,10 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
     // The TV's pictures: every jump gets a new player, so there is no need to
     // wait for the old one. Feeding it on meant that a second jump during the
     // set-up left the next player without a keyframe, and it never got ready.
-    if (e->seek_pending && (e->prepared || (esplus_pictures() && e->preparing))) {
+    // Not for sound alone (Hi10P): it can start seconds before the target, and a new
+    // player told to start at the target waited for ever for more of it.
+    bool new_player = esplus_pictures() && e->configured[ESPLUS_VIDEO];
+    if (e->seek_pending && (e->prepared || (new_player && e->preparing))) {
         if (e->seek_target == MP_NOPTS_VALUE)
             e->seek_target = pts == MP_NOPTS_VALUE ? 0 : pts;
         uint64_t ms = llrint(MPMAX(0, e->seek_target) * 1e3);
@@ -1314,7 +1317,7 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
         int64_t now = mp_time_ns();
         atomic_store(&e->seek_at, now);
         e->seeks++;
-        if (esplus_pictures() && e->configured[ESPLUS_VIDEO] && !e->video_flushed) {
+        if (new_player && !e->video_flushed) {
             // Only the sound was reset (another track): the new player would get
             // video from mid-stream. A real jump to the same place starts both.
             MP_INFO(e, "only the sound starts over: jumping to %.3f\n", ms / 1e3);
@@ -1323,7 +1326,7 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
             res = ESPLUS_AGAIN;
             goto done;
         }
-        if (esplus_pictures()) {
+        if (new_player) {
             // After esplusplayer_seek the TV takes packets but hands over no
             // picture any more (found in nuvioNL, same here). A new player
             // set up from the first packets after the jump does.
