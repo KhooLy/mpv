@@ -850,11 +850,15 @@ static void ask_for_pictures(struct esplus *e)
     // The player reserves an output of the TV even though it shows nothing there.
     // 3: the main decoder with the second output. The main one is then free for
     // an app that shows the pictures on it; taking it would stop this player.
+    // MPV_ESPLUS_VIDEO_RESOURCE overrides it: 0, the main output, leaves the
+    // second one to an app that shows its own pictures there.
+    const char *env = getenv("MPV_ESPLUS_VIDEO_RESOURCE");
+    unsigned resource = env && env[0] >= '0' && env[0] <= '3' && !env[1] ? env[0] - '0' : 3;
     int out = fn.set_alternative_video_resource ?
-              fn.set_alternative_video_resource(e->h, 3) : -1;
+              fn.set_alternative_video_resource(e->h, resource) : -1;
     int rc = fn.set_video_frame_buffer_type(e->h, 2);
     MP_INFO(e, "TV pictures for the app: buffers by reference -> %d, callback -> %d, "
-            "second output -> %d\n", rc, cb, out);
+            "output %u -> %d\n", rc, cb, resource, out);
 }
 
 static bool ensure_open(struct esplus *e)
