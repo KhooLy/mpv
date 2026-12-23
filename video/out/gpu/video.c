@@ -3644,16 +3644,28 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
 
     // try uploading the frame
     int64_t start = mp_time_ns();
+
+    // The TV's picture comes about 20 ms from now: time for its subtitles.
+    bool early = p->yuv_layer && p->hwdec_mapper && p->hwdec_mapper->tv_pictures &&
+                 id != p->image.id && mpi->pts != MP_NOPTS_VALUE;
+    p->yuv.sub = 0;
+    if (early) {
+        p->osd_pts = mpi->pts;
+        pass_draw_sub_layer(p, flags);
+        p->yuv.sub = mp_time_ns() - start;
+        start += p->yuv.sub;
+    }
+
     if (!pass_upload_image(p, mpi, id))
         return false;
     p->yuv.image = mp_time_ns() - start;
-    if (p->yuv_target && tv_picture_gone(p)) {
+    // Without a new one the last stays on the screen, with its own subtitles.
+    if (p->yuv_target && (tv_picture_gone(p) || (early && p->hwdec_mapper->stayed))) {
         p->yuv_kept = true;
         return false;
     }
 
-    p->yuv.sub = 0;
-    if (p->yuv_layer) {
+    if (p->yuv_layer && !early) {
         pass_draw_sub_layer(p, flags);
         p->yuv.sub = mp_time_ns() - start - p->yuv.image;
     }
