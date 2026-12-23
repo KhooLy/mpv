@@ -151,6 +151,11 @@ static int set_parameter(struct render_backend *ctx, mpv_render_param param)
         return gl_video_set_color_table(p->renderer, t->size, t->scale, t->texels)
                    ? 0 : MPV_ERROR_UNSUPPORTED;
     }
+    case MPV_RENDER_PARAM_FLUXA_YUV_LEVELS: {
+        float *levels = param.data;
+        gl_video_set_yuv_levels(p->renderer, levels[0], levels[1]);
+        return 0;
+    }
     default:
         return MPV_ERROR_NOT_IMPLEMENTED;
     }

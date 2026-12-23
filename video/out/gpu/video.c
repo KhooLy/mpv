@@ -276,6 +276,7 @@ struct gl_video {
     struct ra_tex *color_table; // what to add to the colours in a YUV target
     int color_table_size;
     float color_table_scale;
+    float yuv_black, yuv_white; // the levels in a YUV target; white 0: 16 and 235
     struct {
         int64_t since;
         int direct, via_rgb;    // pictures since the last report
@@ -415,8 +416,6 @@ static const struct m_opt_choice_alternatives filter_windows[] = {
 };
 
 static const struct gl_video_opts gl_video_opts_def = {
-    .yuv_target_black = 16,
-    .yuv_target_white = 235,
     .dither_algo = DITHER_FRUIT,
     .dither_size = 6,
     .temporal_dither_period = 1,
@@ -498,8 +497,6 @@ const struct m_sub_options gl_video_conf = {
             {"auto", 0}, {"yes", 1}, {"no", -1})},
         {"gamma-factor", OPT_FLOAT(gamma), M_RANGE(0.1, 2.0)},
         // The 8-bit levels of black and white in a YUV target (pass_yuv_target()).
-        {"yuv-target-black", OPT_FLOAT(yuv_target_black), M_RANGE(0, 128)},
-        {"yuv-target-white", OPT_FLOAT(yuv_target_white), M_RANGE(129, 255)},
         {"gamma-auto", OPT_BOOL(gamma_auto),
             .deprecation_message = "replacement: gamma-auto.lua"},
         {"target-prim", OPT_CHOICE_C(target_prim, pl_csp_prim_names)},
@@ -3750,8 +3747,8 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
 // all of such a target, so nothing in it is drawn twice or has to be cleared.
 // The subtitles (p->yuv_layer) come on top, in RGB, as blending would do it.
 // Last the colour table: the TV leaves its colour space setting to its main plane.
-// yuv-target-black and -white: for a plane whose engine stretches the levels but
-// does not take black off, which makes black grey.
+// The levels, see gl_video_set_yuv_levels(): some planes stretch them without
+// taking black off, which makes black grey.
 static void pass_yuv_target(struct gl_video *p, const struct ra_fbo *fbo,
                             const struct mp_rect *rc)
 {
@@ -3794,7 +3791,8 @@ static void pass_yuv_target(struct gl_video *p, const struct ra_fbo *fbo,
     GLSL(highp float luma = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));)
     GLSL(highp float grain = fract(52.9829189 * fract(dot(gl_FragCoord.xy,
          vec2(0.06711056, 0.00583715)))) - 0.5;)
-    float black = p->opts.yuv_target_black, range = p->opts.yuv_target_white - black;
+    float black = p->yuv_white ? p->yuv_black : 16;
+    float range = (p->yuv_white ? p->yuv_white : 235) - black;
     // Uniforms, so that a change needs no new program.
     gl_sc_uniform_f(p->sc, "y_from", black);
     gl_sc_uniform_vec2(p->sc, "yc_range", (float[2]){range, range * 224.0 / 219.0});
@@ -4296,6 +4294,12 @@ done:
 }
 
 // size 0: none. Has to be called where pictures are drawn.
+void gl_video_set_yuv_levels(struct gl_video *p, float black, float white)
+{
+    p->yuv_black = black;
+    p->yuv_white = white;
+}
+
 bool gl_video_set_color_table(struct gl_video *p, int size, float scale,
                               const uint32_t *texels)
 {
@@ -4904,8 +4908,6 @@ static void check_gl_features(struct gl_video *p)
         p->dumb_mode = true;
         // Most things don't work, so whitelist all options that still work.
         p->opts = (struct gl_video_opts){
-            .yuv_target_black = p->opts.yuv_target_black,
-            .yuv_target_white = p->opts.yuv_target_white,
             .shader_cache = p->opts.shader_cache,
             .shader_cache_dir = p->opts.shader_cache_dir,
             .scaler = {

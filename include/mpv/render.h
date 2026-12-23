@@ -496,6 +496,12 @@ typedef enum mpv_render_param_type {
      * thread that renders.
      */
     MPV_RENDER_PARAM_FLUXA_COLOR_TABLE = 1000,
+    /**
+     * Fluxa: float[2], the levels of black and white in a YUV target (16 and 235
+     * unless set). mpv_render_context_set_parameter() only, on the thread that
+     * renders.
+     */
+    MPV_RENDER_PARAM_FLUXA_YUV_LEVELS = 1001,
 } mpv_render_param_type;
 
 /**
