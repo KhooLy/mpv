@@ -923,7 +923,7 @@ static void on_picture(const struct es_picture *pic, void *ctx)
         frames.since = 0;
         frames.longest_gap = 0;
         frames.count = 4;       // past the first ones, which are described
-        frames.taken = frames.missed = frames.passed = 0;
+        frames.taken = frames.missed = frames.passed = frames.still_read = 0;
         frames.waited = 0;
     }
     mp_mutex_unlock(&frames.lock);
@@ -957,7 +957,7 @@ static void ask_for_pictures(struct esplus *e)
     }
     frames.h = e->h;
     frames.num = frames.count = frames.bad_return = frames.still_read = 0;
-    frames.taken = frames.missed = frames.passed = 0;
+    frames.taken = frames.missed = frames.passed = frames.still_read = 0;
     frames.waited = 0;
     frames.since = frames.last = frames.longest_gap = 0;
     mp_mutex_unlock(&frames.lock);
