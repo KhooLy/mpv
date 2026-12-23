@@ -69,9 +69,11 @@
 #define ASYNC_ENABLE_SEC 0.020
 #define LATE_AUTO_SYNC_SEC 0.060
 #define LATE_AUTO_SEC 0.25
-#define MAX_PENDING 4096
+#define MAX_PENDING 32768
 #define PENDING_URGENT_MS 100
 #define PENDING_DUE_MS 2300
+// Lines that start up to this much later are taken along.
+#define PENDING_BATCH_MS 800
 
 struct render_entry {
     double pts;
@@ -727,15 +729,24 @@ static void defer_chunk(struct sd *sd, struct demux_packet *pkt)
     MP_TARRAY_APPEND(ctx, ctx->pending, ctx->num_pending, chunk);
 }
 
-static void apply_pending(struct sd *sd)
+// Lines that start after `until` keep waiting: they are read as far ahead as the
+// demuxer has them, and thousands at once hold up the picture they are added for.
+static void apply_pending(struct sd *sd, long long until)
 {
     struct sd_ass_priv *ctx = sd->priv;
+    int left = 0;
     for (int n = 0; n < ctx->num_pending; n++) {
         struct pending_chunk *c = &ctx->pending[n];
+        if (c->start > until) {
+            if (!left || c->start < ctx->pending_start)
+                ctx->pending_start = c->start;
+            ctx->pending[left++] = *c;
+            continue;
+        }
         ass_process_chunk(ctx->ass_track, c->data, c->len, c->start, c->duration);
         talloc_free(c->data);
     }
-    ctx->num_pending = 0;
+    ctx->num_pending = left;
     ctx->draining = false;
 }
 
@@ -1478,7 +1489,7 @@ static void workers_stop(struct sd *sd)
     ctx->num_workers = 0;
     ctx->stop = false;
     ctx->paused = 0;
-    apply_pending(sd);
+    apply_pending(sd, LLONG_MAX);
     queue_clear(ctx);
     ctx->async_ema = 0;
     ctx->cfg_valid = false;
@@ -1549,7 +1560,7 @@ static void async_pause(struct sd *sd)
     queue_clear(ctx);
     while (ctx->busy)
         mp_cond_wait(&ctx->cv, &ctx->mu);
-    apply_pending(sd);
+    apply_pending(sd, LLONG_MAX);
     mp_mutex_unlock(&ctx->mu);
 }
 
@@ -1566,7 +1577,7 @@ static void async_resume(struct sd *sd)
     mp_mutex_unlock(&ctx->mu);
 }
 
-static void merge_pending(struct sd *sd, bool wait)
+static void merge_pending(struct sd *sd, bool wait, long long until)
 {
     struct sd_ass_priv *ctx = sd->priv;
     mp_mutex_lock(&ctx->mu);
@@ -1581,7 +1592,7 @@ static void merge_pending(struct sd *sd, bool wait)
                 queue_drop(ctx, n);
             }
         }
-        apply_pending(sd);
+        apply_pending(sd, until);
         mp_cond_broadcast(&ctx->cv);
     }
     mp_mutex_unlock(&ctx->mu);
@@ -1591,7 +1602,7 @@ static void sync_events(struct sd *sd, long long until)
 {
     struct sd_ass_priv *ctx = sd->priv;
     if (ctx->num_pending && ctx->pending_start <= until)
-        merge_pending(sd, true);
+        merge_pending(sd, true, until);
 }
 
 static void drain_events(struct sd *sd, double pts)
@@ -1600,10 +1611,11 @@ static void drain_events(struct sd *sd, double pts)
     if (!ctx->num_pending)
         return;
     long long ahead = ctx->pending_start - llrint(pts * 1000);
+    long long until = llrint(pts * 1000) + PENDING_DUE_MS + PENDING_BATCH_MS;
     if (ahead <= PENDING_URGENT_MS)
-        merge_pending(sd, true);
+        merge_pending(sd, true, until);
     else if (ahead <= PENDING_DUE_MS || ctx->draining)
-        merge_pending(sd, false);
+        merge_pending(sd, false, until);
 }
 
 static void prune_queue(struct sd_ass_priv *ctx, double pts, double late)
