@@ -186,6 +186,7 @@ struct gl_video_opts {
     int early_flush;
     char *shader_cache_dir;
     char *hwdec_interop;
+    float yuv_target_black, yuv_target_white;
 };
 
 extern const struct m_sub_options gl_video_conf;

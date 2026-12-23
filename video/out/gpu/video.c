@@ -415,6 +415,8 @@ static const struct m_opt_choice_alternatives filter_windows[] = {
 };
 
 static const struct gl_video_opts gl_video_opts_def = {
+    .yuv_target_black = 16,
+    .yuv_target_white = 235,
     .dither_algo = DITHER_FRUIT,
     .dither_size = 6,
     .temporal_dither_period = 1,
@@ -495,6 +497,9 @@ const struct m_sub_options gl_video_conf = {
         {"gpu-dumb-mode", OPT_CHOICE(dumb_mode,
             {"auto", 0}, {"yes", 1}, {"no", -1})},
         {"gamma-factor", OPT_FLOAT(gamma), M_RANGE(0.1, 2.0)},
+        // The 8-bit levels of black and white in a YUV target (pass_yuv_target()).
+        {"yuv-target-black", OPT_FLOAT(yuv_target_black), M_RANGE(0, 128)},
+        {"yuv-target-white", OPT_FLOAT(yuv_target_white), M_RANGE(129, 255)},
         {"gamma-auto", OPT_BOOL(gamma_auto),
             .deprecation_message = "replacement: gamma-auto.lua"},
         {"target-prim", OPT_CHOICE_C(target_prim, pl_csp_prim_names)},
@@ -3745,8 +3750,8 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
 // all of such a target, so nothing in it is drawn twice or has to be cleared.
 // The subtitles (p->yuv_layer) come on top, in RGB, as blending would do it.
 // Last the colour table: the TV leaves its colour space setting to its main plane.
-// video-output-levels=full: 0-255 instead, for a plane whose engine leaves video
-// levels as they are, which makes black grey.
+// yuv-target-black and -white: for a plane whose engine stretches the levels but
+// does not take black off, which makes black grey.
 static void pass_yuv_target(struct gl_video *p, const struct ra_fbo *fbo,
                             const struct mp_rect *rc)
 {
@@ -3789,12 +3794,10 @@ static void pass_yuv_target(struct gl_video *p, const struct ra_fbo *fbo,
     GLSL(highp float luma = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));)
     GLSL(highp float grain = fract(52.9829189 * fract(dot(gl_FragCoord.xy,
          vec2(0.06711056, 0.00583715)))) - 0.5;)
-    struct mp_csp_params csp = MP_CSP_PARAMS_DEFAULTS;
-    mp_csp_equalizer_state_get(p->video_eq, &csp);
-    bool full = csp.levels_out == PL_COLOR_LEVELS_FULL;
+    float black = p->opts.yuv_target_black, range = p->opts.yuv_target_white - black;
     // Uniforms, so that a change needs no new program.
-    gl_sc_uniform_f(p->sc, "y_from", full ? 0.0 : 16.0);
-    gl_sc_uniform_vec2(p->sc, "yc_range", full ? (float[2]){255.0, 255.0} : (float[2]){219.0, 224.0});
+    gl_sc_uniform_f(p->sc, "y_from", black);
+    gl_sc_uniform_vec2(p->sc, "yc_range", (float[2]){range, range * 224.0 / 219.0});
     GLSL(color = vec4(y_from + yc_range.x * luma + grain,
                       128.0 + yc_range.y * (color.b - luma) / 1.8556,
                       128.0 + yc_range.y * (color.r - luma) / 1.5748, 255.0) / 255.0;)
@@ -4901,6 +4904,8 @@ static void check_gl_features(struct gl_video *p)
         p->dumb_mode = true;
         // Most things don't work, so whitelist all options that still work.
         p->opts = (struct gl_video_opts){
+            .yuv_target_black = p->opts.yuv_target_black,
+            .yuv_target_white = p->opts.yuv_target_white,
             .shader_cache = p->opts.shader_cache,
             .shader_cache_dir = p->opts.shader_cache_dir,
             .scaler = {
