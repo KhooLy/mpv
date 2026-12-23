@@ -273,6 +273,9 @@ struct gl_video {
     uint64_t sub_state;         // mpgl_osd_state() of what it holds, 0: nothing
     bool yuv_warm;              // the shader with the layer was built
     bool yuv_target, yuv_kept;  // drawing into one, but there was nothing to draw
+    struct ra_tex *color_table; // what to add to the colours in a YUV target
+    int color_table_size;
+    float color_table_scale;
     struct {
         int64_t since;
         int direct, via_rgb;    // pictures since the last report
@@ -3729,6 +3732,7 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
 // rc: where the picture is. The rest becomes black here: render_pass_quad() covers
 // all of such a target, so nothing in it is drawn twice or has to be cleared.
 // The subtitles (p->yuv_layer) come on top, in RGB, as blending would do it.
+// Last the colour table: the TV leaves its colour space setting to its main plane.
 static void pass_yuv_target(struct gl_video *p, const struct ra_fbo *fbo,
                             const struct mp_rect *rc)
 {
@@ -3758,6 +3762,15 @@ static void pass_yuv_target(struct gl_video *p, const struct ra_fbo *fbo,
                  color.rgb = color.rgb * (1.0 - sub.a) + sub.rgb;
              })
         p->yuv_warm = true;
+    }
+    if (p->color_table && !pl_color_space_is_hdr(&p->image_params.color)) {
+        float n = p->color_table_size;
+        gl_sc_uniform_texture(p->sc, "color_table", p->color_table);
+        gl_sc_uniform_f(p->sc, "table_spread", (n - 1) / n);
+        gl_sc_uniform_f(p->sc, "table_start", 0.5 / n);
+        gl_sc_uniform_f(p->sc, "table_scale", p->color_table_scale);
+        GLSL(color.rgb = clamp(color.rgb + (tex3D(color_table, clamp(color.rgb, 0.0, 1.0) *
+             table_spread + table_start).rgb - 512.0 / 1023.0) * table_scale, 0.0, 1.0);)
     }
     GLSL(highp float luma = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));)
     GLSL(highp float grain = fract(52.9829189 * fract(dot(gl_FragCoord.xy,
@@ -4257,6 +4270,34 @@ done:
 
     p->frames_rendered++;
     pass_report_performance(p);
+}
+
+// size 0: none. Has to be called where pictures are drawn.
+bool gl_video_set_color_table(struct gl_video *p, int size, float scale,
+                              const uint32_t *texels)
+{
+    ra_tex_free(p->ra, &p->color_table);
+    if (size < 2)
+        return true;
+    const struct ra_format *fmt = ra_find_named_format(p->ra, "rgb10_a2");
+    if (!fmt || !fmt->linear_filter || !(p->ra->caps & RA_CAP_TEX_3D)) {
+        MP_WARN(p, "colour table: no 3D textures with 10 bits\n");
+        return false;
+    }
+    struct ra_tex_params params = {
+        .dimensions = 3,
+        .w = size, .h = size, .d = size,
+        .format = fmt,
+        .render_src = true,
+        .src_linear = true,
+        .initial_data = (void *)texels,
+    };
+    p->color_table = ra_tex_create(p->ra, &params);
+    p->color_table_size = size;
+    p->color_table_scale = scale;
+    MP_INFO(p, "colour table: %d points per axis, scale %.4f, %s\n", size, scale,
+            p->color_table ? "in use" : "failed");
+    return !!p->color_table;
 }
 
 // Draws into a target that stores Y, U, V. Blending into such a target is not
@@ -4967,6 +5008,7 @@ void gl_video_uninit(struct gl_video *p)
     gl_sc_destroy(p->sc);
 
     ra_tex_free(p->ra, &p->lut_3d_texture);
+    ra_tex_free(p->ra, &p->color_table);
     ra_buf_free(p->ra, &p->hdr_peak_ssbo);
 
     timer_pool_destroy(p->upload_timer);

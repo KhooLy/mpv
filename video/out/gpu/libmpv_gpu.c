@@ -146,6 +146,11 @@ static int set_parameter(struct render_backend *ctx, mpv_render_param param)
         gl_video_set_ambient_lux(p->renderer, (double)lux);
         return 0;
     }
+    case MPV_RENDER_PARAM_FLUXA_COLOR_TABLE: {
+        mpv_fluxa_color_table *t = param.data;
+        return gl_video_set_color_table(p->renderer, t->size, t->scale, t->texels)
+                   ? 0 : MPV_ERROR_UNSUPPORTED;
+    }
     default:
         return MPV_ERROR_NOT_IMPLEMENTED;
     }

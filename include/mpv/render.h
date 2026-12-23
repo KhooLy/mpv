@@ -490,7 +490,24 @@ typedef enum mpv_render_param_type {
      * Ignored with MPV_RENDER_API_TYPE_SW.
      */
     MPV_RENDER_PARAM_RENDERER = 27,
+    /**
+     * Fluxa: colours to change in pictures drawn into a YUV target, see
+     * mpv_fluxa_color_table. mpv_render_context_set_parameter() only, on the
+     * thread that renders.
+     */
+    MPV_RENDER_PARAM_FLUXA_COLOR_TABLE = 1000,
 } mpv_render_param_type;
+
+/**
+ * What to add to a colour: size points per axis, red fastest, 10 bits each for
+ * red, green and blue (from the lowest bit) around 512, times scale / 1023.
+ * size 0: no table.
+ */
+typedef struct mpv_fluxa_color_table {
+    int size;
+    float scale;
+    const uint32_t *texels;
+} mpv_fluxa_color_table;
 
 typedef enum mpv_render_transfer {
     MPV_RENDER_TRANSFER_SDR = 0,

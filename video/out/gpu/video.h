@@ -213,6 +213,8 @@ bool gl_video_check_format(struct gl_video *p, int mp_format);
 void gl_video_config(struct gl_video *p, struct mp_image_params *params);
 void gl_video_render_frame(struct gl_video *p, struct vo_frame *frame,
                            const struct ra_fbo *fbo, int flags);
+bool gl_video_set_color_table(struct gl_video *p, int size, float scale,
+                              const uint32_t *texels);
 bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
                          const struct ra_fbo *fbo, int flags, bool *kept);
 void gl_video_resize(struct gl_video *p,
