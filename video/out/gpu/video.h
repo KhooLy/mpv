@@ -214,6 +214,7 @@ void gl_video_config(struct gl_video *p, struct mp_image_params *params);
 void gl_video_render_frame(struct gl_video *p, struct vo_frame *frame,
                            const struct ra_fbo *fbo, int flags);
 void gl_video_set_yuv_levels(struct gl_video *p, float black, float white);
+bool gl_video_prepare_yuv(struct gl_video *p, struct vo_frame *frame);
 bool gl_video_set_color_table(struct gl_video *p, int size, float scale,
                               const uint32_t *texels);
 bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,

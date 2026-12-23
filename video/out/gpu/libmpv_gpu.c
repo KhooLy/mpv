@@ -283,6 +283,12 @@ static void destroy(struct render_backend *ctx)
     libmpv_gpu_context_destroy(&p->context);
 }
 
+static bool prepare(struct render_backend *ctx, struct vo_frame *frame)
+{
+    struct priv *p = ctx->priv;
+    return gl_video_prepare_yuv(p->renderer, frame);
+}
+
 const struct render_backend_fns render_backend_gpu = {
     .renderer = MPV_RENDER_RENDERER_GPU,
     .init = init,
@@ -294,6 +300,7 @@ const struct render_backend_fns render_backend_gpu = {
     .resize = resize,
     .get_target_size = get_target_size,
     .render = render,
+    .prepare = prepare,
     .get_image = get_image,
     .screenshot = screenshot,
     .perfdata = perfdata,

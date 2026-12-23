@@ -479,6 +479,19 @@ uint64_t mpv_render_context_update(mpv_render_context *ctx)
 int mpv_render_context_set_parameter(mpv_render_context *ctx,
                                      mpv_render_param param)
 {
+    if (param.type == MPV_RENDER_PARAM_FLUXA_PREPARE) {
+        if (!ctx->renderer->fns->prepare)
+            return MPV_ERROR_NOT_IMPLEMENTED;
+        mp_mutex_lock(&ctx->lock);
+        // What is still to be set up is left to mpv_render_context_render().
+        bool ready = ctx->next_frame && !ctx->need_resize && !ctx->need_reconfig &&
+                     !ctx->need_reset && !ctx->need_update_external;
+        struct vo_frame *frame = ready ? vo_frame_ref(ctx->next_frame) : NULL;
+        mp_mutex_unlock(&ctx->lock);
+        bool drew = frame && ctx->renderer->fns->prepare(ctx->renderer, frame);
+        talloc_free(frame);
+        return drew;
+    }
     return ctx->renderer->fns->set_parameter(ctx->renderer, param);
 }
 

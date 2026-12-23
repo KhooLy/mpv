@@ -502,6 +502,12 @@ typedef enum mpv_render_param_type {
      * renders.
      */
     MPV_RENDER_PARAM_FLUXA_YUV_LEVELS = 1001,
+    /**
+     * Fluxa: no data. Draws what the next frame needs besides its target (its
+     * subtitles), for when no target is free yet. Returns 1 if there was something
+     * to draw. mpv_render_context_set_parameter() only, on the thread that renders.
+     */
+    MPV_RENDER_PARAM_FLUXA_PREPARE = 1002,
 } mpv_render_param_type;
 
 /**

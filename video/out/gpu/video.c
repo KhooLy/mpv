@@ -272,6 +272,8 @@ struct gl_video {
     struct mp_rect sub_area[2];
     uint64_t sub_state;         // mpgl_osd_state() of what it holds, 0: nothing
     bool yuv_warm;              // the shader with the layer was built
+    uint64_t prepared;          // the layer is already that of this frame, 0: none
+    int64_t prepared_at;
     bool yuv_target, yuv_kept;  // drawing into one, but there was nothing to draw
     struct ra_tex *color_table; // what to add to the colours in a YUV target
     int color_table_size;
@@ -282,6 +284,8 @@ struct gl_video {
         int direct, via_rgb;    // pictures since the last report
         int kept;               // times there was none to draw
         int subs, redrawn;      // with subtitles, and how often they changed
+        int prepared;           // subtitles drawn before the picture had a target
+        int64_t head_start;     // sum of how long before, in ns
         double area;            // sum of their share of the picture
         int64_t image, sub;     // time this picture took so far, in ns
         int64_t made;           // of sub: getting the bitmaps and uploading them
@@ -710,7 +714,7 @@ static void reinit_osd(struct gl_video *p)
 {
     mpgl_osd_destroy(p->osd);
     p->osd = NULL;
-    p->sub_state = 0;
+    p->sub_state = p->prepared = 0;
     if (p->osd_state)
         p->osd = mpgl_osd_init(p->ra, p->log, p->osd_state);
 }
@@ -3544,6 +3548,7 @@ static void pass_draw_sub_layer(struct gl_video *p, int frame_flags)
 {
     int w = p->sub_tex->params.w, h = p->sub_tex->params.h;
     int64_t start = mp_time_ns();
+    p->prepared = 0;
     mpgl_osd_generate(p->osd, p->osd_rect, p->osd_pts, p->image_params.stereo3d, 0);
     p->yuv.made = mp_time_ns() - start;
     if (p->sub_state != mpgl_osd_state(p->osd)) {
@@ -3653,9 +3658,15 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
     p->yuv.sub = 0;
     if (early) {
         p->osd_pts = mpi->pts;
-        pass_draw_sub_layer(p, flags);
-        p->yuv.sub = mp_time_ns() - start;
-        start += p->yuv.sub;
+        if (p->prepared == id) {
+            p->yuv.prepared++;
+            p->yuv.head_start += start - p->prepared_at;
+            p->prepared = 0;
+        } else {
+            pass_draw_sub_layer(p, flags);
+            p->yuv.sub = mp_time_ns() - start;
+            start += p->yuv.sub;
+        }
     }
 
     if (!pass_upload_image(p, mpi, id))
@@ -4327,6 +4338,30 @@ bool gl_video_set_color_table(struct gl_video *p, int size, float scale,
     return !!p->color_table;
 }
 
+// Draws the subtitles of the frame that comes next, while no target is free for it.
+// They are most of the GPU's work in a heavy scene, and need none. Only for pictures
+// of the TV's decoder, whose subtitles are drawn before the picture anyway. Returns
+// whether there was something to draw.
+bool gl_video_prepare_yuv(struct gl_video *p, struct vo_frame *frame)
+{
+    struct mp_image *mpi = frame->current;
+    if (!mpi || mpi->pts == MP_NOPTS_VALUE || frame->redraw || frame->still ||
+        frame->frame_id == p->image.id || frame->frame_id == p->prepared ||
+        !p->osd || !p->sub_tex || !p->yuv_warm || !p->dumb_mode || p->hwdec_overlay ||
+        !p->hwdec_mapper || !p->hwdec_mapper->tv_pictures)
+        return false;
+    pass_info_reset(p, false);
+    p->components = 0;
+    p->num_saved_imgs = 0;
+    p->use_linear = false;
+    p->osd_pts = mpi->pts;
+    int64_t start = mp_time_ns();
+    pass_draw_sub_layer(p, RENDER_FRAME_DEF & ~(RENDER_FRAME_SUBS | RENDER_FRAME_OSD));
+    p->prepared = frame->frame_id;
+    p->prepared_at = start;
+    return true;
+}
+
 // Draws into a target that stores Y, U, V. Blending into such a target is not
 // allowed, so the subtitles are drawn beside it first (pass_draw_sub_layer) and
 // the video's one pass puts them on top. What that pass cannot do is drawn as RGB,
@@ -4343,6 +4378,8 @@ bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
         return true;
     p->yuv_target = true;
     p->yuv_kept = false;
+    if (frame->redraw || frame->still)
+        p->prepared = 0; // the subtitles may have changed since
 
     int w = fbo->tex->params.w, h = fbo->tex->params.h;
     const struct ra_format *fmt = ra_find_unorm_format(p->ra, 1, 4);
@@ -4351,7 +4388,7 @@ bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
 
     if (direct && p->osd) {
         if (!p->sub_tex || p->sub_tex->params.w != w || p->sub_tex->params.h != h) {
-            p->sub_state = 0;
+            p->sub_state = p->prepared = 0;
             p->sub_area[0] = p->sub_area[1] = (struct mp_rect){0};
         }
         direct = ra_tex_resize(p->ra, p->log, &p->sub_tex, w, h, fmt);
@@ -4403,10 +4440,12 @@ done:
     if (now - p->yuv.since > MP_TIME_S_TO_NS(10)) {
         MP_INFO(p, "YUV target 10s: %d pictures in one pass, %d in two | %d with "
                 "subtitles, over %.0f%% of the picture, drawn %d times | %d times the "
-                "TV had no picture, the last one stayed\n",
+                "TV had no picture, the last one stayed | subtitles drawn before a target "
+                "was free %d times, %.1f ms before\n",
                 p->yuv.direct, p->yuv.via_rgb, p->yuv.subs,
                 p->yuv.subs ? 100 * p->yuv.area / p->yuv.subs : 0, p->yuv.redrawn,
-                p->yuv.kept);
+                p->yuv.kept, p->yuv.prepared,
+                p->yuv.prepared ? p->yuv.head_start / 1e6 / p->yuv.prepared : 0);
         memset(&p->yuv, 0, sizeof(p->yuv));
         p->yuv.since = now;
     }
@@ -4550,6 +4589,7 @@ void gl_video_resize(struct gl_video *p,
     p->src_rect = *src;
     p->dst_rect = *dst;
     p->osd_rect = *osd;
+    p->prepared = 0;
 
     gl_video_reset_surfaces(p);
 
@@ -5061,6 +5101,7 @@ void gl_video_uninit(struct gl_video *p)
 
 void gl_video_reset(struct gl_video *p)
 {
+    p->prepared = 0;
     gl_video_reset_surfaces(p);
 }
 
