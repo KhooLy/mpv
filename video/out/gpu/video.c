@@ -717,6 +717,7 @@ static inline int surface_wrap(int id)
 
 static void reinit_osd(struct gl_video *p)
 {
+    mpgl_osd_direct = ((struct gl_video_opts *)p->opts_cache->opts)->sub_in_place;
     mpgl_osd_destroy(p->osd);
     p->osd = NULL;
     p->sub_state = p->prepared = 0;
@@ -3566,7 +3567,6 @@ static void pass_draw_sub_layer(struct gl_video *p, int frame_flags)
 {
     int w = p->sub_tex->params.w, h = p->sub_tex->params.h;
     mpgl_osd_test = gpu_test(p);
-    mpgl_osd_direct = ((struct gl_video_opts *)p->opts_cache->opts)->sub_in_place;
     int64_t t0 = gpu_test_done(p);
     int64_t start = mp_time_ns();
     p->prepared = 0;
