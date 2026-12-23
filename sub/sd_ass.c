@@ -54,12 +54,16 @@
 #include "video/out/tizen_esplus.h"
 #endif
 
-#define MAX_QUEUE 24
+#define MAX_QUEUE 60
 #define MAX_WORKERS 4
 // How far ahead of the picture the workers go, seconds. The first frames of a heavy
 // scene meet cold caches and take several times as long as the rest: with 0.27 s
 // they were not done in time, and the drawing thread had to render them itself.
 #define RENDER_AHEAD_SEC 0.7
+// Further while the finished frames are small: a sign can take three times as long
+// to draw as it is on screen, and the quiet seconds before it have time to spare.
+#define RENDER_AHEAD_MAX_SEC 2.0
+#define RENDER_AHEAD_BYTES (48 << 20)
 // Below this the render scale goes down, if frames take too long.
 #define RENDER_AHEAD_LOW_SEC 0.25
 #define ASYNC_ENABLE_SEC 0.020
@@ -67,7 +71,7 @@
 #define LATE_AUTO_SEC 0.25
 #define MAX_PENDING 4096
 #define PENDING_URGENT_MS 100
-#define PENDING_DUE_MS 900
+#define PENDING_DUE_MS 2300
 
 struct render_entry {
     double pts;
@@ -1343,8 +1347,9 @@ static MP_THREAD_VOID worker_main(void *arg)
         double r = ctx->async_ema > 0 ? ctx->async_ema : ctx->sync_ema;
         double base = ctx->req_pts + MPMIN((now - ctx->req_time) / 1e9, 0.5);
         double lo = base + r;
-        double hi = lo + MPMAX(MAX_WORKERS * ctx->step + 0.1, RENDER_AHEAD_SEC);
-        ctx->stat_queue_bytes = MPMAX(ctx->stat_queue_bytes, queue_bytes(ctx));
+        size_t bytes = queue_bytes(ctx);
+        double hi = lo + (bytes < RENDER_AHEAD_BYTES ? RENDER_AHEAD_MAX_SEC : RENDER_AHEAD_SEC);
+        ctx->stat_queue_bytes = MPMAX(ctx->stat_queue_bytes, bytes);
         if (ctx->sched < lo - ctx->step || ctx->sched > hi + 1.0)
             ctx->sched = lo;
         if (ctx->sched > hi) {
@@ -1566,8 +1571,10 @@ static void merge_pending(struct sd *sd, bool wait)
     if (!ctx->busy) {
         long long from = ctx->pending_start - sd->opts->sub_fix_timing_threshold;
         for (int n = ctx->num_queue - 1; n >= 0; n--) {
-            if (ctx->queue[n].ts >= from)
+            if (ctx->queue[n].ts >= from) {
+                ctx->sched = MPMIN(ctx->sched, ctx->queue[n].pts); // make it again
                 queue_drop(ctx, n);
+            }
         }
         apply_pending(sd);
         mp_cond_broadcast(&ctx->cv);
