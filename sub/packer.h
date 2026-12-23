@@ -38,6 +38,8 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
 // opaque insides as stretched parts (dw, dh > w, h). When the parts are
 // enlarged later, their edges have to be rounded so that neighbours still meet.
 void mp_sub_packer_set_sparse(struct mp_sub_packer *p, bool sparse);
+// Frames since the last call that got no subtitles because packing failed.
+int mp_sub_packer_take_lost(struct mp_sub_packer *p);
 
 #ifdef ASS_NV_SPLIT
 // Nuvio split render (libass-nv ass_nv_set_split): `sharp` was rendered at the

@@ -161,6 +161,7 @@ struct sd_ass_priv {
     size_t stat_queue_bytes;    // most the finished frames took, since the last log
     double stat_user, stat_sys;     // processor time of the workers, and what else their
     long stat_faults, stat_frames;  // frames cost, since the last log
+    long stat_lost;                 // frames that lost their subtitles in the packer
     struct sub_bitmaps *trash[2 * MAX_QUEUE]; // dropped frames, freed by the workers
     int num_trash;
     unsigned epoch;
@@ -1458,6 +1459,7 @@ static MP_THREAD_VOID worker_main(void *arg)
         ctx->stat_sys += thread_sec(after.ru_stime) - thread_sec(before.ru_stime);
         ctx->stat_faults += after.ru_minflt - before.ru_minflt;
         ctx->stat_frames++;
+        ctx->stat_lost += mp_sub_packer_take_lost(w->packer);
         if (ctx->epoch == epoch && !ctx->paused) {
             ctx->async_ema = ctx->async_ema > 0 ? ctx->async_ema * 0.9 + took * 0.1 : took;
             if (ctx->num_queue == MAX_QUEUE)
@@ -1748,17 +1750,19 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
 static void log_stats(struct sd *sd, double rs)
 {
     struct sd_ass_priv *ctx = sd->priv;
+    ctx->stat_lost += mp_sub_packer_take_lost(ctx->packer);
     int64_t now = mp_time_ns();
     if (now - ctx->stat_time > 2000000000LL) {
         if (ctx->stat_time)
-            MP_INFO(sd, "subtitle stats: %d on time, %d late, %d held, %d drawn now "
+            MP_INFO(sd, "subtitle stats: %d on time, %d late, %d held, %d drawn now, %ld LOST "
                     "(slowest %.0f ms) | sync %.1f ms, async %.1f ms, %d threads, scale %.2f, up to %.1f MB ahead | %ld frames made, each %.1f + %.1f ms of processor, %ld new pages a frame\n",
-                    ctx->stat_exact, ctx->stat_late, ctx->stat_held, ctx->stat_misses,
+                    ctx->stat_exact, ctx->stat_late, ctx->stat_held, ctx->stat_misses, ctx->stat_lost,
                     ctx->stat_sync_max * 1000, ctx->sync_ema * 1000,
                     ctx->async_ema * 1000, ctx->num_workers, rs, ctx->stat_queue_bytes / 1048576.0,
                     ctx->stat_frames, ctx->stat_user * 1000 / MPMAX(ctx->stat_frames, 1),
                     ctx->stat_sys * 1000 / MPMAX(ctx->stat_frames, 1),
                     ctx->stat_faults / MPMAX(ctx->stat_frames, 1));
+        ctx->stat_lost = 0;
         ctx->stat_queue_bytes = 0;
         ctx->stat_user = ctx->stat_sys = 0;
         ctx->stat_faults = ctx->stat_frames = 0;

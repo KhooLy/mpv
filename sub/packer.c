@@ -62,6 +62,7 @@ struct mp_sub_packer {
     bool sparse_ok, sparse;
     struct packed_src *srcs;    // the images the cached parts were cut from
     int num_srcs;
+    int lost;                   // frames that could not be packed
 };
 
 struct packed_src {
@@ -167,6 +168,13 @@ static bool same_bitmaps(struct mp_sub_packer *p, ASS_Image **image_lists,
         }
     }
     return n == p->num_srcs && n > 0;
+}
+
+int mp_sub_packer_take_lost(struct mp_sub_packer *p)
+{
+    int lost = p->lost;
+    p->lost = 0;
+    return lost;
 }
 
 void mp_sub_packer_set_sparse(struct mp_sub_packer *p, bool sparse)
@@ -304,6 +312,9 @@ static struct mp_image *get_img(int fmt, int w, int h)
     int need = mp_image_get_alloc_size(fmt, w, h, 64);
     if (need < 0)
         return NULL;
+    // Room to align the start: av_malloc() gives 16 bytes on ARM, and without it
+    // mp_image_from_buffer() fails and the frame has no subtitles.
+    need += 64;
     uint8_t *found = NULL;
     size_t size = 0;
     mp_mutex_lock(&mem.lock);
@@ -632,8 +643,10 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
         r = pack_libass(p, &res);
     }
 
-    if (!r)
+    if (!r) {
+        p->lost += res.num_parts > 0;
         return;
+    }
 
     *out = res;
     p->cached_subs = res;
