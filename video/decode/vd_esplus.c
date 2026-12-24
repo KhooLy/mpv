@@ -4,6 +4,7 @@
 
 #include <libavcodec/avcodec.h>
 #include <libavcodec/bsf.h>
+#include <libavutil/opt.h>
 
 #include "common/av_common.h"
 #include "common/common.h"
@@ -25,6 +26,10 @@ struct priv {
     struct esplus *esplus;
     struct mp_image_params params;
     AVBSFContext *bsf;
+    AVBSFContext *retime; // writes another picture rate into the headers
+    AVPacket *retimed;
+    int rate;             // 0: the headers stay as they are
+    bool use_retimed;
     AVPacket *in, *out;
     struct demux_packet *held;
     double pending[REORDER_DEPTH + 1];
@@ -81,6 +86,63 @@ static bool has_iso_config(const struct mp_codec_params *c)
     return d && size >= 4 && d[0] == 1;
 }
 
+// The TV copies the pictures for the app at the rate the headers give. At the video's own
+// rate it looks once per picture, and one that comes 1 ms early or late is never copied.
+static bool set_rate(struct priv *p, int rate)
+{
+    av_bsf_free(&p->retime);
+    p->rate = 0;
+    if (!rate || !p->bsf)
+        return !rate;
+    bool hevc = p->bsf->par_out->codec_id == AV_CODEC_ID_HEVC;
+    const AVBitStreamFilter *filter =
+        av_bsf_get_by_name(hevc ? "hevc_metadata" : "h264_metadata");
+    if (!filter || av_bsf_alloc(filter, &p->retime) < 0)
+        return false;
+    avcodec_parameters_copy(p->retime->par_in, p->bsf->par_out);
+    p->retime->time_base_in = p->bsf->time_base_out;
+    // H.264 counts fields: two ticks a picture.
+    AVRational tick = {rate * 1000 * (hevc ? 1 : 2), 1001};
+    if (av_opt_set_q(p->retime->priv_data, "tick_rate", tick, 0) < 0 ||
+        av_bsf_init(p->retime) < 0)
+    {
+        av_bsf_free(&p->retime);
+        return false;
+    }
+    if (!p->retimed)
+        p->retimed = av_packet_alloc();
+    p->rate = p->retimed ? rate : 0;
+    return !!p->retimed;
+}
+
+// Whether an Annex B packet has a sequence parameter set; they come first.
+static bool has_sps(const AVPacket *pkt, bool hevc)
+{
+    int end = MPMIN(pkt->size - 4, 2000);
+    for (int n = 0; n < end; n++) {
+        const uint8_t *d = pkt->data + n;
+        if (d[0] || d[1] || d[2] != 1)
+            continue;
+        if (hevc ? ((d[3] >> 1) & 0x3f) == 33 : (d[3] & 0x1f) == 7)
+            return true;
+    }
+    return false;
+}
+
+static void retime(struct priv *p)
+{
+    p->use_retimed = false;
+    if (!p->rate || !p->retime || !has_sps(p->out, p->bsf->par_out->codec_id == AV_CODEC_ID_HEVC))
+        return;
+    av_packet_unref(p->retimed);
+    AVPacket *ref = av_packet_clone(p->out);
+    p->use_retimed = ref && av_bsf_send_packet(p->retime, ref) >= 0 &&
+                     av_bsf_receive_packet(p->retime, p->retimed) >= 0;
+    av_packet_free(&ref);
+    if (!p->use_retimed)
+        MP_WARN(p, "could not change the rate in a header\n");
+}
+
 static bool convert(struct priv *p, struct demux_packet *pkt)
 {
     if (!p->bsf)
@@ -92,13 +154,16 @@ static bool convert(struct priv *p, struct demux_packet *pkt)
     bool ok = ref && av_bsf_send_packet(p->bsf, ref) >= 0 &&
               av_bsf_receive_packet(p->bsf, p->out) >= 0;
     av_packet_free(&ref);
+    if (ok)
+        retime(p);
     return ok;
 }
 
 static enum esplus_submit submit(struct priv *p, struct demux_packet *pkt)
 {
-    const void *data = p->bsf ? p->out->data : pkt->buffer;
-    int len = p->bsf ? p->out->size : pkt->len;
+    AVPacket *out = p->use_retimed ? p->retimed : p->out;
+    const void *data = p->bsf ? out->data : pkt->buffer;
+    int len = p->bsf ? out->size : pkt->len;
     double pts = pkt->pts != MP_NOPTS_VALUE ? pkt->pts : pkt->dts;
     return esplus_submit(p->esplus, ESPLUS_VIDEO, data, len, pts, pkt->duration);
 }
@@ -205,6 +270,11 @@ static void reset(struct mp_filter *f)
     p->need_keyframe = true;
     if (p->bsf)
         av_bsf_flush(p->bsf);
+    int rate = esplus_pictures() ? esplus_test_rate : 0;
+    if (rate != p->rate) {
+        bool ok = set_rate(p, rate);
+        MP_INFO(p, "TV decoder: headers say %d pictures a second%s\n", p->rate, ok ? "" : " (failed)");
+    }
     esplus_flush(p->esplus, ESPLUS_VIDEO);
 }
 
@@ -214,6 +284,8 @@ static void destroy(struct mp_filter *f)
 
     TA_FREEP(&p->held);
     av_bsf_free(&p->bsf);
+    av_bsf_free(&p->retime);
+    av_packet_free(&p->retimed);
     av_packet_free(&p->in);
     av_packet_free(&p->out);
     if (p->esplus) {
