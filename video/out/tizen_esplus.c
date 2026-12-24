@@ -998,7 +998,7 @@ static struct {
 
 int esplus_test_drop_late; // test: 1 leaves the player's own rule
 int esplus_test_all_workers; // test: 1 starts all the subtitle threads at once
-int esplus_test_no_delay; // test: 1 starts the clock as soon as the player is ready
+int esplus_test_start_ms; // test: another START_DELAY_MS
 int esplus_test_inexact;  // test: 1 leaves the exact part of a Hi10P jump undone
 int esplus_test_send_all; // test: 1 leaves nothing out on the way to a jump's target
 
@@ -1455,7 +1455,7 @@ static void report(struct esplus *e)
 // the clock starts with the first picture, it is never ahead, and it gets there by leaving
 // pictures out: one or two after each jump, up to 17 s later. This long after the player
 // is ready, the next pictures are waiting.
-#define START_DELAY_MS 120
+#define START_DELAY_MS 300
 
 static void advance(struct esplus *e)
 {
@@ -1472,9 +1472,9 @@ static void advance(struct esplus *e)
         e->prepared_at = mp_time_ns();
     }
     bool play = e->play || !e->configured[ESPLUS_AUDIO];
-    if (e->prepared && play && !e->started && !esplus_test_no_delay &&
+    if (e->prepared && play && !e->started &&
         esplus_pictures() && e->configured[ESPLUS_VIDEO] &&
-        mp_time_ns() - e->prepared_at < MP_TIME_MS_TO_NS(START_DELAY_MS))
+        mp_time_ns() - e->prepared_at < MP_TIME_MS_TO_NS(esplus_test_start_ms ? esplus_test_start_ms : START_DELAY_MS))
         return; // asked again within a few ms
     if (e->prepared && play && !e->started) {
         int rc = fn.start(e->h);

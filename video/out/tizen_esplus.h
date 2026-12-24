@@ -87,7 +87,7 @@ void esplus_picture_return(struct esplus *e, struct es_picture *pic, unsigned ge
 // How to ask for a fence and drop it, from any thread.
 void esplus_picture_fences(bool (*done)(void *fence), void (*drop)(void *fence));
 unsigned esplus_picture_generation(void);
-extern int esplus_test_drop_late, esplus_test_all_workers, esplus_test_send_all, esplus_test_no_delay, esplus_test_inexact;
+extern int esplus_test_drop_late, esplus_test_all_workers, esplus_test_send_all, esplus_test_start_ms, esplus_test_inexact;
 
 // The TV plays only the sound; mpv decodes the video (Hi10P).
 bool esplus_sound_only(void);
