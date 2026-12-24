@@ -84,8 +84,12 @@ void *esplus_picture_surface(struct es_picture *pic);   // tbm_surface_h
 // it decodes the next picture into it. It is dropped here in any case.
 void esplus_picture_return(struct esplus *e, struct es_picture *pic, unsigned generation,
                            void *fence);
-// How to ask for a fence and drop it, from any thread.
-void esplus_picture_fences(bool (*done)(void *fence), void (*drop)(void *fence));
+// How to ask for a fence (1: done, 0: not yet, -1: it cannot be asked) and drop it, from
+// any thread.
+void esplus_picture_fences(int (*state)(void *fence), void (*drop)(void *fence));
+// One could not be asked. The drawing thread then waits for the GPU and says so.
+bool esplus_fences_broken(void);
+void esplus_fences_finished(void);
 unsigned esplus_picture_generation(void);
 // Test: 1 reads the number each picture of the test clip shows; more is also the rate
 // the headers get.

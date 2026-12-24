@@ -74,9 +74,11 @@ static struct {
     void *display;              // of the fences
 } fn;
 
-static bool fence_done(void *fence)
+static int fence_state(void *fence)
 {
-    return fn.wait_sync(fn.display, fence, 0, 0) != 0x30F5; // EGL_TIMEOUT_EXPIRED_KHR
+    int r = fn.wait_sync(fn.display, fence, 0, 0);
+    // EGL_CONDITION_SATISFIED_KHR, EGL_TIMEOUT_EXPIRED_KHR; anything else says nothing.
+    return r == 0x30F6 ? 1 : r == 0x30F5 ? 0 : -1;
 }
 
 static void fence_drop(void *fence)
@@ -120,7 +122,7 @@ static bool load(void)
     fn.display = fn.get_display();
     if (!fn.destroy_sync || !fn.wait_sync || !fn.display)
         fn.create_sync = NULL;
-    esplus_picture_fences(fence_done, fence_drop);
+    esplus_picture_fences(fence_state, fence_drop);
     fn.target_texture = fn.get_proc("glEGLImageTargetTexture2DOES");
     return !!fn.target_texture;
 }
@@ -641,6 +643,19 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
     esplus_step("making a fence");
     if (p->old[0].pic && fn.create_sync)
         p->old[0].fence = fn.create_sync(fn.display, 0x30F9, NULL); // EGL_SYNC_FENCE_KHR
+    GL *gl = ra_gl_get(mapper->ra);
+    if (p->old[0].fence) {
+        gl->Flush();    // another thread asks for it, which does not send it off
+    } else if (p->old[0].pic) {
+        esplus_step("no fence, waiting for the GPU");
+        gl->Finish();
+    }
+    // Only if a fence could not be asked: everything before this is done then.
+    if (esplus_fences_broken()) {
+        esplus_step("broken fence, waiting for the GPU");
+        gl->Finish();
+        esplus_fences_finished();
+    }
     // The player leaves pictures out when it runs out of buffers.
     esplus_step("unmapping the last picture");
     drop_import(mapper, &p->old[0]);

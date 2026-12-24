@@ -435,7 +435,7 @@ static void stop_player(struct esplus *e)
             mp_cond_wait(&e->submit_idle, &e->submit_lock);
         mp_mutex_unlock(&e->submit_lock);
         if (pictures)
-            give_back(h, true);   // came while it stopped
+            give_back(h, true);   // came while it stopped, or was still read
         fn.close(h);
         if (fn.destroy)
             fn.destroy(h);
@@ -693,7 +693,8 @@ static struct {
     int num;
     struct { struct es_picture *pic; void *fence; int64_t since; } back[MAX_BACK];
     int num_back, still_read;
-    bool (*fence_done)(void *fence);
+    int (*fence_state)(void *fence);
+    bool fence_broken, fence_told;
     void (*fence_drop)(void *fence);
     int count, taken, missed, passed, bad_return, latest;
     int64_t since, last, longest_gap;
@@ -710,7 +711,7 @@ static struct {
 static void return_picture(struct es_picture *pic, void *fence)
 {
     if (pic && frames.num_back < MAX_BACK) {
-        if (fence && frames.fence_done(fence)) {
+        if (fence && frames.fence_state(fence) == 1) {
             frames.fence_drop(fence);
             fence = NULL;
         }
@@ -725,16 +726,23 @@ static void return_picture(struct es_picture *pic, void *fence)
     }
 }
 
-// Hand the collected ones to the player, unless the GPU still reads them (`all`: even
-// then, the player goes). The session lock is held.
+// Hand the collected ones to the player, unless the GPU still reads them, however long
+// that takes: the TV writes the next picture into them. `all`: even then, for a player that
+// has stopped. The session lock is held, or the player is no longer the session's.
 static void give_back(void *h, bool all)
 {
     mp_mutex_lock(&frames.lock);
     for (int n = 0; n < frames.num_back;) {
         struct es_picture *pic = frames.back[n].pic;
         void *fence = frames.back[n].fence;
-        if (fence && !all && !frames.fence_done(fence) &&
-            mp_time_ns() - frames.back[n].since < MP_TIME_S_TO_NS(1)) {
+        int state = fence && !all ? frames.fence_state(fence) : 1;
+        if (state != 1) {
+            frames.fence_broken |= state < 0;
+            if (!frames.fence_told && mp_time_ns() - frames.back[n].since > MP_TIME_S_TO_NS(1)) {
+                frames.fence_told = true;
+                fprintf(stderr, "TV pictures: the GPU has not read one for over 1 s (%s)\n",
+                        state ? "fence broken" : "not done");
+            }
             n++;
             continue;
         }
@@ -801,8 +809,30 @@ static void drop_pictures(void *h)
         mp_cond_broadcast(&frames.wake);
     }
     mp_mutex_unlock(&frames.lock);
+    // It still decodes. What the GPU reads right now goes back once it has stopped.
     if (any)
-        give_back(h, true);
+        give_back(h, false);
+}
+
+bool esplus_fences_broken(void)
+{
+    mp_mutex_lock(&frames.lock);
+    bool r = frames.fence_broken;
+    mp_mutex_unlock(&frames.lock);
+    return r;
+}
+
+void esplus_fences_finished(void)
+{
+    mp_mutex_lock(&frames.lock);
+    for (int n = 0; n < frames.num_back; n++) {
+        if (frames.back[n].fence)
+            frames.fence_drop(frames.back[n].fence);
+        frames.back[n].fence = NULL;
+    }
+    frames.fence_broken = false;
+    mp_cond_signal(&frames.back_wake);
+    mp_mutex_unlock(&frames.lock);
 }
 
 unsigned esplus_picture_generation(void)
@@ -818,10 +848,10 @@ void *esplus_picture_surface(struct es_picture *pic)
     return pic->surface;
 }
 
-void esplus_picture_fences(bool (*done)(void *fence), void (*drop)(void *fence))
+void esplus_picture_fences(int (*state)(void *fence), void (*drop)(void *fence))
 {
     mp_mutex_lock(&frames.lock);
-    frames.fence_done = done;
+    frames.fence_state = state;
     frames.fence_drop = drop;
     mp_mutex_unlock(&frames.lock);
 }
