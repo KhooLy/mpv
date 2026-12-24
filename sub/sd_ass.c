@@ -49,6 +49,7 @@
 #ifdef __linux__
 #include <sys/resource.h>
 #endif
+#include "video/out/tizen_steps.h"
 #if HAVE_TIZEN_ESPLUS
 #ifdef __GLIBC__
 #include <malloc.h>
@@ -65,7 +66,7 @@
 // Further while the finished frames are small: a sign can take three times as long
 // to draw as it is on screen, and the quiet seconds before it have time to spare.
 #define RENDER_AHEAD_MAX_SEC 2.0
-#define RENDER_AHEAD_BYTES (80 << 20)
+#define RENDER_AHEAD_BYTES esplus_memory_for(80 << 20)
 // One worker alone while there is more time than the first, two down to the second.
 // All of them started at once when a heavy sign came in reach, 2 s before it was due,
 // and for 0.1 s the picture, the GPU and the TV's decoder got nothing done.

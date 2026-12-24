@@ -40,6 +40,7 @@
 
 #include "common/common.h"
 #include "osdep/threads.h"
+#include "osdep/timer.h"
 #include "packer.h"
 #include "nv_engine.h"
 #include "img_convert.h"
@@ -50,7 +51,11 @@
 
 // Memory of finished pictures, kept for the next ones.
 #define KEEP_BLOCKS 128
-#define KEEP_BYTES (48 << 20)   // at most this much unused
+#if HAVE_TIZEN_ESPLUS
+#define KEEP_BYTES esplus_memory_for(48 << 20) // at most this much unused
+#else
+#define KEEP_BYTES (48 << 20)
+#endif
 
 struct mp_sub_packer {
     struct sub_bitmap *cached_parts; // only for the array memory
@@ -120,11 +125,30 @@ static struct {                 // mem.lock
     uint8_t state[STORE_UNITS];
     uint16_t len[STORE_UNITS];  // of the picture that starts here
     int num_wanted, num_idle;   // idle: made and not used
-} store;
+    int num_used, most_used;    // most: since the last look at the free memory
+    int most_idle;              // while memory is low, else -1
+    int64_t looked;
+} store = {.most_idle = -1};
+
+#define LOOK_NS MP_TIME_S_TO_NS(5)
 
 static int store_most_idle(void)
 {
-    return mem.packers ? KEEP_BYTES / STORE_UNIT : 0;
+    int most = mem.packers ? KEEP_BYTES / STORE_UNIT : 0;
+    return store.most_idle < 0 ? most : MPMIN(most, store.most_idle);
+}
+
+// When the TV is short of memory, only what the last seconds needed is kept: the
+// system would push the rest out anyway, and fetch it back when a frame wants it.
+static void store_look(void)
+{
+    int needed = store.most_used - store.num_used;
+    store.most_used = store.num_used;
+    mp_mutex_unlock(&mem.lock);
+    bool low = esplus_memory_low();
+    mp_mutex_lock(&mem.lock);
+    store.most_idle = low ? MPMAX(needed, 0) + (2 << 20) / STORE_UNIT : -1;
+    store.looked = mp_time_ns();
 }
 
 static MP_THREAD_VOID store_thread(void *arg)
@@ -162,8 +186,12 @@ static MP_THREAD_VOID store_thread(void *arg)
                 store.used[i] = false;
                 store.state[i] = UNIT_NONE;
             }
-        } else {
+        } else if (store.num_idle <= (2 << 20) / STORE_UNIT) {
             mp_cond_wait(&store.wake, &mem.lock);
+        } else if (mp_time_ns() - store.looked >= LOOK_NS) {
+            store_look();
+        } else {
+            mp_cond_timedwait(&store.wake, &mem.lock, LOOK_NS);
         }
     }
     MP_THREAD_RETURN();
@@ -218,6 +246,8 @@ static uint8_t *store_get(size_t need, size_t *size)
             }
         }
         store.len[at] = num;
+        store.num_used += num;
+        store.most_used = MPMAX(store.most_used, store.num_used);
         if (wait)
             mp_cond_signal(&store.wake);
         for (int n = at; n < at + num; n++) {
@@ -239,9 +269,13 @@ static bool store_done(uint8_t *data)
     int at = (data - store.base) / STORE_UNIT;
     for (int n = at; n < at + store.len[at]; n++)
         store.used[n] = false;
+    // The first ones to be kept: from now on the thread looks at the free memory.
+    bool first = store.num_idle <= (2 << 20) / STORE_UNIT;
     store.num_idle += store.len[at];
+    store.num_used -= store.len[at];
     store.len[at] = 0;
-    if (store.num_idle > store_most_idle())
+    if (store.num_idle > store_most_idle() ||
+        (first && store.num_idle > (2 << 20) / STORE_UNIT))
         mp_cond_signal(&store.wake);
     return true;
 }

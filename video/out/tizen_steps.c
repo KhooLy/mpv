@@ -30,6 +30,33 @@
 
 _Atomic int esplus_fix = ESPLUS_FIX_DEFAULT;
 
+static int memory_mb(void)
+{
+    static _Atomic int mb;
+    if (!atomic_load(&mb)) {
+        long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+        atomic_store(&mb, pages > 0 && size > 0 ? MPMAX(pages / ((1 << 20) / size), 1) : 1700);
+    }
+    return atomic_load(&mb);
+}
+
+size_t esplus_memory_for(size_t bytes)
+{
+    return bytes / 1700 * MPCLAMP(memory_mb(), 400, 1700);
+}
+
+bool esplus_memory_low(void)
+{
+    char buf[512], *at;
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f)
+        return false;
+    buf[fread(buf, 1, sizeof(buf) - 1, f)] = 0;
+    fclose(f);
+    at = strstr(buf, "MemAvailable:"); // not in kernels before 3.14
+    return at && atoi(at + 13) / 1024 < memory_mb() / 16;
+}
+
 #define SLOW_NS MP_TIME_MS_TO_NS(25)
 #define MAX_STEPS 24
 

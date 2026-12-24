@@ -61,9 +61,11 @@ struct vertex_pt {
     float x, y;
 };
 
+#define UPLOAD_SETS 3
+
 struct texplane {
     struct ra_tex *tex;
-    struct ra_tex *spare[2];    // next_upload_tex()
+    struct ra_tex *sets[UPLOAD_SETS]; // tex is one of them, see next_upload_set()
     int w, h;
     bool flipped;
     // Tizen zero-copy (tbm_dr): this frame's plane is read straight from the
@@ -208,6 +210,9 @@ struct gl_video {
     // Tizen zero-copy self-check.
     int zc_check;          // MPV_TBM_CHECK=1: -1 unknown, 0 off, 1 on
     int64_t zc_stat_time;
+    void *upload_fence[UPLOAD_SETS]; // GLsync: the GPU has read that set
+    int upload_set;
+    bool upload_drawn;
     int zc_pics, zc_read, zc_read_bad, zc_texels_bad, zc_changed;
     // Subtitles over Samsung's video plane (esplus_sub_pts).
     bool esplus_lead_read, esplus_lead_on;
@@ -1140,6 +1145,71 @@ static void init_video(struct gl_video *p)
     gl_video_setup_hooks(p);
 }
 
+#if HAVE_TIZEN_ESPLUS
+static void upload_forget(struct gl_video *p)
+{
+    for (int i = 0; i < UPLOAD_SETS; i++) {
+        if (p->upload_fence[i])
+            ra_gl_get(p->ra)->DeleteSync(p->upload_fence[i]);
+        p->upload_fence[i] = NULL;
+    }
+    p->upload_set = 0;
+    p->upload_drawn = false;
+}
+
+static bool upload_done(struct gl_video *p, int set)
+{
+    GL *gl = ra_gl_get(p->ra);
+    if (p->upload_fence[set] &&
+        gl->ClientWaitSync(p->upload_fence[set], 0, 0) == GL_TIMEOUT_EXPIRED)
+        return false;
+    if (p->upload_fence[set])
+        gl->DeleteSync(p->upload_fence[set]);
+    p->upload_fence[set] = NULL;
+    return true;
+}
+
+// Writing a picture into textures that the GPU still reads the last one from makes the
+// driver wait for it or find new memory for all of it. So the next set of textures is
+// taken then, and made the first time. A GPU that keeps up never needs a second one.
+static void next_upload_set(struct gl_video *p)
+{
+    struct texplane *planes = p->image.planes;
+    if (!ra_is_gl(p->ra) || !ra_gl_get(p->ra)->FenceSync ||
+        !(atomic_load(&esplus_fix) & ESPLUS_FIX_UPLOAD))
+        return;
+    int now = p->upload_set, next = now;
+    for (int n = 0; n < p->plane_count; n++)
+        planes[n].sets[now] = planes[n].tex;
+    for (int i = 0; i < UPLOAD_SETS && !upload_done(p, next); i++)
+        next = (next + 1) % UPLOAD_SETS;
+    if (next == now)
+        return; // free, or all of them are in use
+    for (int n = 0; n < p->plane_count; n++) {
+        if (!planes[n].sets[next])
+            planes[n].sets[next] = ra_tex_create(p->ra, &planes[n].tex->params);
+        if (!planes[n].sets[next])
+            return;
+    }
+    for (int n = 0; n < p->plane_count; n++)
+        planes[n].tex = planes[n].sets[next];
+    p->upload_set = next;
+}
+
+// After the drawing that read the textures.
+static void upload_fence_used(struct gl_video *p)
+{
+    if (!p->upload_drawn)
+        return;
+    p->upload_drawn = false;
+    GL *gl = ra_gl_get(p->ra);
+    int set = p->upload_set;
+    if (p->upload_fence[set])
+        gl->DeleteSync(p->upload_fence[set]);
+    p->upload_fence[set] = gl->FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+}
+#endif
+
 static uint8_t *dr_data(struct dr_buffer *b)
 {
 #if HAVE_TIZEN_ESPLUS
@@ -1304,10 +1374,16 @@ static void uninit_video(struct gl_video *p)
 
     for (int n = 0; n < p->plane_count; n++) {
         struct texplane *plane = &vimg->planes[n];
+        for (int i = 0; i < UPLOAD_SETS; i++) {
+            if (plane->sets[i] == plane->tex)
+                plane->sets[i] = NULL;
+            ra_tex_free(p->ra, &plane->sets[i]);
+        }
         ra_tex_free(p->ra, &plane->tex);
-        for (int i = 0; i < MP_ARRAY_SIZE(plane->spare); i++)
-            ra_tex_free(p->ra, &plane->spare[i]);
     }
+#if HAVE_TIZEN_ESPLUS
+    upload_forget(p);
+#endif
     *vimg = (struct video_image){0};
 
     // Invalidate image_params to ensure that gl_video_config() will call
@@ -4323,6 +4399,7 @@ done:
     // Zero-copy buffers read by this frame go back to the decoder only once
     // the GPU has drawn it (the caller draws asynchronously).
     zc_fence_used(p);
+    upload_fence_used(p);
 #endif
 
     p->frames_rendered++;
@@ -4649,25 +4726,6 @@ void gl_video_perfdata(struct gl_video *p, struct voctrl_performance_data *out)
     frame_perf_data(p->pass_redraw, &out->redraw);
 }
 
-// The GPU can still be reading the last picture. Writing the next one into the same
-// texture makes the driver wait for it or find new memory for all of it, so the
-// textures take turns, like those of the subtitles.
-static void next_upload_tex(struct gl_video *p, struct texplane *plane)
-{
-#if HAVE_TIZEN_ESPLUS
-    if (!(atomic_load(&esplus_fix) & ESPLUS_FIX_UPLOAD))
-        return;
-    struct ra_tex *next = plane->spare[0];
-    if (!next)
-        next = ra_tex_create(p->ra, &plane->tex->params);
-    if (!next)
-        return;
-    plane->spare[0] = plane->spare[1];
-    plane->spare[1] = plane->tex;
-    plane->tex = next;
-#endif
-}
-
 // Returns false on failure.
 static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t id)
 {
@@ -4678,6 +4736,7 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
         // Drawn again (redraw without a cached frame): the GPU reads the
         // zero-copy buffer once more, so it needs a newer fence.
         zc_mark_used(p, vimg->mpi);
+        p->upload_drawn = !!p->upload_fence[p->upload_set];
 #endif
         return true;
     }
@@ -4819,8 +4878,13 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
         }
 #endif
 
-        next_upload_tex(p, plane);
         esplus_step(n ? "uploading the colour planes" : "uploading the brightness plane");
+#if HAVE_TIZEN_ESPLUS
+        if (n == 0)
+            next_upload_set(p);
+        p->upload_drawn = ra_is_gl(p->ra) && ra_gl_get(p->ra)->FenceSync &&
+                          (atomic_load(&esplus_fix) & ESPLUS_FIX_UPLOAD);
+#endif
         struct ra_tex_upload_params params = {
             .tex = plane->tex,
             .src = mpi->planes[n],
