@@ -72,6 +72,7 @@ struct dec_sub {
     int play_dir;
     int order;
     double last_pkt_pts;
+    bool late_ok; // see sub_set_late_ok()
     atomic_bool preload_attempted;
     double video_fps;
     double sub_speed;
@@ -386,6 +387,13 @@ void sub_read_packets(struct dec_sub *sub, double video_pts, bool force,
         if (st <= 0) {
             *packets_read = st < 0 || (sub->last_pkt_pts != MP_NOPTS_VALUE &&
                                        sub->last_pkt_pts > video_pts);
+            if (*packets_read) {
+                // (Without min_pts it doesn't tell how far the demuxer is.)
+                if (st == 0 || min_pts != MP_NOPTS_VALUE)
+                    sub->late_ok = false;
+            } else if (sub->late_ok && !force) {
+                *packets_read = true;
+            }
             break;
         }
 
@@ -423,6 +431,16 @@ void sub_redecode_cached_packets(struct dec_sub *sub)
         sub->sd->driver->decode(sub->sd, sub->cached_pkts[index]);
         ++index;
     }
+    mp_mutex_unlock(&sub->lock);
+}
+
+// The track was selected during playback: the video goes on until its packets have
+// been read up to the current position for the first time, and lines appear once
+// they are there. Ends with sub_reset(): after a seek, the video waits for them.
+void sub_set_late_ok(struct dec_sub *sub)
+{
+    mp_mutex_lock(&sub->lock);
+    sub->late_ok = true;
     mp_mutex_unlock(&sub->lock);
 }
 
@@ -507,6 +525,7 @@ void sub_reset(struct dec_sub *sub)
         sub->sd->driver->reset(sub->sd);
     sub->last_pkt_pts = MP_NOPTS_VALUE;
     sub->last_vo_pts = MP_NOPTS_VALUE;
+    sub->late_ok = false;
     destroy_cached_pkts(sub);
     demux_packet_pool_push(sub->packet_pool, sub->new_segment);
     sub->new_segment = NULL;

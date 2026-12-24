@@ -248,6 +248,9 @@ void reinit_sub(struct MPContext *mpctx, struct track *track)
     int order = get_order(mpctx, track);
     osd_set_sub(mpctx->osd, order, track->d_sub);
 
+    if (mpctx->playback_initialized && mpctx->restart_complete && !mpctx->paused)
+        sub_set_late_ok(track->d_sub);
+
     // When paused we have to wait for packets to be available.
     // Retry on a timeout until we get a packet. If still not successful,
     // then queue it for later in the playloop (but this will have a delay).

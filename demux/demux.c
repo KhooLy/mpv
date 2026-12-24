@@ -250,6 +250,11 @@ struct demux_internal {
     bool tracks_switched;       // thread needs to inform demuxer of this
     bool nav_refresh;           // thread needs to call desc->nav_refresh
 
+    // Set while the demuxer reads a part again that is still queued, for a newly
+    // selected stream (see initiate_refresh_seek()): timestamp where the queued
+    // packets end. NOPTS otherwise.
+    double catch_up_end;
+
     atomic_bool seeking;        // there's a seek queued; read unlocked
                                 // by demux_read_interrupted()
     int seek_flags;             // flags for next seek (if seeking==true)
@@ -385,6 +390,10 @@ struct demux_queue {
     double seek_start, seek_end;
     double last_pruned;     // timestamp of last pruned keyframe
 
+    // Sparse stream selected during playback: its packets were read up to here,
+    // while the other queues of the range go further. NOPTS if nothing is missing.
+    double complete_to;
+
     bool is_bof;            // started demuxing at beginning of file
     bool is_eof;            // received true EOF here
 
@@ -430,6 +439,8 @@ struct demux_stream {
     struct demux_packet *reader_head;   // points at current decoder position
     bool skip_to_keyframe;
     bool attached_picture_added;
+    bool final_eof;         // ds->eof is the end of the file, even while the
+                            // demuxer reads an earlier part again
     bool lazy_eof;          // last EOF returned to the reader was not the
                             // demuxer's EOF (non-eager stream or queue
                             // overflow), more packets may follow
@@ -707,6 +718,13 @@ static void update_seek_ranges(struct demux_cached_range *range)
             // value to exclude it from the valid range.)
             range->seek_start =
                 MP_PTS_MAX(range->seek_start, queue->last_pruned + 0.1);
+            range->is_bof = false;
+        }
+        if (queue->ds->selected && queue->complete_to != MP_NOPTS_VALUE &&
+            range->seek_end != MP_NOPTS_VALUE)
+        {
+            range->seek_end = MP_PTS_MIN(range->seek_end, queue->complete_to);
+            range->is_eof = false;
         }
     }
 
@@ -775,6 +793,7 @@ static void clear_queue(struct demux_queue *queue)
     queue->keyframe_first = NULL;
     queue->keyframe_latest = NULL;
     queue->seek_start = queue->seek_end = queue->last_pruned = MP_NOPTS_VALUE;
+    queue->complete_to = MP_NOPTS_VALUE;
 
     queue->correct_dts = queue->correct_pos = true;
     queue->last_pos = -1;
@@ -840,6 +859,7 @@ static void ds_clear_reader_queue_state(struct demux_stream *ds)
 {
     ds->reader_head = NULL;
     ds->eof = false;
+    ds->final_eof = false;
     ds->need_wakeup = true;
 }
 
@@ -968,6 +988,13 @@ static void update_stream_selection_state(struct demux_internal *in,
 
         if (!ds->selected)
             clear_queue(range->streams[ds->index]);
+
+        // The other ranges were read without this stream. The range's limits
+        // don't show that for a sparse one, and a seek there would lack its
+        // packets.
+        if (ds->selected && !ds->eager && !ds->sh->attached_picture &&
+            range != in->current_range)
+            clear_cached_range(in, range);
 
         update_seek_ranges(range);
     }
@@ -1806,10 +1833,96 @@ static void add_index_entry(struct demux_queue *queue, struct demux_packet *dp,
     };
 }
 
+// Whether packets were added to the queue before, so that re-read ones can be
+// recognized. (They may have been pruned since.)
+static bool queue_has_position(struct demux_queue *queue)
+{
+    return queue->last_pos != -1 || queue->last_dts != MP_NOPTS_VALUE;
+}
+
+// Call after queueing a seek to an earlier position than the end of the current
+// range, with ds->refreshing set for the streams that keep their packets. If a
+// stream lacks packets there, reading goes on up to the end of the queued
+// packets, even if the queues are full.
+static void begin_catch_up(struct demux_internal *in)
+{
+    double end = MP_NOPTS_VALUE;
+    bool missing = false;
+
+    for (int n = 0; n < in->num_streams; n++) {
+        struct demux_stream *ds = in->streams[n]->ds;
+        if (ds->selected && ds->eager)
+            end = MP_PTS_MAX(end, ds->queue->last_ts);
+    }
+
+    for (int n = 0; n < in->num_streams; n++) {
+        struct demux_stream *ds = in->streams[n]->ds;
+        if (!ds->selected)
+            continue;
+        if (end == MP_NOPTS_VALUE)
+            ds->queue->complete_to = MP_NOPTS_VALUE;
+        missing |= ds->queue->complete_to != MP_NOPTS_VALUE ||
+                   (ds->eager && (ds->queue->last_ts == MP_NOPTS_VALUE ||
+                                  ds->queue->last_ts < end - 1.0));
+    }
+
+    in->catch_up_end = missing ? end : MP_NOPTS_VALUE;
+}
+
+static void end_catch_up(struct demux_internal *in)
+{
+    if (in->catch_up_end == MP_NOPTS_VALUE)
+        return;
+    MP_VERBOSE(in, "caught up with the queued packets at %f\n", in->catch_up_end);
+    in->catch_up_end = MP_NOPTS_VALUE;
+    for (int n = 0; n < in->num_streams; n++)
+        in->current_range->streams[n]->complete_to = MP_NOPTS_VALUE;
+    update_seek_ranges(in->current_range);
+}
+
+// Call for each packet read from a non-sparse stream.
+static void update_catch_up(struct demux_internal *in, double ts)
+{
+    if (in->catch_up_end == MP_NOPTS_VALUE)
+        return;
+
+    bool behind = false;
+    for (int n = 0; n < in->num_streams; n++) {
+        struct demux_stream *ds = in->streams[n]->ds;
+        behind |= ds->selected && ds->eager && ds->refreshing;
+    }
+
+    // (A stream which ended earlier than the others never reaches its position.)
+    if (!behind || (ts != MP_NOPTS_VALUE && ts > in->catch_up_end + 0.5)) {
+        end_catch_up(in);
+        return;
+    }
+
+    if (ts == MP_NOPTS_VALUE)
+        return;
+
+    // Leave some room for reordered timestamps and imprecise interleaving.
+    ts -= 0.5;
+    bool changed = false;
+    for (int n = 0; n < in->num_streams; n++) {
+        struct demux_queue *queue = in->current_range->streams[n];
+        if (queue->complete_to != MP_NOPTS_VALUE && ts >= queue->complete_to + 0.5) {
+            queue->complete_to = ts;
+            changed = true;
+        }
+    }
+    if (changed)
+        update_seek_ranges(in->current_range);
+}
+
 // Check whether the next range in the list is, and if it appears to overlap,
 // try joining it into a single range.
 static void attempt_range_joining(struct demux_internal *in)
 {
+    // The demuxer is not at the end of the current range yet.
+    if (in->catch_up_end != MP_NOPTS_VALUE)
+        return;
+
     struct demux_cached_range *current = in->current_range;
     struct demux_cached_range *next = NULL;
     double next_dist = INFINITY;
@@ -1932,9 +2045,13 @@ static void attempt_range_joining(struct demux_internal *in)
         q1->seek_end = q2->seek_end;
         q1->correct_dts &= q2->correct_dts;
         q1->correct_pos &= q2->correct_pos;
-        q1->last_pos = q2->last_pos;
-        q1->last_dts = q2->last_dts;
-        q1->last_ts = q2->last_ts;
+        q1->complete_to = q2->complete_to;
+        // (A sparse stream may have no packets there.)
+        if (q2->tail) {
+            q1->last_pos = q2->last_pos;
+            q1->last_dts = q2->last_dts;
+            q1->last_ts = q2->last_ts;
+        }
         q1->keyframe_latest = q2->keyframe_latest;
         q1->is_eof = q2->is_eof;
 
@@ -1964,7 +2081,7 @@ static void attempt_range_joining(struct demux_internal *in)
         free_index(q2);
 
         // For moving demuxer position.
-        ds->refreshing = ds->selected;
+        ds->refreshing = ds->selected && queue_has_position(q1);
     }
 
     for (int n = 0; n < next->num_metadata; n++) {
@@ -1979,6 +2096,7 @@ static void attempt_range_joining(struct demux_internal *in)
     in->seeking = true;
     in->seek_flags = SEEK_HR;
     in->seek_pts = next->seek_end - 1.0;
+    begin_catch_up(in);
 
     MP_VERBOSE(in, "ranges joined!\n");
 
@@ -2214,16 +2332,24 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
         // Resume reading once the old position was reached (i.e. we start
         // returning packets where we left off before the refresh).
         // If it's the same position, drop, but continue normally next time.
+        // The next packet of a sparse stream may be far after the old position,
+        // which is then not seen again.
+        bool after = false;
         if (queue->correct_dts) {
             ds->refreshing = dp->dts < queue->last_dts;
+            after = dp->dts > queue->last_dts;
         } else if (queue->correct_pos) {
             ds->refreshing = dp->pos < queue->last_pos;
+            after = dp->pos > queue->last_pos;
         } else {
             ds->refreshing = false; // should not happen
             MP_WARN(in, "stream %d: demux refreshing failed\n", ds->index);
         }
-        drop = true;
+        drop = ds->eager || !after;
     }
+
+    if (ds->selected && ds->eager && !in->seeking)
+        update_catch_up(in, ts);
 
     if (drop) {
         demux_packet_pool_push(in->packet_pool, dp);
@@ -2272,6 +2398,7 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
     if (!ds->ignore_eof) {
         // obviously not true anymore
         ds->eof = false;
+        ds->final_eof = false;
         in->eof = false;
     }
 
@@ -2374,7 +2501,8 @@ static bool read_packet(struct demux_internal *in)
                 mark_stream_eof(ds); // let playback continue
             }
         }
-        refresh_more |= ds->refreshing;
+        // (A sparse stream may not see its old position again for minutes.)
+        refresh_more |= ds->refreshing && ds->eager;
         if (ds->eager && ds->queue->last_ts != MP_NOPTS_VALUE &&
             in->min_secs > 0 && ds->base_ts != MP_NOPTS_VALUE &&
             ds->queue->last_ts >= ds->base_ts &&
@@ -2396,7 +2524,13 @@ static bool read_packet(struct demux_internal *in)
 
     MP_TRACE(in, "bytes=%zd, read_more=%d prefetch_more=%d, refresh_more=%d\n",
              (size_t)total_fw_bytes, read_more, prefetch_more, refresh_more);
-    if (total_fw_bytes >= in->max_bytes) {
+    // Packets which are still queued are dropped when read again, so going on up to
+    // their end only adds those of the new stream. The normal limit would stop it
+    // (full queues are the normal state). There's still one, just in case.
+    bool full = total_fw_bytes >= in->max_bytes;
+    if (in->catch_up_end != MP_NOPTS_VALUE)
+        full = total_fw_bytes / 2 >= in->max_bytes;
+    if (full) {
         // if we hit the limit just by prefetching, simply stop prefetching
         if (!read_more) {
             in->hyst_active = in->hyst_secs > 0 || in->hyst_bytes > 0;
@@ -2439,8 +2573,9 @@ static bool read_packet(struct demux_internal *in)
     if (in->after_seek_to_start) {
         for (int n = 0; n < in->num_streams; n++) {
             struct demux_stream *ds = in->streams[n]->ds;
-            in->current_range->streams[n]->is_bof =
-                ds->selected && !ds->refreshing;
+            // (If refreshing, the queue has packets from before.)
+            if (!ds->refreshing)
+                in->current_range->streams[n]->is_bof = ds->selected;
         }
     }
 
@@ -2469,6 +2604,7 @@ static bool read_packet(struct demux_internal *in)
 
     if (!in->seeking) {
         if (eof) {
+            end_catch_up(in);
             for (int n = 0; n < in->num_streams; n++)
                 mark_stream_eof(in->streams[n]->ds);
             // If we had EOF previously, then don't wakeup (avoids wakeup loop)
@@ -2917,7 +3053,7 @@ static int dequeue_packet(struct demux_stream *ds, double min_pts,
         // while the demuxer can still read. Backward demuxing signals BOF
         // this way, which is final.
         if (eof)
-            ds->lazy_eof = !in->eof && !in->back_demuxing;
+            ds->lazy_eof = !in->eof && !ds->final_eof && !in->back_demuxing;
         return eof ? -1 : 0;
     }
 
@@ -3624,6 +3760,7 @@ static struct demuxer *open_given_type(struct mpv_global *global,
         .highest_av_pts = MP_NOPTS_VALUE,
         .seeking_in_progress = MP_NOPTS_VALUE,
         .demux_ts = MP_NOPTS_VALUE,
+        .catch_up_end = MP_NOPTS_VALUE,
         .owns_stream = !params->external_stream,
     };
     mp_mutex_init(&in->lock);
@@ -3838,6 +3975,7 @@ void demux_flush(demuxer_t *demuxer)
         ds->refreshing = false;
         ds->eof = false;
     }
+    in->catch_up_end = MP_NOPTS_VALUE;
     in->eof = false;
     in->seeking = false;
     mp_mutex_unlock(&in->lock);
@@ -3884,6 +4022,7 @@ static void switch_current_range(struct demux_internal *in,
         ds->refreshing = false;
         ds->eof = false;
     }
+    in->catch_up_end = MP_NOPTS_VALUE;
 
     // No point in keeping any junk (especially if old current_range is empty).
     free_empty_cached_ranges(in);
@@ -4072,8 +4211,9 @@ static void execute_cache_seek(struct demux_internal *in,
         for (int n = 0; n < in->num_streams; n++) {
             struct demux_stream *ds = in->streams[n]->ds;
 
-            ds->refreshing = ds->selected;
+            ds->refreshing = ds->selected && queue_has_position(ds->queue);
         }
+        begin_catch_up(in);
 
         MP_VERBOSE(in, "resuming demuxer to end of cached range\n");
     }
@@ -4085,6 +4225,9 @@ static void switch_to_fresh_cache_range(struct demux_internal *in)
 {
     if (!in->seekable_cache && in->current_range) {
         clear_cached_range(in, in->current_range);
+        for (int n = 0; n < in->num_streams; n++)
+            in->streams[n]->ds->refreshing = false;
+        in->catch_up_end = MP_NOPTS_VALUE;
         return;
     }
 
@@ -4204,7 +4347,9 @@ struct sh_stream *demuxer_stream_by_demuxer_id(struct demuxer *d,
 // perceived by the user), by making the stream return packets from the
 // current position
 // On a switch, it seeks back, and then grabs all packets that were
-// "missing" from the packet queue of the newly selected stream.
+// "missing" from the packet queue of the newly selected stream. The other
+// streams keep their packets and go on from them in the meantime: what is read
+// again of them is dropped, until the position where their queues end.
 static void initiate_refresh_seek(struct demux_internal *in,
                                   struct demux_stream *stream,
                                   double start_ts)
@@ -4224,6 +4369,15 @@ static void initiate_refresh_seek(struct demux_internal *in,
         if (ds->type == STREAM_VIDEO || ds->type == STREAM_AUDIO)
             start_ts = MP_PTS_MIN(start_ts, ds->base_ts);
 
+        // Another stream was still catching up: continue where it is, or before.
+        // (1 second is subtracted below.)
+        if (in->catch_up_end != MP_NOPTS_VALUE && ds != stream) {
+            if (ds->eager)
+                start_ts = MP_PTS_MIN(start_ts, ds->queue->last_ts);
+            if (ds->queue->complete_to != MP_NOPTS_VALUE)
+                start_ts = MP_PTS_MIN(start_ts, ds->queue->complete_to + 1.0);
+        }
+
         // If there were no other streams selected, we can use a normal seek.
         normal_seek &= stream == ds;
 
@@ -4239,17 +4393,23 @@ static void initiate_refresh_seek(struct demux_internal *in,
             return;
         }
 
+        start_ts -= 1.0; // small offset to get correct overlap
+
         for (int n = 0; n < in->num_streams; n++) {
             struct demux_stream *ds = in->streams[n]->ds;
 
             bool correct_pos = ds->queue->correct_pos;
             bool correct_dts = ds->queue->correct_dts;
 
-            // We need to re-read all packets anyway, so discard the buffered
-            // data. (In theory, we could keep the packets, and be able to use
-            // it for seeking if partially read streams are deselected again,
-            // but this causes other problems like queue overflows when
-            // selecting a new stream.)
+            if (ds != stream && !in->back_demuxing) {
+                ds->refreshing = ds->selected && queue_has_position(ds->queue);
+                ds->final_eof = ds->eof && in->eof;
+                continue;
+            }
+
+            // The new stream starts empty. Backward demuxing has its own state
+            // for each queue, so it reads everything again.
+            ds->refreshing = false;
             ds_clear_reader_queue_state(ds);
             clear_queue(ds->queue);
 
@@ -4264,11 +4424,19 @@ static void initiate_refresh_seek(struct demux_internal *in,
                 ds->queue->last_pos = ds->last_ret_pos;
                 ds->queue->last_dts = ds->last_ret_dts;
             }
-
-            update_seek_ranges(in->current_range);
         }
 
-        start_ts -= 1.0; // small offset to get correct overlap
+        // The seek ranges take the packets of sparse streams for granted.
+        if (!stream->eager && !stream->sh->attached_picture && !in->back_demuxing) {
+            if (start_ts > demux->start_time)
+                stream->queue->last_pruned = start_ts;
+            stream->queue->complete_to = start_ts;
+        }
+
+        in->catch_up_end = MP_NOPTS_VALUE;
+        if (!in->back_demuxing)
+            begin_catch_up(in);
+        update_seek_ranges(in->current_range);
     }
 
     MP_VERBOSE(in, "refresh seek to %f\n", start_ts);
