@@ -997,6 +997,7 @@ static struct {
 
 int esplus_test_drop_late; // test: 1 leaves the player's own rule
 int esplus_test_all_workers; // test: 1 starts all the subtitle threads at once
+int esplus_test_send_all; // test: 1 leaves nothing out on the way to a jump's target
 
 // What goes into the TV's video decoder and what comes out, whoever shows it. A picture
 // that went in and is not among those that come out before the next one is skipped.
@@ -1575,7 +1576,7 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
     // told, so the way from the keyframe to the target took as long as playing
     // it. Leaving out what nothing refers to made 5.8 s into 1.8 (HEVC).
     if (type == ESPLUS_VIDEO && e->skip_to > 0 && pts != MP_NOPTS_VALUE &&
-        pts < e->skip_to - 0.1 && unreferenced(e->vinfo.mime, data, len))
+        !esplus_test_send_all && pts < e->skip_to - 0.1 && unreferenced(e->vinfo.mime, data, len))
     {
         res = ESPLUS_OK;
         goto done;
