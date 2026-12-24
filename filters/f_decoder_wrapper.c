@@ -1202,6 +1202,8 @@ static void lower_decoder(struct priv *p)
 // That is when the first pictures are drawn, and the GPU took up to 130 ms longer for
 // them. So once playback is there, hardly faster than it plays, until the queue
 // holds a second or so. Not when it runs empty: then every picture counts.
+static void update_queue_config(struct priv *p);
+
 static void calm_refill(struct priv *p)
 {
     double fps = p->fps > 0 ? p->fps : 24;
@@ -1211,6 +1213,8 @@ static void calm_refill(struct priv *p)
     int fix = atomic_load(&esplus_fix);
     if (!p->refill_num && (fix & ESPLUS_FIX_NICE))
         lower_decoder(p);
+    if (!p->refill_num)
+        update_queue_config(p); // the option may have changed
     int64_t now = mp_time_ns();
     p->refill_num++;
     int queued = mp_async_queue_get_frames(p->queue);
@@ -1499,6 +1503,19 @@ static void update_queue_config(struct priv *p)
         .max_samples = p->queue_opts->max_samples,
         .max_duration = p->queue_opts->max_duration,
     };
+#if HAVE_TIZEN_ESPLUS
+    // Pictures of a decoder on the CPU: 1080p with 10 bits has 6 MB each, and those that
+    // the GPU reads in place cannot be swapped out. 170 MB are a second and more of it, on
+    // the TV this was made on; a TV with less memory keeps less, but never fewer than
+    // playback starts with. (The TV's own decoder keeps its pictures itself.)
+    if (p->header->type == STREAM_VIDEO && p->codec &&
+        (atomic_load(&esplus_fix) & ESPLUS_FIX_QUEUE))
+    {
+        int64_t least = (ESPLUS_JUMP_LEAD + 2) * (int64_t)p->codec->disp_w * p->codec->disp_h * 7 / 2;
+        int64_t most = MPMAX(least, (int64_t)esplus_memory_for(170 << 20));
+        cfg.max_bytes = MPMIN(cfg.max_bytes, most);
+    }
+#endif
     mp_async_queue_set_config(p->queue, cfg);
 }
 
