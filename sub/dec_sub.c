@@ -543,9 +543,19 @@ int sub_control(struct dec_sub *sub, enum sd_ctrl cmd, void *arg)
     }
     case SD_CTRL_UPDATE_OPTS: {
         uint64_t flags = *(uint64_t *)arg;
-        if (m_config_cache_update(sub->opts_cache))
+        struct mp_subtitle_shared_opts was = *sub->shared_opts;
+        bool changed = m_config_cache_update(sub->opts_cache);
+        if (changed)
             update_subtitle_speed(sub);
         m_config_cache_update(sub->shared_opts_cache);
+        const struct mp_subtitle_shared_opts *is = sub->shared_opts;
+        int n = sub->order > 0 ? 1 : 0;
+        sub->sd->only_moved =
+            !changed && !(flags & (UPDATE_SUB_HARD | UPDATE_SUB_FILT)) &&
+            was.sub_pos[n] != is->sub_pos[n] && was.sub_delay[n] == is->sub_delay[n] &&
+            was.sub_scale[n] == is->sub_scale[n] &&
+            was.sub_visibility[n] == is->sub_visibility[n] &&
+            was.ass_style_override[n] == is->ass_style_override[n];
         propagate = true;
         if (flags & UPDATE_SUB_HARD) {
             // forget about the previous preload because

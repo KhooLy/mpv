@@ -74,6 +74,9 @@
 // With this much ready, no more workers than the frames take. After a jump nothing is
 // ready: filling it all up at full speed kept the GPU from its first pictures.
 #define NEEDED_WORKERS_SEC 0.3
+// When the subtitles only move up or down, frames that are ready stay good this long,
+// and later until their replacement is there.
+#define MOVED_SEC 0.25
 // Below this the render scale goes down, if frames take too long.
 #define RENDER_AHEAD_LOW_SEC 0.25
 #define ASYNC_ENABLE_SEC 0.020
@@ -90,6 +93,7 @@ struct render_entry {
     double pts;
     long long ts;
     uint64_t serial;
+    unsigned gen; // of the settings it was made with
     bool dep;
     struct sub_bitmaps *bm;
 };
@@ -136,6 +140,7 @@ struct sd_ass_priv {
     struct ass_track *ass_track;
     struct ass_track *shadow_track; // for --sub-ass=no rendering
     bool ass_configured;
+    bool moved; // only the vertical position is new
     bool is_converted;
     struct lavc_conv *converter;
     struct sd_filter **filters;
@@ -1391,7 +1396,10 @@ static MP_THREAD_VOID worker_main(void *arg)
                      ctx->sched - base > TWO_WORKERS_SEC ? 2 : MAX_WORKERS;
         int table = wanted;
         (void)table;
-        if (ctx->sched - base > NEEDED_WORKERS_SEC)
+        bool covered = false; // by one that will do until this one is made
+        for (int n = 0; n < ctx->num_queue; n++)
+            covered |= fabs(ctx->queue[n].pts - ctx->sched) < ctx->step / 2;
+        if (covered || ctx->sched - base > NEEDED_WORKERS_SEC)
             wanted = MPMIN(wanted, needed);
 #if HAVE_TIZEN_ESPLUS
         if (esplus_test_all_workers)
@@ -1406,7 +1414,8 @@ static MP_THREAD_VOID worker_main(void *arg)
         // Never what is ready, whatever moved `sched` back.
         bool ready = false;
         for (int n = 0; n < ctx->num_queue; n++)
-            ready |= fabs(ctx->queue[n].pts - pts) < ctx->step / 2;
+            ready |= fabs(ctx->queue[n].pts - pts) < ctx->step / 2 &&
+                     ctx->queue[n].gen == ctx->cfg.gen;
         if (ready)
             continue;
 
@@ -1488,10 +1497,14 @@ static MP_THREAD_VOID worker_main(void *arg)
         if (ctx->epoch == epoch && !ctx->paused) {
             ctx->async_ema = ctx->async_ema > 0 ? ctx->async_ema * 0.9 + took * 0.1 : took;
             ctx->async_peak = MPMAX(took, ctx->async_peak * 0.9);
+            for (int n = ctx->num_queue - 1; n >= 0; n--) {
+                if (fabs(ctx->queue[n].pts - pts) < ctx->step / 2)
+                    queue_drop(ctx, n); // made before the subtitles moved
+            }
             if (ctx->num_queue == MAX_QUEUE)
                 queue_drop(ctx, 0);
             ctx->queue[ctx->num_queue++] = (struct render_entry){
-                .pts = pts, .ts = ts, .serial = ++ctx->serial, .dep = dep, .bm = bm,
+                .pts = pts, .ts = ts, .serial = ++ctx->serial, .gen = cfg.gen, .dep = dep, .bm = bm,
             };
         } else {
             talloc_free(bm);
@@ -1883,8 +1896,9 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
         ctx->render_scale = sd->opts->ass_render_scale;
     rs = ctx->render_scale;
     if (!ctx->ass_configured || !osd_res_equals(old_osd, ctx->osd) ||
-        ctx->applied_scale != rs)
+        ctx->applied_scale != rs || ctx->moved)
     {
+        ctx->moved = false;
         struct mp_osd_res sdim = scale_dim(dim, rs);
         // Only the scale: that touches this thread's renderer, not the track.
         bool only_scale = ctx->ass_configured && osd_res_equals(old_osd, ctx->osd) &&
@@ -2336,6 +2350,24 @@ static int control(struct sd *sd, enum sd_ctrl cmd, void *arg)
         return CONTROL_OK;
     case SD_CTRL_UPDATE_OPTS: {
         uint64_t flags = *(uint64_t *)arg;
+        // The player's controls push the subtitles up and let them down again. Making
+        // everything ahead anew for that, at once, stopped the picture.
+        if (sd->only_moved && ctx->num_workers && ctx->ass_configured) {
+            mp_mutex_lock(&ctx->mu);
+            bool gently = ctx->cfg_valid && !ctx->cfg.converted && !ctx->cfg.nv_on;
+#if HAVE_TIZEN_ESPLUS
+            gently &= esplus_test_all_workers != 2;
+#endif
+            if (gently) {
+                ctx->cfg.gen++;
+                ctx->sched = MPMIN(ctx->sched, ctx->req_pts + MOVED_SEC);
+                ctx->moved = true;
+                mp_cond_broadcast(&ctx->cv);
+            }
+            mp_mutex_unlock(&ctx->mu);
+            if (gently)
+                return CONTROL_OK;
+        }
         async_pause(sd);
         if (flags & UPDATE_SUB_FILT) {
             filters_destroy(sd);

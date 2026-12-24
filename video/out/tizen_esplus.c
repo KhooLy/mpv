@@ -1019,6 +1019,7 @@ static struct {
     struct mp_log *log; // the running player's
 } trace = {.lock = MP_STATIC_MUTEX_INITIALIZER};
 
+static atomic_int heard;
 static int on_decoder_buffer(void *pad, void *info, void *ud)
 {
     // GstPadProbeInfo: type, id, data. GstBuffer: a GstMiniObject (36 bytes here), the
@@ -1064,8 +1065,8 @@ static int on_decoder_buffer(void *pad, void *info, void *ud)
                 "pictures: %d, before it %d %d %d | %u in, %u out\n", lost, played,
                 gap[0], gap[1], gap[2], gap[3], in, out);
     if (tell && trace.log) {
-        mp_info(trace.log, "TV decoder: %.0f s, %u in, %u out, %u skipped\n",
-                played, in, out, skipped);
+        mp_info(trace.log, "TV decoder: %.0f s, %u in, %u out, %u skipped, %d notes heard\n",
+                played, in, out, skipped, atomic_load(&heard));
     }
     return 1;
 }
@@ -1073,13 +1074,13 @@ static int on_decoder_buffer(void *pad, void *info, void *ud)
 // Test only: what the TV's decoder itself says about buffers it leaves out. GStreamer's
 // own log, only the decoder plugin's part of it, only the lines about that.
 static const char *(*debug_text)(void *message);
+static atomic_int heard;
 
 static void on_gst_debug(void *category, int level, const char *file, const char *function,
                          int line, void *object, void *message, void *ud)
 {
     static atomic_int num;
-    if (!file || !strstr(file, "omx"))
-        return;
+    atomic_fetch_add(&heard, 1);
     const char *text = debug_text(message);
     if (!text || !(strstr(text, "SKIP") || strstr(text, "drop") || strstr(text, "Drop") ||
                    strstr(text, "iscard") || strstr(text, "skip")))
