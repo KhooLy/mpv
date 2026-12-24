@@ -63,6 +63,7 @@ struct vertex_pt {
 
 struct texplane {
     struct ra_tex *tex;
+    struct ra_tex *spare[2];    // next_upload_tex()
     int w, h;
     bool flipped;
     // Tizen zero-copy (tbm_dr): this frame's plane is read straight from the
@@ -501,7 +502,7 @@ static OPT_STRING_VALIDATE_FUNC(validate_target_gamut);
 const struct m_sub_options gl_video_conf = {
     .opts = (const m_option_t[]) {
         {"esplus-test", OPT_INT(esplus_test), M_RANGE(0, 240)},
-        {"esplus-fix", OPT_INT(esplus_fix), M_RANGE(0, 7)},
+        {"esplus-fix", OPT_INT(esplus_fix), M_RANGE(0, 15)},
         {"gpu-dumb-mode", OPT_CHOICE(dumb_mode,
             {"auto", 0}, {"yes", 1}, {"no", -1})},
         {"gamma-factor", OPT_FLOAT(gamma), M_RANGE(0.1, 2.0)},
@@ -1304,6 +1305,8 @@ static void uninit_video(struct gl_video *p)
     for (int n = 0; n < p->plane_count; n++) {
         struct texplane *plane = &vimg->planes[n];
         ra_tex_free(p->ra, &plane->tex);
+        for (int i = 0; i < MP_ARRAY_SIZE(plane->spare); i++)
+            ra_tex_free(p->ra, &plane->spare[i]);
     }
     *vimg = (struct video_image){0};
 
@@ -4646,6 +4649,25 @@ void gl_video_perfdata(struct gl_video *p, struct voctrl_performance_data *out)
     frame_perf_data(p->pass_redraw, &out->redraw);
 }
 
+// The GPU can still be reading the last picture. Writing the next one into the same
+// texture makes the driver wait for it or find new memory for all of it, so the
+// textures take turns, like those of the subtitles.
+static void next_upload_tex(struct gl_video *p, struct texplane *plane)
+{
+#if HAVE_TIZEN_ESPLUS
+    if (!(atomic_load(&esplus_fix) & ESPLUS_FIX_UPLOAD))
+        return;
+    struct ra_tex *next = plane->spare[0];
+    if (!next)
+        next = ra_tex_create(p->ra, &plane->tex->params);
+    if (!next)
+        return;
+    plane->spare[0] = plane->spare[1];
+    plane->spare[1] = plane->tex;
+    plane->tex = next;
+#endif
+}
+
 // Returns false on failure.
 static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t id)
 {
@@ -4732,12 +4754,14 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
                         (int)(mpi->planes[n] - zc->tbm->data), mpi->stride[n]);
             }
             if (zc->flushed_id != id) {
+                esplus_step("handing the decoder's buffer to the GPU");
                 if (!tbm_dr_flush(zc->tbm, p->log)) {
                     timer_pool_stop(p->upload_timer);
                     goto error;
                 }
                 zc->flushed_id = id;
             }
+            esplus_step("mapping the decoder's buffer");
             struct ra_tex *tex = NULL;
             if (tbm_dr_texture(zc->tbm, p->ra, p->log))
                 tex = tbm_dr_plane(zc->tbm, p->ra, n, plane->w, plane->h);
@@ -4795,6 +4819,8 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
         }
 #endif
 
+        next_upload_tex(p, plane);
+        esplus_step(n ? "uploading the colour planes" : "uploading the brightness plane");
         struct ra_tex_upload_params params = {
             .tex = plane->tex,
             .src = mpi->planes[n],

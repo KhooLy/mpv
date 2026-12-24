@@ -10,6 +10,7 @@
  */
 
 #include <dirent.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -46,6 +47,43 @@ static struct {
 static atomic_llong watch_since;
 static atomic_int watch_tid;
 static _Atomic(const char *) watch_step;
+
+// Test: a fence after the picture, watched from outside. Whether the GPU was busy all
+// that time or had nothing to do tells a GPU with too much work from work that does
+// not get to it.
+static struct {
+    void *(*create)(void *, unsigned, const int *);
+    unsigned (*destroy)(void *, void *);
+    int (*wait)(void *, void *, int, uint64_t);
+    void *display;
+    _Atomic(void *) fence;      // made by the drawing thread, dropped by the watching one
+    atomic_llong since;
+} gpu;
+
+static void watch_gpu(void)
+{
+    if (atomic_load(&gpu.fence))
+        return; // still at the one before
+    static bool tried;
+    if (!tried) {
+        tried = true;
+        void *egl = dlopen("libEGL.so.1", RTLD_NOW);
+        void *(*display)(void) = egl ? dlsym(egl, "eglGetCurrentDisplay") : NULL;
+        void *(*get)(const char *) = egl ? dlsym(egl, "eglGetProcAddress") : NULL;
+        if (display && get) {
+            gpu.display = display();
+            gpu.destroy = get("eglDestroySyncKHR");
+            gpu.wait = get("eglClientWaitSyncKHR");
+            if (gpu.display && gpu.destroy && gpu.wait)
+                gpu.create = get("eglCreateSyncKHR");
+        }
+    }
+    void *fence = gpu.create ? gpu.create(gpu.display, 0x30F9, NULL) : NULL;
+    if (fence) {
+        atomic_store(&gpu.since, mp_time_ns());
+        atomic_store(&gpu.fence, fence); // whoever asked for the picture flushes
+    }
+}
 
 static int64_t thread_cpu(void)
 {
@@ -92,7 +130,7 @@ static void read_vm(long long v[NUM_VM])
     }
 }
 
-static void note_threads(int64_t since, const long long vm[NUM_VM])
+static void note_threads(int64_t since, const char *step, const long long vm[NUM_VM])
 {
     char line[1800] = "";
     size_t len = 0;
@@ -110,9 +148,10 @@ static void note_threads(int64_t since, const long long vm[NUM_VM])
             continue;
         *end = 0;
         char state = end[2];
-        // Of the others only those that want a core or wait for a lock or for memory.
+        // Of the others only the GPU driver's, and those that want a core or wait for a
+        // lock or for memory.
         if (tid != drawing && state == 'S' && !strstr(where, "rwsem") &&
-            !strstr(where, "mutex"))
+            !strstr(where, "mutex") && strncmp(name + 1, "mali", 4))
             continue;
         if (tid == drawing) {
             read_task(tid, "syscall", call, sizeof(call)); // number, first arguments
@@ -133,11 +172,14 @@ static void note_threads(int64_t since, const long long vm[NUM_VM])
         closedir(dir);
     long long now[NUM_VM];
     read_vm(now);
-    const char *step = atomic_load(&watch_step);
+    // Busy percent of the GPU in its last 20 ms or less.
+    char load[32];
+    read_file("/sys/class/misc/mali0/device/dvfs_usage", load, sizeof(load));
+    load[strcspn(load, "\n")] = 0;
     // Not through mpv's log, which can go away while this thread runs.
-    fprintf(stderr, "stall: %.0f ms so far in \"%s\" |%s | in the last second: %lld waits for "
+    fprintf(stderr, "stall: %.0f ms so far in \"%s\" | GPU busy %s%% |%s | in the last second: %lld waits for "
             "free memory, %lld pages looked at for it, %lld from swap, %lld to swap, "
-            "%lld read from disk\n", (mp_time_ns() - since) / 1e6, step ? step : "", line,
+            "%lld read from disk\n", (mp_time_ns() - since) / 1e6, step ? step : "", load, line,
             now[STALLS] - vm[STALLS], now[SCANNED] - vm[SCANNED],
             now[SWAP_IN] - vm[SWAP_IN], now[SWAP_OUT] - vm[SWAP_OUT],
             now[MAJOR] - vm[MAJOR]);
@@ -147,7 +189,7 @@ static MP_THREAD_VOID watch_thread(void *arg)
 {
     mp_thread_set_name("stall-watch");
     long long vm[NUM_VM] = {0};
-    int64_t vm_at = 0, told = 0, told_at = 0;
+    int64_t vm_at = 0, told = 0, told_at = 0, gpu_told_at = 0;
     for (;;) {
         if (!(atomic_load(&esplus_fix) & ESPLUS_FIX_WATCH)) {
             mp_sleep_ns(MP_TIME_MS_TO_NS(500));
@@ -156,6 +198,24 @@ static MP_THREAD_VOID watch_thread(void *arg)
         }
         mp_sleep_ns(MP_TIME_MS_TO_NS(8));
         int64_t since = atomic_load(&watch_since), now = mp_time_ns();
+        void *fence = atomic_load(&gpu.fence);
+        if (fence) {
+            int64_t drawn = atomic_load(&gpu.since);
+            bool done = gpu.wait(gpu.display, fence, 0, 0) != 0x30F5; // timeout
+            if (!done && now - drawn > MP_TIME_MS_TO_NS(40) &&
+                now - gpu_told_at > MP_TIME_MS_TO_NS(40))
+            {
+                gpu_told_at = now;
+                note_threads(drawn, "the GPU after the picture", vm);
+            }
+            if (done || now - drawn > MP_TIME_S_TO_NS(2)) {
+                if (now - drawn > MP_TIME_MS_TO_NS(50))
+                    fprintf(stderr, "stall: the GPU was done %.0f ms after the picture was drawn%s\n",
+                            (now - drawn) / 1e6, done ? "" : ", or not at all");
+                gpu.destroy(gpu.display, fence);
+                atomic_store(&gpu.fence, NULL);
+            }
+        }
         if (!since || now - since < SLOW_NS) {
             if (!vm_at || now - vm_at > MP_TIME_S_TO_NS(1)) {
                 read_vm(vm);
@@ -167,7 +227,7 @@ static MP_THREAD_VOID watch_thread(void *arg)
             continue;
         told = since;
         told_at = now;
-        note_threads(since, vm);
+        note_threads(since, atomic_load(&watch_step), vm);
     }
     MP_THREAD_RETURN();
 }
@@ -212,6 +272,8 @@ void esplus_steps_end(void)
         return;
     cur.on = false;
     atomic_store(&watch_since, 0);
+    if (atomic_load(&esplus_fix) & ESPLUS_FIX_WATCH)
+        watch_gpu();
     int64_t end = mp_time_ns(), cpu = thread_cpu();
     if (!cur.num || end - cur.step[0].wall < SLOW_NS)
         return;
