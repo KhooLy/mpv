@@ -71,6 +71,9 @@
 // and for 0.1 s the picture, the GPU and the TV's decoder got nothing done.
 #define ONE_WORKER_SEC 1.2
 #define TWO_WORKERS_SEC 0.6
+// With this much ready, no more workers than the frames take. After a jump nothing is
+// ready: filling it all up at full speed kept the GPU from its first pictures.
+#define NEEDED_WORKERS_SEC 0.3
 // Below this the render scale goes down, if frames take too long.
 #define RENDER_AHEAD_LOW_SEC 0.25
 #define ASYNC_ENABLE_SEC 0.020
@@ -177,6 +180,7 @@ struct sd_ass_priv {
     double step;
     double sync_ema;
     double async_ema;
+    double async_peak; // the slowest of the last frames, fading
     double sched;
     double render_scale;
     double applied_scale;
@@ -1366,6 +1370,7 @@ static MP_THREAD_VOID worker_main(void *arg)
         }
 
         double r = ctx->async_ema > 0 ? ctx->async_ema : ctx->sync_ema;
+        int needed = MPMIN(1 + (int)(ctx->async_peak * 1.25 / ctx->step), MAX_WORKERS);
         double base = ctx->req_pts + MPMIN((now - ctx->req_time) / 1e9, 0.5);
         double lo = base + r;
         size_t bytes = queue_bytes(ctx);
@@ -1384,9 +1389,13 @@ static MP_THREAD_VOID worker_main(void *arg)
         // The same one each time: each has shapes of its own that the next frame needs again.
         int wanted = ctx->sched - base > ONE_WORKER_SEC ? 1 :
                      ctx->sched - base > TWO_WORKERS_SEC ? 2 : MAX_WORKERS;
+        int table = wanted;
+        (void)table;
+        if (ctx->sched - base > NEEDED_WORKERS_SEC)
+            wanted = MPMIN(wanted, needed);
 #if HAVE_TIZEN_ESPLUS
         if (esplus_test_all_workers)
-            wanted = MAX_WORKERS;
+            wanted = esplus_test_all_workers == 2 ? table : MAX_WORKERS;
 #endif
         if (w - ctx->workers >= wanted) {
             mp_cond_timedwait(&ctx->cv, &ctx->mu, 10000000LL);
@@ -1478,6 +1487,7 @@ static MP_THREAD_VOID worker_main(void *arg)
         ctx->stat_lost += mp_sub_packer_take_lost(w->packer);
         if (ctx->epoch == epoch && !ctx->paused) {
             ctx->async_ema = ctx->async_ema > 0 ? ctx->async_ema * 0.9 + took * 0.1 : took;
+            ctx->async_peak = MPMAX(took, ctx->async_peak * 0.9);
             if (ctx->num_queue == MAX_QUEUE)
                 queue_drop(ctx, 0);
             ctx->queue[ctx->num_queue++] = (struct render_entry){
