@@ -4480,7 +4480,8 @@ bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
     if (*kept)
         return true;
 #if HAVE_TIZEN_ESPLUS
-    atomic_store(&esplus_fix, p->opts.esplus_fix);
+    // Not p->opts: in dumb mode, the usual one here, that has only a few options.
+    atomic_store(&esplus_fix, ((struct gl_video_opts *)p->opts_cache->opts)->esplus_fix);
 #endif
     esplus_steps_begin(p->log, "a picture");
     p->yuv_target = true;
