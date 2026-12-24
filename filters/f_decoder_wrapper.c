@@ -266,6 +266,7 @@ struct priv {
     int64_t refill_since;     // see calm_refill()
     int64_t refill_next;
     int refill_num;
+    bool refill_rested;
     int64_t framedrop_logged; // last log of mpv's own decoder framedrop
     int dropped_frames; // total frames _probably_ dropped
     int extra_hw_frames; // extra surfaces retained outside the decoder
@@ -384,6 +385,7 @@ static void decf_reset(struct mp_filter *f)
     mp_mutex_unlock(&p->cache_lock);
 
     p->refill_since = p->refill_next = p->refill_num = 0;
+    p->refill_rested = false;
 
     p->coverart_returned = 0;
     p->eof_output = false;
@@ -1199,7 +1201,8 @@ static void calm_refill(struct priv *p)
 {
     double fps = p->fps > 0 ? p->fps : 24;
     if (!p->queue || p->header->type != STREAM_VIDEO || p->start_pts != MP_NOPTS_VALUE ||
-        p->refill_num > 3 * fps || esplus_test_full_speed || !esplus_sound_only())
+        p->refill_num > (esplus_test_full_speed == 2 ? 3 : 10) * fps ||
+        esplus_test_full_speed == 1 || !esplus_sound_only())
         return;
     int64_t now = mp_time_ns();
     if (!p->refill_num++) {
@@ -1216,12 +1219,19 @@ static void calm_refill(struct priv *p)
         return;
     }
     // At full speed up to what playback starts with, then hardly faster than it plays
-    // for a second and a half.
+    // until the queue is full: every burst makes the GPU's own work wait for a core.
     if (queued < ESPLUS_JUMP_LEAD || p->refill_next < now - MP_TIME_MS_TO_NS(200))
         p->refill_next = now;
+    // The first pictures are drawn right now, and with the decoder on every core the GPU's
+    // own work waited 100 ms for one. What is ready lasts for this rest.
+    if (queued >= ESPLUS_JUMP_LEAD && !p->refill_rested) {
+        p->refill_rested = true;
+        if (esplus_test_full_speed != 3)
+            p->refill_next = now + MP_TIME_MS_TO_NS(200);
+    }
     if (p->refill_next > now && queued >= ESPLUS_JUMP_LEAD)
-        mp_sleep_ns(MPMIN(p->refill_next - now, MP_TIME_MS_TO_NS(40)));
-    p->refill_next += (int64_t)(1e9 / ((now - p->refill_since < MP_TIME_S_TO_NS(2) ? 1.1 : 1.5) * fps));
+        mp_sleep_ns(MPMIN(p->refill_next - now, MP_TIME_MS_TO_NS(200)));
+    p->refill_next += (int64_t)(1e9 / (1.1 * fps));
 }
 #endif
 
