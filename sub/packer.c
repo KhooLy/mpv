@@ -114,12 +114,13 @@ static void trim_blocks(size_t most)
 // new pages in two seconds. So a thread of ordinary priority makes the pages, in one
 // piece of addresses that is mapped once: after that the map never changes for it.
 #define STORE_UNIT  (64 << 10)
-#define STORE_UNITS 2048        // 128 MB of addresses
+#define STORE_UNITS 4096        // 256 MB of addresses, half if there is no room
 #define STORE_PAGE  4096
 enum { UNIT_NONE, UNIT_WANTED, UNIT_MADE };
 static struct {                 // mem.lock
     bool tried;
     uint8_t *base;
+    int units;
     mp_cond wake, made;
     bool used[STORE_UNITS];
     uint8_t state[STORE_UNITS];
@@ -170,7 +171,7 @@ static MP_THREAD_VOID store_thread(void *arg)
                 mp_cond_broadcast(&store.made);
         } else if (store.num_idle > store_most_idle()) {
             // Give back from the far end; that only reads the memory map.
-            int end = STORE_UNITS;
+            int end = store.units;
             while (store.used[end - 1] || store.state[end - 1] != UNIT_MADE)
                 end--;
             int most = MPMIN(store.num_idle - store_most_idle(), 16), n = end;
@@ -197,28 +198,6 @@ static MP_THREAD_VOID store_thread(void *arg)
     MP_THREAD_RETURN();
 }
 
-// Called by a thread of ordinary priority: the new one gets the same.
-static void store_start(void)
-{
-    if (store.tried)
-        return;
-    store.tried = true;
-    void *base = mmap(NULL, STORE_UNITS * (size_t)STORE_UNIT, PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (base == MAP_FAILED)
-        return;
-    mp_cond_init(&store.wake);
-    mp_cond_init(&store.made);
-    store.base = base;
-    mp_thread thread;
-    if (mp_thread_create(&thread, store_thread, NULL)) {
-        munmap(base, STORE_UNITS * (size_t)STORE_UNIT);
-        store.base = NULL;
-        return;
-    }
-    mp_thread_detach(thread);
-}
-
 // NULL: no room, or no store.
 static uint8_t *store_get(size_t need, size_t *size)
 {
@@ -226,7 +205,7 @@ static uint8_t *store_get(size_t need, size_t *size)
     mp_mutex_lock(&mem.lock);
     // Rather where all pages are there already.
     for (int pass = 0; pass < 2 && at < 0 && store.base; pass++) {
-        for (int n = 0, run = 0; n < STORE_UNITS && at < 0; n++) {
+        for (int n = 0, run = 0; n < store.units && at < 0; n++) {
             bool fits = !store.used[n] && (pass || store.state[n] == UNIT_MADE);
             run = fits ? run + 1 : 0;
             if (run == num)
@@ -264,7 +243,7 @@ static uint8_t *store_get(size_t need, size_t *size)
 static bool store_done(uint8_t *data)
 {
     if (!store.base || data < store.base ||
-        data >= store.base + STORE_UNITS * (size_t)STORE_UNIT)
+        data >= store.base + store.units * (size_t)STORE_UNIT)
         return false;
     int at = (data - store.base) / STORE_UNIT;
     for (int n = at; n < at + store.len[at]; n++)
@@ -278,6 +257,55 @@ static bool store_done(uint8_t *data)
         (first && store.num_idle > (2 << 20) / STORE_UNIT))
         mp_cond_signal(&store.wake);
     return true;
+}
+
+#ifdef ASS_NV_API_MEMORY
+// libass draws the shapes with blocks as large, and gives back most of them when a
+// frame is done: both take what the other leaves, and the same limit is for both.
+static void *libass_get(size_t need)
+{
+    size_t size;
+    return atomic_load(&esplus_fix) & ESPLUS_FIX_STORE ? store_get(need, &size) : NULL;
+}
+
+static int libass_give(void *ptr, size_t size)
+{
+    mp_mutex_lock(&mem.lock);
+    bool ours = store_done(ptr);
+    mp_mutex_unlock(&mem.lock);
+    return ours;
+}
+#endif
+
+// Called by a thread of ordinary priority: the new one gets the same.
+static void store_start(void)
+{
+    if (store.tried)
+        return;
+    store.tried = true;
+    size_t size;
+    void *base = MAP_FAILED;
+    for (int n = STORE_UNITS; n >= STORE_UNITS / 2 && base == MAP_FAILED; n /= 2) {
+        store.units = n;
+        size = (n + 1) * (size_t)STORE_UNIT;    // one more to align it
+        base = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    }
+    if (base == MAP_FAILED)
+        return;
+    mp_cond_init(&store.wake);
+    mp_cond_init(&store.made);
+    store.base = (uint8_t *)MP_ALIGN_UP((uintptr_t)base, STORE_UNIT);
+    mp_thread thread;
+    if (mp_thread_create(&thread, store_thread, NULL)) {
+        munmap(base, size);
+        store.base = NULL;
+        return;
+    }
+    mp_thread_detach(thread);
+#ifdef ASS_NV_API_MEMORY
+    ass_nv_set_memory(libass_get, libass_give);
+#endif
 }
 #endif
 

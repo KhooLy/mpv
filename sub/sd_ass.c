@@ -51,9 +51,6 @@
 #endif
 #include "video/out/tizen_steps.h"
 #if HAVE_TIZEN_ESPLUS
-#ifdef __GLIBC__
-#include <malloc.h>
-#endif
 #include "video/out/tizen_esplus.h"
 #endif
 
@@ -1581,21 +1578,6 @@ static void workers_start(struct sd *sd)
     want = MPMIN(want, MAX_WORKERS);
     if (want <= 0)
         return;
-#if HAVE_TIZEN_ESPLUS && defined(__GLIBC__)
-    // Memory a frame frees is needed for the next one. By default all of it goes back to
-    // the system each time: thousands of new pages a frame, and whoever maps memory
-    // in this process waits for them.
-    static atomic_flag set = ATOMIC_FLAG_INIT;
-    if (!atomic_flag_test_and_set(&set)) {
-        mallopt(M_MMAP_THRESHOLD, 512 << 10);
-        mallopt(M_TRIM_THRESHOLD, 16 << 20);
-        // More than a thread's heap (1 MB): those are then kept, not grown again 4 KB at a time.
-        mallopt(M_TOP_PAD, 4 << 20);
-        // Samsung's libc gives the pages of a freed block back at once, whatever is set
-        // above. This option of theirs turns that off.
-        mallopt(-9, 1);
-    }
-#endif
     ctx->planned_workers = want;
     ctx->workers = talloc_zero_array(ctx, struct sub_worker, want);
     for (int n = 0; n < want; n++) {
