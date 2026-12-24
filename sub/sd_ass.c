@@ -381,8 +381,14 @@ static void add_subtitle_fonts(struct sd *sd)
         return;
     for (int i = 0; i < sd->attachments->num_entries; i++) {
         struct demux_attachment *f = &sd->attachments->entries[i];
-        if (attachment_is_font(sd->log, f))
-            ass_add_font(ctx->ass_library, f->name, f->data, f->data_size);
+        if (!attachment_is_font(sd->log, f))
+            continue;
+#ifdef ASS_NV_API_FONT_BORROWED
+        // sd->attachments goes after this decoder.
+        ass_add_font_borrowed(ctx->ass_library, f->name, f->data, f->data_size);
+#else
+        ass_add_font(ctx->ass_library, f->name, f->data, f->data_size);
+#endif
     }
 }
 
