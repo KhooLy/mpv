@@ -263,6 +263,8 @@ struct priv {
     bool catchup_skip;
     int catchup_out;          // pictures output since the last reset
     int catchup_skipped;      // packets skipped in the current run
+    int64_t refill_since;     // see calm_refill()
+    int refill_num;
     int64_t framedrop_logged; // last log of mpv's own decoder framedrop
     int dropped_frames; // total frames _probably_ dropped
     int extra_hw_frames; // extra surfaces retained outside the decoder
@@ -379,6 +381,8 @@ static void decf_reset(struct mp_filter *f)
     p->catchup_skipped = 0;
     p->dropped_frames = 0;
     mp_mutex_unlock(&p->cache_lock);
+
+    p->refill_since = p->refill_num = 0;
 
     p->coverart_returned = 0;
     p->eof_output = false;
@@ -1162,6 +1166,53 @@ static bool is_new_segment(struct priv *p, struct mp_frame frame)
            (p->play_dir < 0 && pkt->back_restart && p->packet_fed);
 }
 
+#if HAVE_TIZEN_ESPLUS
+static void log_cpu_cap(struct priv *p, const char *when)
+{
+    static const char *const dirs[] = {"/sys/fs/cgroup/cpu/running", "/sys/fs/cgroup/cpu,cpuacct/running",
+                                       "/sys/fs/cgroup/cpu", "/sys/class/misc/mali0/device"};
+    static const char *const names[] = {"cpu.cfs_quota_us", "cpu.cfs_period_us", "cpu.shares", "cpu.stat",
+                                        "js_scheduling_period", "js_ctx_scheduling_mode", "js_timeouts"};
+    for (int d = 0; d < 4; d++) {
+        for (int n = 0; n < 7; n++) {
+            char path[128], text[200];
+            snprintf(path, sizeof(path), "%s/%s", dirs[d], names[n]);
+            FILE *f = fopen(path, "r");
+            size_t len = f ? fread(text, 1, sizeof(text) - 1, f) : 0;
+            if (f)
+                fclose(f);
+            text[len] = 0;
+            for (size_t i = 0; i < len; i++)
+                text[i] = text[i] == '\n' ? ' ' : text[i];
+            if (len)
+                MP_INFO(p, "cap %s: %s = %s\n", when, path, text);
+        }
+    }
+}
+
+// After a jump the queue is empty, and a decoder on the CPU filled it at full speed.
+// That is when the first pictures are drawn, and the GPU took up to 130 ms longer for
+// them. So once playback is there, half as fast again as it plays, until the queue
+// holds a second or so. Not when it runs empty: then every picture counts.
+static void calm_refill(struct priv *p)
+{
+    double fps = p->fps > 0 ? p->fps : 24;
+    if (!p->queue || p->header->type != STREAM_VIDEO || p->start_pts != MP_NOPTS_VALUE ||
+        p->refill_num > 3 * fps || esplus_test_full_speed || !esplus_sound_only())
+        return;
+    int64_t now = mp_time_ns();
+    if (!p->refill_num++) {
+        p->refill_since = now;
+        log_cpu_cap(p, "before");
+    }
+    if (p->refill_num == 48)
+        log_cpu_cap(p, "after");
+    int64_t at = p->refill_since + (int64_t)((p->refill_num - 4) * 1e9 / (1.5 * fps));
+    if (at > now && mp_async_queue_get_frames(p->queue) >= 2)
+        mp_sleep_ns(MPMIN(at - now, MP_TIME_MS_TO_NS(40)));
+}
+#endif
+
 static void feed_packet(struct priv *p)
 {
     if (!p->decoder || !mp_pin_in_needs_data(p->decoder->f->pins[0]))
@@ -1250,6 +1301,11 @@ static void feed_packet(struct priv *p)
 
     if (!p->dec_dispatch && p->public.recorder_sink)
         mp_recorder_feed_packet(p->public.recorder_sink, packet);
+
+#if HAVE_TIZEN_ESPLUS
+    if (packet)
+        calm_refill(p);
+#endif
 
     double pkt_pts = packet ? packet->pts : MP_NOPTS_VALUE;
     double pkt_dts = packet ? packet->dts : MP_NOPTS_VALUE;
