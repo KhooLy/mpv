@@ -1,0 +1,83 @@
+--- a/libavformat/http.c	2026-12-24 04:50:23.290620244 -0800
++++ b/libavformat/http.c	2026-12-24 04:50:23.310710076 -0800
+@@ -110,6 +110,7 @@
+     char *resource;
+     int reply_code;
+     int short_seek_size;
++    int keep_redirect;
+     int max_redirects;
+     int respect_retry_after;
+     uint64_t request_size;
+@@ -229,6 +230,7 @@
+     { "listen", "listen on HTTP", OFFSET(listen), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 2, D | E },
+     { "resource", "The resource requested by a client", OFFSET(resource), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, E },
+     { "reply_code", "The http status code to return to a client", OFFSET(reply_code), AV_OPT_TYPE_INT, { .i64 = 200}, INT_MIN, 599, E},
++    { "keep_redirect", "seek at the address of the last redirect, ask the original one again only if that fails", OFFSET(keep_redirect), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, D },
+     { "short_seek_size", "Threshold to favor readahead over seek.", OFFSET(short_seek_size), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, INT_MAX, D },
+     { "max_redirects", "Maximum number of redirects", OFFSET(max_redirects), AV_OPT_TYPE_INT, { .i64 = MAX_REDIRECTS }, 0, INT_MAX, D },
+     { NULL }
+@@ -2251,6 +2253,17 @@
+     return ret;
+ }
+ 
++/* back to the address the caller gave */
++static int revert_redirect(HTTPContext *s)
++{
++    char *new_uri = av_strdup(s->uri);
++    if (!new_uri)
++        return AVERROR(ENOMEM);
++    av_free(s->location);
++    s->location = new_uri;
++    return 0;
++}
++
+ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int force_reconnect)
+ {
+     HTTPContext *s = h->priv_data;
+@@ -2268,6 +2281,7 @@
+     int old_buf_size, ret;
+     AVDictionary *options = NULL;
+     uint8_t discard[4096];
++    int redirected;
+ 
+     if (whence == AVSEEK_SIZE)
+         return s->filesize == UINT64_MAX ? AVERROR(ENOSYS) : s->filesize;
+@@ -2298,13 +2312,11 @@
+     }
+ 
+     /* if the location changed (redirect), revert to the original uri */
+-    if (strcmp(s->uri, s->location)) {
+-        char *new_uri;
+-        new_uri = av_strdup(s->uri);
+-        if (!new_uri)
+-            return AVERROR(ENOMEM);
+-        av_free(s->location);
+-        s->location = new_uri;
++    redirected = strcmp(s->uri, s->location);
++    if (redirected && !s->keep_redirect) {
++        if ((ret = revert_redirect(s)) < 0)
++            return ret;
++        redirected = 0;
+     }
+ 
+     /* we save the old context in case the seek fails */
+@@ -2347,8 +2359,17 @@
+         s->hd = NULL;
+     }
+ 
+-    if ((ret = http_open_cnx(h, &options, 1)) < 0 &&
+-        !http_end_of_resource(s, ret)) {
++    ret = http_open_cnx(h, &options, 1);
++    if (ret < 0 && ret != AVERROR_EXIT && redirected && !http_end_of_resource(s, ret)) {
++        /* the address may have expired: ask for a new one */
++        av_log(h, AV_LOG_INFO, "The redirected address failed, asking the original one again\n");
++        ffurl_closep(&s->hd);
++        av_dict_free(&options);
++        s->off = off;
++        if ((ret = revert_redirect(s)) >= 0)
++            ret = http_open_cnx(h, &options, 1);
++    }
++    if (ret < 0 && !http_end_of_resource(s, ret)) {
+         /* if it fails, continue on old connection if possible */
+         if (old_hd) {
+             memcpy(s->buffer, old_buf, old_buf_size);
