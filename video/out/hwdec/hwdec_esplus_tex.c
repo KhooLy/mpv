@@ -19,6 +19,7 @@
 #include <libavutil/pixfmt.h>
 
 #include <dlfcn.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -29,6 +30,7 @@
 #include "video/out/gpu/hwdec.h"
 #include "video/out/opengl/ra_gl.h"
 #include "video/out/tizen_esplus.h"
+#include "video/out/tizen_steps.h"
 
 #define FOURCC(a, b, c, d) \
     ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
@@ -55,11 +57,13 @@ static struct {
     int (*destroy)(void *);
     int (*get_info)(void *, struct tbm_info *);
     void *(*get_bo)(void *, int);
+    int (*num_bos)(void *);
     void *(*with_bos)(struct tbm_info *, void **, int);
     void *(*bufmgr_init)(int);
     int (*map)(void *, int, struct tbm_info *);
     int (*unmap)(void *);
     void *(*get_display)(void);
+    void *(*get_context)(void);
     void *(*get_proc)(const char *);
     void *(*create_image)(void *, void *, unsigned, void *, const int *);
     unsigned (*destroy_image)(void *, void *);
@@ -94,11 +98,13 @@ static bool load(void)
     fn.destroy = dlsym(tbm, "tbm_surface_destroy");
     fn.get_info = dlsym(tbm, "tbm_surface_get_info");
     fn.get_bo = dlsym(tbm, "tbm_surface_internal_get_bo");
+    fn.num_bos = dlsym(tbm, "tbm_surface_internal_get_num_bos");
     fn.with_bos = dlsym(tbm, "tbm_surface_internal_create_with_bos");
     fn.bufmgr_init = dlsym(tbm, "tbm_bufmgr_init");
     fn.map = dlsym(tbm, "tbm_surface_map");
     fn.unmap = dlsym(tbm, "tbm_surface_unmap");
     fn.get_display = dlsym(egl, "eglGetCurrentDisplay");
+    fn.get_context = dlsym(egl, "eglGetCurrentContext");
     fn.get_proc = dlsym(egl, "eglGetProcAddress");
     if (!fn.create || !fn.destroy || !fn.get_info || !fn.get_bo || !fn.with_bos ||
         !fn.bufmgr_init || !fn.get_display || !fn.get_proc)
@@ -125,6 +131,7 @@ struct import {
     void *fence;                // done once the GPU has read it for the last time
     double pts;
     unsigned generation;
+    bool kept;                  // tex[] belongs to priv.kept
     void *surfaces[2];          // our wrappers around its buffers
     void *images[2];
     GLuint textures[2];
@@ -136,7 +143,28 @@ struct import {
 // picture out when a scene got heavy.
 #define KEEP 1
 
+// The decoder writes into the same few buffers again and again. Taking each picture
+// in anew maps 22 MB into the GPU and unmaps them, 24 times a second. Both change the
+// memory map of the process, so they wait for every thread that is just getting a new
+// page, and all others wait behind them. So each buffer stays mapped until its player
+// goes. libtbm has one tbm_bo for a buffer as long as someone holds it.
+#define KEPT 24
+struct kept {
+    unsigned generation;        // of the player
+    void *bo[2];
+    uint32_t offset[2];
+    int64_t used;
+    struct import im;           // of a wrapper of our own around the buffers: the
+                                // picture's surface goes back to the player
+};
+
 struct priv {
+    struct kept kept[KEPT];
+    bool keep_off;              // the buffers do not come back
+    unsigned kept_generation;
+    int new_in_a_row;
+    int hits, misses;
+    void *context;              // the textures are from
     bool external;              // one external texture instead of two planes
     bool yuv;                   // and it returns Y, U, V
     struct import now;
@@ -197,7 +225,7 @@ static void drop_import(struct ra_hwdec_mapper *mapper, struct import *im)
 {
     GL *gl = ra_gl_get(mapper->ra);
     struct esplus_sink *sink = mapper->owner->priv;
-    for (int n = 0; n < 2; n++) {
+    for (int n = 0; n < 2 && !im->kept; n++) {
         ra_tex_free(mapper->ra, &im->tex[n]);
         if (im->textures[n])
             gl->DeleteTextures(1, &im->textures[n]);
@@ -211,7 +239,7 @@ static void drop_import(struct ra_hwdec_mapper *mapper, struct import *im)
     *im = (struct import){0};
 }
 
-static bool import_picture(struct ra_hwdec_mapper *mapper, struct import *im, void *surface)
+static bool import_surface(struct ra_hwdec_mapper *mapper, struct import *im, void *surface)
 {
     struct priv *p = mapper->priv;
     int w = mapper->src_params.w, h = mapper->src_params.h;
@@ -243,6 +271,125 @@ static bool import_picture(struct ra_hwdec_mapper *mapper, struct import *im, vo
             return false;
     }
     return true;
+}
+
+static bool kept_in_use(struct priv *p, struct kept *c)
+{
+    bool used = p->now.kept && p->now.tex[0] == c->im.tex[0];
+    for (int n = 0; n < KEEP; n++)
+        used |= p->old[n].kept && p->old[n].tex[0] == c->im.tex[0];
+    return used;
+}
+
+// Lets go of the buffers of players that are gone, or of all of them; not of those
+// that are still drawn with.
+static void kept_trim(struct ra_hwdec_mapper *mapper, unsigned generation, bool all)
+{
+    struct priv *p = mapper->priv;
+    all |= p->keep_off || !(atomic_load(&esplus_fix) & ESPLUS_FIX_IMPORTS);
+    for (int n = 0; n < KEPT; n++) {
+        struct kept *c = &p->kept[n];
+        if (c->bo[0] && (all || c->generation != generation) && !kept_in_use(p, c)) {
+            drop_import(mapper, &c->im);
+            *c = (struct kept){0};
+        }
+    }
+}
+
+// The texture of the buffer that a picture is in, made when the buffer is a new one.
+static bool import_kept(struct ra_hwdec_mapper *mapper, struct import *im, void *surface)
+{
+    struct priv *p = mapper->priv;
+    if (!p->external || p->keep_off || !fn.num_bos || !fn.get_context ||
+        !(atomic_load(&esplus_fix) & ESPLUS_FIX_IMPORTS))
+        return false;
+    struct tbm_info info = {0};
+    int num = fn.num_bos(surface);
+    if (num < 1 || num > 2 || fn.get_info(surface, &info) || info.num_planes != 2)
+        return false;
+    void *bo[2] = {fn.get_bo(surface, 0), num > 1 ? fn.get_bo(surface, 1) : NULL};
+    if (!bo[0] || (num > 1 && !bo[1]))
+        return false;
+    if (p->kept_generation != im->generation) {
+        p->kept_generation = im->generation;
+        p->new_in_a_row = 0;
+    }
+
+    struct kept *c = NULL;
+    for (int n = 0; n < KEPT; n++) {
+        struct kept *o = &p->kept[n];
+        if (o->bo[0] == bo[0] && o->bo[1] == bo[1] && o->generation == im->generation &&
+            o->offset[0] == info.planes[0].offset && o->offset[1] == info.planes[1].offset)
+        {
+            // The decoder has written into it since: only binding the image again
+            // promises that the GPU reads what is in it now.
+            esplus_step("binding a known buffer");
+            GL *gl = ra_gl_get(mapper->ra);
+            gl->BindTexture(GL_TEXTURE_EXTERNAL_OES, o->im.textures[0]);
+            fn.target_texture(GL_TEXTURE_EXTERNAL_OES, o->im.images[0]);
+            gl->BindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+            p->new_in_a_row = 0;
+            p->hits++;
+            o->used = mp_time_ns();
+            im->tex[0] = o->im.tex[0];
+            return im->kept = true;
+        }
+        if (!kept_in_use(p, o) && (!c || o->used < c->used))
+            c = o;
+    }
+    // Pictures in ever new buffers: then this only holds memory.
+    p->misses++;
+    if (++p->new_in_a_row > KEPT) {
+        MP_WARN(mapper, "TV pictures: the buffers do not come back, each picture is "
+                "taken in anew\n");
+        p->keep_off = true;
+        kept_trim(mapper, 0, true);
+        return false;
+    }
+    if (!c)
+        return false;
+    if (c->bo[0])
+        drop_import(mapper, &c->im);
+    *c = (struct kept){.generation = im->generation, .bo = {bo[0], bo[1]},
+                       .offset = {info.planes[0].offset, info.planes[1].offset},
+                       .used = mp_time_ns()};
+    void *own = fn.with_bos(&info, bo, num);
+    bool ok = own && import_surface(mapper, &c->im, own);
+    c->im.surfaces[0] = own; // holds the buffers
+    if (!ok) {
+        MP_WARN(mapper, "TV pictures: a buffer could not be kept, each picture is taken "
+                "in anew\n");
+        drop_import(mapper, &c->im);
+        *c = (struct kept){0};
+        p->keep_off = true;
+        return false;
+    }
+    p->context = fn.get_context();
+    im->tex[0] = c->im.tex[0];
+    return im->kept = true;
+}
+
+static bool import_picture(struct ra_hwdec_mapper *mapper, struct import *im, void *surface)
+{
+    return import_kept(mapper, im, surface) || import_surface(mapper, im, surface);
+}
+
+// The player is about to go. Its buffers are 22 MB each, and the next one needs room.
+static void mapper_release(struct ra_hwdec_mapper *mapper)
+{
+    struct priv *p = mapper->priv;
+    // Textures can only go where they came from; otherwise mapper_map() does it.
+    if (p->context && fn.get_context() == p->context) {
+        int64_t start = mp_time_ns();
+        int num = 0;
+        for (int n = 0; n < KEPT; n++)
+            num += !!p->kept[n].bo[0];
+        kept_trim(mapper, 0, true);
+        if (num) {
+            MP_INFO(mapper, "TV pictures: let go of %d buffers in %.1f ms\n", num,
+                    (mp_time_ns() - start) / 1e6);
+        }
+    }
 }
 
 // What a sampler returns for the middle of a surface; false if it cannot be used.
@@ -414,6 +561,7 @@ static void mapper_uninit(struct ra_hwdec_mapper *mapper)
         drop_import(mapper, &p->now);
         for (int n = 0; n < KEEP; n++)
             drop_import(mapper, &p->old[n]);
+        kept_trim(mapper, 0, true);
     }
     for (int n = 0; n < 2; n++) {
         mapper->tex[n] = NULL;
@@ -459,6 +607,9 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
     if (pts == MP_NOPTS_VALUE)
         return 0;
     unsigned generation = esplus_picture_generation();
+    esplus_step("letting go of old buffers");
+    kept_trim(mapper, generation, false);
+    esplus_step("waiting for the TV's picture");
     // The TV hands a picture over when its clock reaches it, about 20 ms before
     // mpv's own time for it. Without one, the last picture stays, and so do
     // the subtitles that belong to it.
@@ -472,6 +623,7 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
     if (esplus_test)
         read_mark(mapper, esplus_picture_surface(pic), pts);
     struct import im = {.pic = pic, .pts = pts, .generation = generation};
+    esplus_step("mapping a new picture");
     if (!import_picture(mapper, &im, esplus_picture_surface(pic))) {
         if (!p->logged)
             MP_ERR(mapper, "TV pictures: a picture could not be imported\n");
@@ -479,15 +631,18 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
         drop_import(mapper, &im);
         return 0;
     }
+    esplus_step("unmapping an old picture");
     drop_import(mapper, &p->old[KEEP - 1]);
     for (int n = KEEP - 1; n > 0; n--)
         p->old[n] = p->old[n - 1];
     p->old[0] = p->now;
     // The GPU can be 100 ms behind. The TV then decoded into the picture it was
     // reading, and parts of two pictures were on screen.
+    esplus_step("making a fence");
     if (p->old[0].pic && fn.create_sync)
         p->old[0].fence = fn.create_sync(fn.display, 0x30F9, NULL); // EGL_SYNC_FENCE_KHR
     // The player leaves pictures out when it runs out of buffers.
+    esplus_step("unmapping the last picture");
     drop_import(mapper, &p->old[0]);
     p->now = im;
     mapper->stayed = false;
@@ -500,8 +655,10 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
     p->import_ns += now - start;
     p->imports++;
     if (!p->logged || now - p->logged > MP_TIME_S_TO_NS(10)) {
-        MP_INFO(mapper, "TV pictures imported: %d, %.2f ms each\n", p->imports,
-                p->import_ns / 1e6 / p->imports);
+        MP_INFO(mapper, "TV pictures imported: %d, %.2f ms each | %d in known buffers, "
+                "%d in new ones\n", p->imports, p->import_ns / 1e6 / p->imports,
+                p->hits, p->misses);
+        p->hits = p->misses = 0;
         p->logged = now;
         p->import_ns = p->imports = 0;
     }
@@ -518,5 +675,6 @@ const struct ra_hwdec_mapper_driver esplus_tex_mapper = {
     .init = mapper_init,
     .uninit = mapper_uninit,
     .map = mapper_map,
+    .release = mapper_release,
     .unmap = mapper_unmap,
 };

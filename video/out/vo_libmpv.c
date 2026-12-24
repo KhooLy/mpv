@@ -102,6 +102,7 @@ struct mpv_render_context {
     bool need_reconfig;
     bool need_resize;
     bool need_reset;
+    bool release_pictures;          // of a TV decoder that is about to go
     bool need_update_external;
     bool paused;
     struct vo *vo;
@@ -472,7 +473,11 @@ uint64_t mpv_render_context_update(mpv_render_context *ctx)
     mp_mutex_lock(&ctx->lock);
     if (ctx->next_frame)
         res |= MPV_RENDER_UPDATE_FRAME;
+    bool release = ctx->release_pictures;
+    ctx->release_pictures = false;
     mp_mutex_unlock(&ctx->lock);
+    if (release && ctx->renderer->fns->release_pictures)
+        ctx->renderer->fns->release_pictures(ctx->renderer);
     return res;
 }
 
@@ -689,8 +694,14 @@ static int control(struct vo *vo, uint32_t request, void *data)
         mp_mutex_lock(&ctx->lock);
         forget_frames(ctx, false);
         ctx->need_reset = true;
+        // A jump makes a new player on the TV: the buffers of the old one are to
+        // be gone before it asks for its own. The redraw comes too late for that.
+        bool release = ctx->img_params.imgfmt == IMGFMT_ESPLUS;
+        ctx->release_pictures |= release;
         mp_mutex_unlock(&ctx->lock);
         vo->want_redraw = true;
+        if (release)
+            update(ctx);
         return VO_TRUE;
     case VOCTRL_PAUSE:
         mp_mutex_lock(&ctx->lock);
@@ -779,6 +790,12 @@ static void uninit(struct vo *vo)
 
     control(vo, VOCTRL_UNINIT, NULL);
 
+    mp_mutex_lock(&ctx->lock);
+    bool release = ctx->img_params.imgfmt == IMGFMT_ESPLUS;
+    ctx->release_pictures |= release;
+    mp_mutex_unlock(&ctx->lock);
+    if (release)
+        update(ctx);
     mp_mutex_lock(&ctx->lock);
 
     forget_frames(ctx, true);

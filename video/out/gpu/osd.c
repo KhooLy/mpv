@@ -26,6 +26,7 @@
 #include "video/mp_image.h"
 #include "osd.h"
 #include "sub/osd_state.h"
+#include "video/out/tizen_steps.h"
 
 #define GLSL(x) gl_sc_add(sc, #x "\n");
 
@@ -227,7 +228,9 @@ static bool upload_osd(struct mpgl_osd *ctx, struct mpgl_osd_part *osd,
     };
 
     int64_t start = mp_time_ns();
+    esplus_step("subtitle upload");
     ok = ra->fns->tex_upload(ra, &params);
+    esplus_step("after the upload");
     osd->texture = *slot;
 
     // How much of the drawing time goes into subtitle bitmaps, every 10 s.

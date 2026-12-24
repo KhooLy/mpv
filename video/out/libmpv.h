@@ -55,6 +55,8 @@ struct render_backend_fns {
     void (*reconfig)(struct render_backend *ctx, struct mp_image_params *params);
     // Like VOCTRL_RESET.
     void (*reset)(struct render_backend *ctx);
+    // Let go of the decoder's buffers that are only kept for later. Optional.
+    void (*release_pictures)(struct render_backend *ctx);
     // Like VOCTRL_PAUSE and VOCTRL_RESUME. Optional.
     void (*set_paused)(struct render_backend *ctx, bool paused);
     void (*screenshot)(struct render_backend *ctx, struct vo_frame *frame,

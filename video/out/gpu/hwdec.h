@@ -107,6 +107,8 @@ struct ra_hwdec_mapper_driver {
     // error.
     // On error, returns negative value on error and remains unmapped.
     int (*map)(struct ra_hwdec_mapper *mapper);
+    // Let go of what is only kept to map later images faster. Optional.
+    void (*release)(struct ra_hwdec_mapper *mapper);
     // Unmap the frame. Does nothing if already unmapped. Optional.
     void (*unmap)(struct ra_hwdec_mapper *mapper);
 

@@ -173,7 +173,7 @@ struct sd_ass_priv {
     int64_t resume_at;
     size_t stat_queue_bytes;    // most the finished frames took, since the last log
     double stat_user, stat_sys;     // processor time of the workers, and what else their
-    long stat_faults, stat_frames;  // frames cost, since the last log
+    long stat_faults, stat_major, stat_frames;  // frames cost, since the last log
     long stat_lost;                 // frames that lost their subtitles in the packer
     struct sub_bitmaps *trash[2 * MAX_QUEUE]; // dropped frames, freed by the workers
     int num_trash;
@@ -1428,6 +1428,7 @@ static MP_THREAD_VOID worker_main(void *arg)
 
         if (!yields) {
             yields = worker_yield();
+            mp_sub_packer_set_store(w->packer, yields);
             if (yields)
                 MP_INFO(sd, "render-ahead: this thread lets everything else go first\n");
         }
@@ -1492,6 +1493,7 @@ static MP_THREAD_VOID worker_main(void *arg)
         ctx->stat_user += thread_sec(after.ru_utime) - thread_sec(before.ru_utime);
         ctx->stat_sys += thread_sec(after.ru_stime) - thread_sec(before.ru_stime);
         ctx->stat_faults += after.ru_minflt - before.ru_minflt;
+        ctx->stat_major += after.ru_majflt - before.ru_majflt;
         ctx->stat_frames++;
         ctx->stat_lost += mp_sub_packer_take_lost(w->packer);
         if (ctx->epoch == epoch && !ctx->paused) {
@@ -1794,17 +1796,17 @@ static void log_stats(struct sd *sd, double rs)
     if (now - ctx->stat_time > 2000000000LL) {
         if (ctx->stat_time)
             MP_INFO(sd, "subtitle stats: %d on time, %d late, %d held, %d drawn now, %ld LOST "
-                    "(slowest %.0f ms) | sync %.1f ms, async %.1f ms, %d threads, scale %.2f, up to %.1f MB ahead | %ld frames made, each %.1f + %.1f ms of processor, %ld new pages a frame\n",
+                    "(slowest %.0f ms) | sync %.1f ms, async %.1f ms, %d threads, scale %.2f, up to %.1f MB ahead | %ld frames made, each %.1f + %.1f ms of processor, %ld new pages a frame, %ld in all from swap or disk\n",
                     ctx->stat_exact, ctx->stat_late, ctx->stat_held, ctx->stat_misses, ctx->stat_lost,
                     ctx->stat_sync_max * 1000, ctx->sync_ema * 1000,
                     ctx->async_ema * 1000, ctx->num_workers, rs, ctx->stat_queue_bytes / 1048576.0,
                     ctx->stat_frames, ctx->stat_user * 1000 / MPMAX(ctx->stat_frames, 1),
                     ctx->stat_sys * 1000 / MPMAX(ctx->stat_frames, 1),
-                    ctx->stat_faults / MPMAX(ctx->stat_frames, 1));
+                    ctx->stat_faults / MPMAX(ctx->stat_frames, 1), ctx->stat_major);
         ctx->stat_lost = 0;
         ctx->stat_queue_bytes = 0;
         ctx->stat_user = ctx->stat_sys = 0;
-        ctx->stat_faults = ctx->stat_frames = 0;
+        ctx->stat_faults = ctx->stat_major = ctx->stat_frames = 0;
         ctx->stat_hits = ctx->stat_misses = 0;
         ctx->stat_exact = ctx->stat_late = ctx->stat_held = 0;
         ctx->stat_sync_max = 0;

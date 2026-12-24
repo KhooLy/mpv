@@ -25,6 +25,10 @@
 #include <stdlib.h>
 
 #include "config.h"
+#if HAVE_TIZEN_ESPLUS
+#include <sys/mman.h>
+#include "video/out/tizen_steps.h"
+#endif
 
 #include <ass/ass.h>
 #include <ass/ass_types.h>
@@ -63,6 +67,7 @@ struct mp_sub_packer {
     struct packed_src *srcs;    // the images the cached parts were cut from
     int num_srcs;
     int lost;                   // frames that could not be packed
+    bool store;                 // memory from the store below
 };
 
 struct packed_src {
@@ -96,9 +101,161 @@ static void trim_blocks(size_t most)
     }
 }
 
+#if HAVE_TIZEN_ESPLUS
+// The threads that render ahead only get what is left of the processor. Every new page
+// takes the process's memory map, and one of them that is pushed off its core just then
+// keeps it: the next one that maps memory waits for that thread, and all others, the
+// drawing thread among them, wait behind it. A sign that appears at once needs 20000
+// new pages in two seconds. So a thread of ordinary priority makes the pages, in one
+// piece of addresses that is mapped once: after that the map never changes for it.
+#define STORE_UNIT  (64 << 10)
+#define STORE_UNITS 2048        // 128 MB of addresses
+#define STORE_PAGE  4096
+enum { UNIT_NONE, UNIT_WANTED, UNIT_MADE };
+static struct {                 // mem.lock
+    bool tried;
+    uint8_t *base;
+    mp_cond wake, made;
+    bool used[STORE_UNITS];
+    uint8_t state[STORE_UNITS];
+    uint16_t len[STORE_UNITS];  // of the picture that starts here
+    int num_wanted, num_idle;   // idle: made and not used
+} store;
+
+static int store_most_idle(void)
+{
+    return mem.packers ? KEEP_BYTES / STORE_UNIT : 0;
+}
+
+static MP_THREAD_VOID store_thread(void *arg)
+{
+    mp_thread_set_name("sub/memory");
+    mp_mutex_lock(&mem.lock);
+    for (;;) {
+        if (store.num_wanted) {
+            int n = 0;
+            while (store.state[n] != UNIT_WANTED)
+                n++;
+            mp_mutex_unlock(&mem.lock);
+            volatile uint8_t *at = store.base + n * (size_t)STORE_UNIT;
+            for (int i = 0; i < STORE_UNIT; i += STORE_PAGE)
+                at[i] = 0;
+            mp_mutex_lock(&mem.lock);
+            store.state[n] = UNIT_MADE;
+            if (!--store.num_wanted)
+                mp_cond_broadcast(&store.made);
+        } else if (store.num_idle > store_most_idle()) {
+            // Give back from the far end; that only reads the memory map.
+            int end = STORE_UNITS;
+            while (store.used[end - 1] || store.state[end - 1] != UNIT_MADE)
+                end--;
+            int most = MPMIN(store.num_idle - store_most_idle(), 16), n = end;
+            while (n > 0 && end - n < most && !store.used[n - 1] &&
+                   store.state[n - 1] == UNIT_MADE)
+                store.used[--n] = true;
+            store.num_idle -= end - n;
+            mp_mutex_unlock(&mem.lock);
+            madvise(store.base + n * (size_t)STORE_UNIT, (end - n) * (size_t)STORE_UNIT,
+                    MADV_DONTNEED);
+            mp_mutex_lock(&mem.lock);
+            for (int i = n; i < end; i++) {
+                store.used[i] = false;
+                store.state[i] = UNIT_NONE;
+            }
+        } else {
+            mp_cond_wait(&store.wake, &mem.lock);
+        }
+    }
+    MP_THREAD_RETURN();
+}
+
+// Called by a thread of ordinary priority: the new one gets the same.
+static void store_start(void)
+{
+    if (store.tried)
+        return;
+    store.tried = true;
+    void *base = mmap(NULL, STORE_UNITS * (size_t)STORE_UNIT, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (base == MAP_FAILED)
+        return;
+    mp_cond_init(&store.wake);
+    mp_cond_init(&store.made);
+    store.base = base;
+    mp_thread thread;
+    if (mp_thread_create(&thread, store_thread, NULL)) {
+        munmap(base, STORE_UNITS * (size_t)STORE_UNIT);
+        store.base = NULL;
+        return;
+    }
+    mp_thread_detach(thread);
+}
+
+// NULL: no room, or no store.
+static uint8_t *store_get(size_t need, size_t *size)
+{
+    int num = (need + STORE_UNIT - 1) / STORE_UNIT, at = -1;
+    mp_mutex_lock(&mem.lock);
+    // Rather where all pages are there already.
+    for (int pass = 0; pass < 2 && at < 0 && store.base; pass++) {
+        for (int n = 0, run = 0; n < STORE_UNITS && at < 0; n++) {
+            bool fits = !store.used[n] && (pass || store.state[n] == UNIT_MADE);
+            run = fits ? run + 1 : 0;
+            if (run == num)
+                at = n + 1 - num;
+        }
+    }
+    if (at >= 0) {
+        bool wait = false;
+        for (int n = at; n < at + num; n++) {
+            store.used[n] = true;
+            if (store.state[n] == UNIT_MADE) {
+                store.num_idle--;
+            } else {
+                store.state[n] = UNIT_WANTED;
+                store.num_wanted++;
+                wait = true;
+            }
+        }
+        store.len[at] = num;
+        if (wait)
+            mp_cond_signal(&store.wake);
+        for (int n = at; n < at + num; n++) {
+            while (store.state[n] != UNIT_MADE)
+                mp_cond_wait(&store.made, &mem.lock);
+        }
+    }
+    mp_mutex_unlock(&mem.lock);
+    *size = num * (size_t)STORE_UNIT;
+    return at < 0 ? NULL : store.base + at * (size_t)STORE_UNIT;
+}
+
+// mem.lock is held. Whether it was from the store.
+static bool store_done(uint8_t *data)
+{
+    if (!store.base || data < store.base ||
+        data >= store.base + STORE_UNITS * (size_t)STORE_UNIT)
+        return false;
+    int at = (data - store.base) / STORE_UNIT;
+    for (int n = at; n < at + store.len[at]; n++)
+        store.used[n] = false;
+    store.num_idle += store.len[at];
+    store.len[at] = 0;
+    if (store.num_idle > store_most_idle())
+        mp_cond_signal(&store.wake);
+    return true;
+}
+#endif
+
 static void block_done(void *opaque, uint8_t *data)
 {
     mp_mutex_lock(&mem.lock);
+#if HAVE_TIZEN_ESPLUS
+    if (store_done(data)) {
+        mp_mutex_unlock(&mem.lock);
+        return;
+    }
+#endif
     for (int n = 0; n < KEEP_BLOCKS; n++) {
         if (mem.b[n].mem == data) {
             mem.b[n].used = false;
@@ -114,8 +271,13 @@ static void block_done(void *opaque, uint8_t *data)
 static void packer_free(void *ptr)
 {
     mp_mutex_lock(&mem.lock);
-    if (!--mem.packers)
+    if (!--mem.packers) {
         trim_blocks(0);
+#if HAVE_TIZEN_ESPLUS
+        if (store.base)
+            mp_cond_signal(&store.wake);
+#endif
+    }
     mp_mutex_unlock(&mem.lock);
 }
 
@@ -126,6 +288,9 @@ struct mp_sub_packer *mp_sub_packer_alloc(void *ta_parent)
     talloc_set_destructor(p, packer_free);
     mp_mutex_lock(&mem.lock);
     mem.packers++;
+#if HAVE_TIZEN_ESPLUS
+    store_start();
+#endif
     mp_mutex_unlock(&mem.lock);
     p->packer = talloc_zero(p, struct bitmap_packer);
     p->packer->padding = 1; // assume bilinear sampling
@@ -175,6 +340,11 @@ int mp_sub_packer_take_lost(struct mp_sub_packer *p)
     int lost = p->lost;
     p->lost = 0;
     return lost;
+}
+
+void mp_sub_packer_set_store(struct mp_sub_packer *p, bool on)
+{
+    p->store = on;
 }
 
 void mp_sub_packer_set_sparse(struct mp_sub_packer *p, bool sparse)
@@ -306,7 +476,7 @@ static int img_size(int size, int least)
 
 // A picture of at least this size. New ones are cleared by the system page by page,
 // megabytes for each frame, so those nobody uses any more are taken again.
-static struct mp_image *get_img(int fmt, int w, int h)
+static struct mp_image *get_img(struct mp_sub_packer *p, int fmt, int w, int h)
 {
     w = MP_ALIGN_UP(w, 64);
     int need = mp_image_get_alloc_size(fmt, w, h, 64);
@@ -317,9 +487,13 @@ static struct mp_image *get_img(int fmt, int w, int h)
     need += 64;
     uint8_t *found = NULL;
     size_t size = 0;
+#if HAVE_TIZEN_ESPLUS
+    if (p->store && (atomic_load(&esplus_fix) & ESPLUS_FIX_STORE))
+        found = store_get(need, &size);
+#endif
     mp_mutex_lock(&mem.lock);
     int best = -1, room = -1;
-    for (int n = 0; n < KEEP_BLOCKS; n++) {
+    for (int n = 0; n < KEEP_BLOCKS && !found; n++) {
         struct block *b = &mem.b[n];
         if (!b->mem) {
             room = n;
@@ -374,7 +548,7 @@ static bool pack(struct mp_sub_packer *p, struct sub_bitmaps *res, int imgfmt)
     // As large as what is in it. The packer keeps the size of the largest frame so
     // far (up to 4096x2048), and frames rendered ahead are kept by the dozen: on a
     // TV that took 168 MB at once for one busy sign, and everything stalled.
-    p->cached_img = get_img(imgfmt, res->packed_w, res->packed_h);
+    p->cached_img = get_img(p, imgfmt, res->packed_w, res->packed_h);
     if (!p->cached_img) {
         packer_reset(p->packer);
         return false;

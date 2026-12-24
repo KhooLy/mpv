@@ -140,6 +140,7 @@ struct gl_tone_map_opts {
 
 struct gl_video_opts {
     int esplus_test;
+    int esplus_fix;             // ESPLUS_FIX_*
     int dumb_mode;
     struct scaler_config scaler[4];
     float gamma;
@@ -239,6 +240,8 @@ bool gl_video_icc_auto_enabled(struct gl_video *p);
 bool gl_video_gamma_auto_enabled(struct gl_video *p);
 
 void gl_video_reset(struct gl_video *p);
+// A decoder is about to go: let go of its buffers, but for the picture on the screen.
+void gl_video_release_pictures(struct gl_video *p);
 bool gl_video_showing_interpolated_frame(struct gl_video *p);
 
 struct mp_hwdec_devices;

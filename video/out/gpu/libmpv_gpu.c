@@ -175,6 +175,13 @@ static void reset(struct render_backend *ctx)
     gl_video_reset(p->renderer);
 }
 
+static void release_pictures(struct render_backend *ctx)
+{
+    struct priv *p = ctx->priv;
+
+    gl_video_release_pictures(p->renderer);
+}
+
 static void update_external(struct render_backend *ctx, struct vo *vo)
 {
     struct priv *p = ctx->priv;
@@ -296,6 +303,7 @@ const struct render_backend_fns render_backend_gpu = {
     .set_parameter = set_parameter,
     .reconfig = reconfig,
     .reset = reset,
+    .release_pictures = release_pictures,
     .update_external = update_external,
     .resize = resize,
     .get_target_size = get_target_size,

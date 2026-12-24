@@ -49,6 +49,7 @@
 #include "video/out/opengl/tbm_dr.h"
 #include "video/out/opengl/ra_gl.h"
 #include "video/out/tizen_esplus.h"
+#include "video/out/tizen_steps.h"
 #endif
 
 // must be sorted, and terminated with 0
@@ -421,6 +422,7 @@ static const struct m_opt_choice_alternatives filter_windows[] = {
 };
 
 static const struct gl_video_opts gl_video_opts_def = {
+    .esplus_fix = ESPLUS_FIX_DEFAULT,
     .dither_algo = DITHER_FRUIT,
     .dither_size = 6,
     .temporal_dither_period = 1,
@@ -499,6 +501,7 @@ static OPT_STRING_VALIDATE_FUNC(validate_target_gamut);
 const struct m_sub_options gl_video_conf = {
     .opts = (const m_option_t[]) {
         {"esplus-test", OPT_INT(esplus_test), M_RANGE(0, 240)},
+        {"esplus-fix", OPT_INT(esplus_fix), M_RANGE(0, 7)},
         {"gpu-dumb-mode", OPT_CHOICE(dumb_mode,
             {"auto", 0}, {"yes", 1}, {"no", -1})},
         {"gamma-factor", OPT_FLOAT(gamma), M_RANGE(0.1, 2.0)},
@@ -3552,8 +3555,10 @@ static void pass_draw_sub_layer(struct gl_video *p, int frame_flags)
     int w = p->sub_tex->params.w, h = p->sub_tex->params.h;
     int64_t start = mp_time_ns();
     p->prepared = 0;
+    esplus_step("getting the subtitles");
     mpgl_osd_generate(p->osd, p->osd_rect, p->osd_pts, p->image_params.stereo3d, 0);
     p->yuv.made = mp_time_ns() - start;
+    esplus_step("drawing the subtitles");
     if (p->sub_state != mpgl_osd_state(p->osd)) {
         p->sub_state = mpgl_osd_state(p->osd);
         if (mpgl_osd_area(p->osd, w, h, p->sub_area)) {
@@ -3672,9 +3677,11 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
         }
     }
 
+    esplus_step("the picture");
     if (!pass_upload_image(p, mpi, id))
         return false;
     p->yuv.image = mp_time_ns() - start;
+    esplus_step("drawing the picture");
     // Without a new one the last stays on the screen, with its own subtitles.
     if (p->yuv_target && (tv_picture_gone(p) || (early && p->hwdec_mapper && p->hwdec_mapper->stayed))) {
         p->yuv_kept = true;
@@ -4370,7 +4377,9 @@ bool gl_video_prepare_yuv(struct gl_video *p, struct vo_frame *frame)
     p->use_linear = false;
     p->osd_pts = mpi->pts;
     int64_t start = mp_time_ns();
+    esplus_steps_begin(p->log, "the subtitles of the next picture");
     pass_draw_sub_layer(p, RENDER_FRAME_DEF & ~(RENDER_FRAME_SUBS | RENDER_FRAME_OSD));
+    esplus_steps_end();
     p->prepared = frame->frame_id;
     p->prepared_at = start;
     return true;
@@ -4390,6 +4399,10 @@ bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
     *kept = !frame->current && p->hwdec_mapper && p->hwdec_mapper->tv_pictures;
     if (*kept)
         return true;
+#if HAVE_TIZEN_ESPLUS
+    atomic_store(&esplus_fix, p->opts.esplus_fix);
+#endif
+    esplus_steps_begin(p->log, "a picture");
     p->yuv_target = true;
     p->yuv_kept = false;
     if (frame->redraw || frame->still)
@@ -4416,6 +4429,7 @@ bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
         p->yuv.direct += !p->yuv_kept;
     } else {
         if (!ra_tex_resize(p->ra, p->log, &p->yuv_src_tex, w, h, fmt)) {
+            esplus_steps_end();
             p->yuv_target = false;
             return false;
         }
@@ -4434,6 +4448,7 @@ bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
     }
 
 done:
+    esplus_steps_end();
     p->yuv_target = false;
     if (p->yuv_kept) {
         *kept = true;
@@ -5117,6 +5132,12 @@ void gl_video_reset(struct gl_video *p)
 {
     p->prepared = 0;
     gl_video_reset_surfaces(p);
+}
+
+void gl_video_release_pictures(struct gl_video *p)
+{
+    if (p->hwdec_mapper && p->hwdec_mapper->driver->release)
+        p->hwdec_mapper->driver->release(p->hwdec_mapper);
 }
 
 bool gl_video_showing_interpolated_frame(struct gl_video *p)

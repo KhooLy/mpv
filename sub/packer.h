@@ -38,6 +38,9 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
 // opaque insides as stretched parts (dw, dh > w, h). When the parts are
 // enlarged later, their edges have to be rounded so that neighbours still meet.
 void mp_sub_packer_set_sparse(struct mp_sub_packer *p, bool sparse);
+// For a thread that only gets what is left of the processor: the memory of its
+// pictures is made by another one (see `store` in packer.c).
+void mp_sub_packer_set_store(struct mp_sub_packer *p, bool on);
 // Frames since the last call that got no subtitles because packing failed.
 int mp_sub_packer_take_lost(struct mp_sub_packer *p);
 
