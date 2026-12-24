@@ -39,7 +39,10 @@
 #include "demux/packet.h"
 #include "demux/packet_pool.h"
 #if HAVE_TIZEN_ESPLUS
+#include <dirent.h>
+#include <sys/resource.h>
 #include "video/out/tizen_esplus.h"
+#include "video/out/tizen_steps.h"
 #endif
 #if HAVE_WEBOS_STARFISH
 #include "video/out/webos_starfish.h"
@@ -1169,6 +1172,32 @@ static bool is_new_segment(struct priv *p, struct mp_frame frame)
 }
 
 #if HAVE_TIZEN_ESPLUS
+// FFmpeg names its threads itself, a moment after they start, so not when the codec is
+// opened. An ordinary thread cannot get a higher priority back.
+static void lower_decoder(struct priv *p)
+{
+    int num = 0, least = 20;
+    DIR *dir = opendir("/proc/self/task");
+    for (struct dirent *d; dir && (d = readdir(dir));) {
+        char path[64], name[32] = "";
+        int tid = atoi(d->d_name);
+        snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
+        FILE *f = tid ? fopen(path, "r") : NULL;
+        if (!f)
+            continue;
+        bool ours = fgets(name, sizeof(name), f) && !strncmp(name, "av:", 3);
+        fclose(f);
+        if (!ours)
+            continue;
+        setpriority(PRIO_PROCESS, tid, 10);
+        least = MPMIN(least, getpriority(PRIO_PROCESS, tid));
+        num++;
+    }
+    if (dir)
+        closedir(dir);
+    MP_INFO(p, "decoder threads: %d at nice %d or lower priority\n", num, num ? least : 0);
+}
+
 // After a jump the queue is empty, and a decoder on the CPU filled it at full speed.
 // That is when the first pictures are drawn, and the GPU took up to 130 ms longer for
 // them. So once playback is there, hardly faster than it plays, until the queue
@@ -1179,12 +1208,18 @@ static void calm_refill(struct priv *p)
     if (!p->queue || p->header->type != STREAM_VIDEO || p->start_pts != MP_NOPTS_VALUE ||
         p->refill_num > 10 * fps || !esplus_sound_only())
         return;
+    int fix = atomic_load(&esplus_fix);
+    if (!p->refill_num && (fix & ESPLUS_FIX_NICE))
+        lower_decoder(p);
     int64_t now = mp_time_ns();
     p->refill_num++;
     int queued = mp_async_queue_get_frames(p->queue);
     // At full speed up to what playback starts with, then hardly faster than it plays
     // until the queue is full: every burst makes the GPU's own work wait for a core.
-    if (queued < ESPLUS_JUMP_LEAD || p->refill_next < now - MP_TIME_MS_TO_NS(200))
+    // The first pictures are drawn before that already, so twice as fast as it plays
+    // is enough once there are a few.
+    int calm = fix & ESPLUS_FIX_PACE ? 4 : ESPLUS_JUMP_LEAD;
+    if (queued < calm || p->refill_next < now - MP_TIME_MS_TO_NS(200))
         p->refill_next = now;
     // The first pictures are drawn right now, and with the decoder on every core the GPU's
     // own work waited 100 ms for one. What is ready lasts for this rest.
@@ -1192,9 +1227,9 @@ static void calm_refill(struct priv *p)
         p->refill_rested = true;
         p->refill_next = now + MP_TIME_MS_TO_NS(200);
     }
-    if (p->refill_next > now && queued >= ESPLUS_JUMP_LEAD)
+    if (p->refill_next > now && queued >= calm)
         mp_sleep_ns(MPMIN(p->refill_next - now, MP_TIME_MS_TO_NS(200)));
-    p->refill_next += (int64_t)(1e9 / (1.1 * fps));
+    p->refill_next += (int64_t)(1e9 / ((queued < ESPLUS_JUMP_LEAD ? 2.0 : 1.1) * fps));
 }
 #endif
 

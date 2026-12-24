@@ -25,6 +25,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "common/msg.h"
 #include "mpv_talloc.h"
@@ -32,6 +33,7 @@
 #include "video/out/gpu/ra.h"
 #include "ra_gl.h"
 #include "tbm_dr.h"
+#include "video/out/tizen_steps.h"
 
 #include <stdio.h>
 // Synchronous trace (mpv's log is delivered later; a crash loses it).
@@ -193,6 +195,56 @@ bool tbm_dr_flush(struct tbm_dr *dr, struct mp_log *log)
     return true;
 }
 
+// Test (esplus-fix with 4): the driver's tables have 16 bit formats that libtbm does not
+// make. Does it take our memory as one, past libtbm? Then the GPU could filter the
+// samples itself, and the shader need not put them together from bytes.
+static void probe_16bit(struct tbm_dr *dr, struct ra *ra, struct mp_log *log)
+{
+    static bool done;
+    if (done || !(atomic_load(&esplus_fix) & ESPLUS_FIX_WATCH))
+        return;
+    done = true;
+    void *tbm = dlopen("libtbm.so.1", RTLD_NOW), *egl = dlopen("libEGL.so.1", RTLD_NOW);
+    void *(*get_bo)(void *, int) = tbm ? dlsym(tbm, "tbm_surface_internal_get_bo") : NULL;
+    int (*export_fd)(void *) = tbm ? dlsym(tbm, "tbm_bo_export_fd") : NULL;
+    const char *(*query)(void *, int) = egl ? dlsym(egl, "eglQueryString") : NULL;
+    void *display = fn.get_display();
+    const char *ext = query ? query(display, 0x3055) : NULL; // EGL_EXTENSIONS
+    bool dma = ext && strstr(ext, "EGL_EXT_image_dma_buf_import");
+    void *bo = get_bo ? get_bo(dr->surface, 0) : NULL;
+    int fd = dma && bo && export_fd ? export_fd(bo) : -1;
+    mp_info(log, "16 bit probe: import of plain buffers %s, buffer %s\n",
+            dma ? "yes" : "no", fd >= 0 ? "yes" : "no");
+    static const struct { const char *name; uint32_t fourcc; int bytes; } formats[] = {
+        {"R16", 0x20363152, 2}, {"GR32", 0x32335247, 4}, {"AR24", TBM_FORMAT_ARGB8888, 4},
+    };
+    GL *gl = ra_gl_get(ra);
+    for (int n = 0; n < 3 && fd >= 0; n++) {
+        const int attributes[] = {
+            0x3057, dr->row_texels * 4 / formats[n].bytes, 0x3056, 64, // width, height
+            0x3271, (int)formats[n].fourcc, 0x3272, fd, 0x3273, 0, // format, buffer, offset
+            0x3274, dr->row_texels * 4, EGL_NONE,                  // bytes per row
+        };
+        void *image = fn.create_image(display, NULL, 0x3270, NULL, attributes);
+        GLenum error = 0;
+        if (image) {
+            GLuint texture = 0;
+            while (gl->GetError() != GL_NO_ERROR) {}
+            gl->GenTextures(1, &texture);
+            gl->BindTexture(GL_TEXTURE_2D, texture);
+            fn.target_texture(GL_TEXTURE_2D, image);
+            error = gl->GetError();
+            gl->BindTexture(GL_TEXTURE_2D, 0);
+            gl->DeleteTextures(1, &texture);
+            fn.destroy_image(display, image);
+        }
+        mp_info(log, "16 bit probe: %s %s, GL error 0x%x\n", formats[n].name,
+                image ? "taken" : "refused", (unsigned)error);
+    }
+    if (fd >= 0)
+        close(fd);
+}
+
 bool tbm_dr_texture(struct tbm_dr *dr, struct ra *ra, struct mp_log *log)
 {
     if (dr->gl_texture)
@@ -217,6 +269,7 @@ bool tbm_dr_texture(struct tbm_dr *dr, struct ra *ra, struct mp_log *log)
     gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     TRACE("import: texture %u\n", (unsigned)dr->gl_texture);
     gl->BindTexture(GL_TEXTURE_2D, 0);
+    probe_16bit(dr, ra, log);
     return true;
 }
 

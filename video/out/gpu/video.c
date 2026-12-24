@@ -507,7 +507,7 @@ static OPT_STRING_VALIDATE_FUNC(validate_target_gamut);
 const struct m_sub_options gl_video_conf = {
     .opts = (const m_option_t[]) {
         {"esplus-test", OPT_INT(esplus_test), M_RANGE(0, 240)},
-        {"esplus-fix", OPT_INT(esplus_fix), M_RANGE(0, 15)},
+        {"esplus-fix", OPT_INT(esplus_fix), M_RANGE(0, 127)},
         {"gpu-dumb-mode", OPT_CHOICE(dumb_mode,
             {"auto", 0}, {"yes", 1}, {"no", -1})},
         {"gamma-factor", OPT_FLOAT(gamma), M_RANGE(0.1, 2.0)},
@@ -3674,6 +3674,9 @@ static void pass_render_frame_dumb(struct gl_video *p)
 
     struct gl_transform transform;
     compute_src_transform(p, &transform);
+    // Not scaled: a sample of the full size planes is one read instead of four.
+    bool same_size = mp_rect_w(p->dst_rect) == p->texture_w &&
+                     mp_rect_h(p->dst_rect) == p->texture_h;
 
     int index = 0;
     for (int i = 0; i < p->plane_count; i++) {
@@ -3694,6 +3697,8 @@ static void pass_render_frame_dumb(struct gl_video *p)
 
         gl_transform_trans(img[i].transform, &t);
         img[i].transform = t;
+        img[i].exact = same_size &&
+                       image_reads_1to1(img[i], p->texture_w, p->texture_h);
 
         copy_image(p, &index, img[i]);
     }
@@ -4806,7 +4811,8 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
         plane->ext_tex = NULL;
 #if HAVE_TIZEN_ESPLUS
         struct dr_buffer *zc = gl_find_dr_buffer(p, mpi->planes[n]);
-        if (zc && zc->tbm) {
+        // Otherwise it is copied from there like from any memory.
+        if (zc && zc->tbm && (atomic_load(&esplus_fix) & ESPLUS_FIX_DIRECT)) {
             static int traced;
             if (traced < 6) {
                 traced++;
@@ -4901,6 +4907,8 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
         }
 
         struct dr_buffer *mapped = gl_find_dr_buffer(p, mpi->planes[n]);
+        if (mapped && !mapped->buf)
+            mapped = NULL;
         if (mapped) {
             params.buf = mapped->buf;
             params.buf_offset = (uintptr_t)params.src -
