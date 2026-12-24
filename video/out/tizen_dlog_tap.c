@@ -138,6 +138,9 @@ static const tv_call_fn tv_taps[NUM_TV_CALLS] = {
     tv_set_res, tv_set_pre_res, tv_video_start, tv_video_stop, tv_window_fps,
 };
 
+static bool omx_only, omx_module;
+static void omx_log(int level, const char *tag, const char *fmt, ...);
+
 static uintptr_t absolute(const struct dl_phdr_info *info, uintptr_t ptr)
 {
     return ptr < info->dlpi_addr ? ptr + info->dlpi_addr : ptr;
@@ -168,6 +171,8 @@ static int patch_relocs(const struct dl_phdr_info *info, const Elf32_Rel *rel,
         uintptr_t to = 0;
         if (!tv && !strcmp(name, "__dlog_print"))
             to = (uintptr_t)tap_print;
+        if (omx_only && !strcmp(name, "_SDP_OSAL_Log"))
+            to = (uintptr_t)omx_log;
         for (int c = 0; tv && c < NUM_TV_CALLS; c++) {
             if (strcmp(name, tv_calls[c]))
                 continue;
@@ -180,13 +185,28 @@ static int patch_relocs(const struct dl_phdr_info *info, const Elf32_Rel *rel,
     return patched;
 }
 
+static void (*omx_hear)(const char *msg);
+
+static void omx_log(int level, const char *tag, const char *fmt, ...)
+{
+    char msg[200];
+    if (!fmt || strstr(fmt, " In , ") || strstr(fmt, " Out , ") || strstr(fmt, "EMPTIED"))
+        return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    omx_hear(msg);
+}
+
 static int visit(struct dl_phdr_info *info, size_t size, void *data)
 {
     int *total = data;
     bool tv = false;
+    omx_module = info->dlpi_name && strstr(info->dlpi_name, "VR360DEC");
     for (size_t n = 0; info->dlpi_name && n < MP_ARRAY_SIZE(tv_modules); n++)
         tv |= !!strstr(info->dlpi_name, tv_modules[n]);
-    if (!tv && !wanted_module(info->dlpi_name))
+    if (omx_only ? !omx_module : !tv && !wanted_module(info->dlpi_name))
         return 0;
     const Elf32_Dyn *dyn = NULL;
     for (int n = 0; n < info->dlpi_phnum; n++) {
@@ -216,10 +236,22 @@ static int visit(struct dl_phdr_info *info, size_t size, void *data)
         patched += patch_relocs(info, jmprel, jmprel_size, syms, strs, tv);
     if (rel)
         patched += patch_relocs(info, rel, rel_size, syms, strs, tv);
-    if (patched)
+    if (patched && !omx_only)
         mp_info(tap_log, "dlog tap: %s: %d slot(s)\n", info->dlpi_name, patched);
     *total += patched;
     return 0;
+}
+
+int tizen_omx_tap(void (*hear)(const char *msg))
+{
+    int total = 0;
+#if defined(__arm__)
+    omx_hear = hear;
+    omx_only = true;
+    dl_iterate_phdr(visit, &total);
+    omx_only = false;
+#endif
+    return total;
 }
 
 void tizen_dlog_tap_attach(struct mp_log *log)

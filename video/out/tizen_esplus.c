@@ -1025,7 +1025,8 @@ static struct {
 
 static atomic_int heard;
 int esplus_test_hear; // test: 1 keeps the decoder's own notes and shows them at a skip
-#define NOTES 48
+int esplus_test_omx;  // test: 1 keeps the messages of the decoder below that
+#define NOTES 90
 static struct {
     mp_static_mutex lock;
     int64_t at[NOTES];
@@ -1033,9 +1034,18 @@ static struct {
     unsigned num;
 } notes = {.lock = MP_STATIC_MUTEX_INITIALIZER};
 
+static void note(const char *text)
+{
+    mp_mutex_lock(&notes.lock);
+    unsigned n = notes.num++ % NOTES;
+    notes.at[n] = mp_time_ns();
+    snprintf(notes.text[n], sizeof(notes.text[n]), "%s", text);
+    mp_mutex_unlock(&notes.lock);
+}
+
 static void show_notes(void)
 {
-    if (!esplus_test_hear)
+    if (!esplus_test_hear && !esplus_test_omx)
         return;
     int64_t now = mp_time_ns();
     mp_mutex_lock(&notes.lock);
@@ -1096,6 +1106,16 @@ static int on_decoder_buffer(void *pad, void *info, void *ud)
         mp_info(trace.log, "TV decoder: skipped%s, %.1f s after its start | ms between the last "
                 "pictures: %d, before it %d %d %d | %u in, %u out\n", lost, played,
                 gap[0], gap[1], gap[2], gap[3], in, out);
+    if (ud && esplus_test_omx) {
+        if (out == 1) {
+            int slots = tizen_omx_tap(note);
+            if (trace.log && slots)
+                mp_info(trace.log, "TV decoder: listening to its own messages (%d)\n", slots);
+        }
+        char given[40];
+        snprintf(given, sizeof(given), "GIVEN OUT %d", ms);
+        note(given);
+    }
     if (num && trace.log)
         show_notes();
     if (table && trace.log && frames.clock_num >= 2) {
