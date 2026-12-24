@@ -247,6 +247,9 @@ void mp_setup_av_network_options(AVDictionary **dict, const char *target_fmt,
     av_dict_set(dict, "reconnect", "1", 0);
     // Addons answer with a redirect. Asking them again for every jump took 1 to 2 s.
     av_dict_set(dict, "keep_redirect", "1", 0);
+    // The end of the TLS handshake and the request are small packets of their own. Without
+    // this the request waited for the server to confirm the one before.
+    av_dict_set(dict, "tcp_nodelay", "1", 0);
     av_dict_set(dict, "reconnect_delay_max", "7", 0);
     av_dict_set(dict, "reconnect_on_network_error", "1", 0);
     av_dict_set(dict, "reconnect_on_http_error", "5xx,429,408", 0);
