@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -157,6 +158,34 @@ static void read_vm(long long v[NUM_VM])
     }
 }
 
+// Where in which file a thread is, and whether that page of the program is in memory at
+// all. If not, it waits for the program itself, not for its data.
+static void read_place(const char *call, char *out, size_t size)
+{
+    out[0] = 0;
+    const char *last = strrchr(call, ' ');
+    unsigned long pc = last ? strtoul(last, NULL, 16) : 0;
+    FILE *f = pc ? fopen("/proc/self/maps", "r") : NULL;
+    char line[400];
+    while (f && fgets(line, sizeof(line), f)) {
+        unsigned long from, to, offset;
+        int at = 0;
+        if (sscanf(line, "%lx-%lx %*s %lx %*s %*s %n", &from, &to, &offset, &at) < 3 ||
+            pc < from || pc >= to)
+            continue;
+        line[strcspn(line, "\n")] = 0;
+        const char *name = at ? strrchr(line + at, '/') : NULL;
+        unsigned char in = 1;
+        long page = sysconf(_SC_PAGESIZE);
+        mincore((void *)(pc & ~(unsigned long)(page - 1)), page, &in);
+        snprintf(out, size, " in %s+0x%lx%s", name ? name + 1 : "memory", pc - from + offset,
+                 in & 1 ? "" : " (that page is not in memory)");
+        break;
+    }
+    if (f)
+        fclose(f);
+}
+
 static void note_threads(int64_t since, const char *step, const long long vm[NUM_VM])
 {
     char line[1800] = "";
@@ -167,7 +196,7 @@ static void note_threads(int64_t since, const char *step, const long long vm[NUM
         int tid = atoi(d->d_name);
         if (!tid)
             continue;
-        char stat[512], where[64], call[96] = "";
+        char stat[512], where[64], call[192] = "", place[120] = "";
         read_task(tid, "stat", stat, sizeof(stat));
         read_task(tid, "wchan", where, sizeof(where));
         char *name = strchr(stat, '('), *end = strrchr(stat, ')');
@@ -182,15 +211,17 @@ static void note_threads(int64_t since, const char *step, const long long vm[NUM
             continue;
         if (tid == drawing) {
             read_task(tid, "syscall", call, sizeof(call)); // number, first arguments
+            if (state == 'D')
+                read_place(call, place, sizeof(place));
             char *cut = call;
             for (int n = 0; n < 3 && cut; n++)
                 cut = strchr(cut + 1, ' ');
             if (cut)
                 *cut = 0;
         }
-        int more = snprintf(line + len, sizeof(line) - len, " %s%s %c %s%s%s,",
+        int more = snprintf(line + len, sizeof(line) - len, " %s%s %c %s%s%s%s,",
                             tid == drawing ? "DRAWING " : "", name + 1, state, where,
-                            call[0] ? " call " : "", call);
+                            call[0] ? " call " : "", call, place);
         if (more < 0 || len + more >= sizeof(line) - 160)
             break;
         len += more;

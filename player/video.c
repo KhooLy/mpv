@@ -36,6 +36,7 @@
 #include "audio/format.h"
 #include "demux/demux.h"
 #include "stream/stream.h"
+#include "sub/dec_sub.h"
 #include "sub/osd.h"
 #include "common/global.h"
 #include "video/dovi_stats.h"
@@ -45,6 +46,7 @@
 #include "video/out/vo.h"
 #if HAVE_TIZEN_ESPLUS
 #include "video/out/tizen_esplus.h"
+#include "video/out/tizen_steps.h"
 #endif
 
 #include "core.h"
@@ -1271,6 +1273,39 @@ static void trace_tv_clock(struct MPContext *mpctx, int64_t due, int64_t own)
 }
 #endif
 
+#if HAVE_TIZEN_ESPLUS
+// The first picture after a jump waits until its subtitles are made, 0.25 s at most (then
+// the drawing thread makes them). More pictures are decoded meanwhile, and playback
+// does not begin before those either.
+static bool first_subtitles_ready(struct MPContext *mpctx, double pts)
+{
+    static int64_t since;
+    static double asked = MP_NOPTS_VALUE;
+    if (!(atomic_load(&esplus_fix) & ESPLUS_FIX_JUMP_SUBS))
+        return true;
+    if (asked != pts) {
+        asked = pts;
+        since = mp_time_ns();
+    }
+    bool ready = true;
+    for (int n = 0; n < num_ptracks[STREAM_SUB]; n++) {
+        struct track *track = mpctx->current_track[n][STREAM_SUB];
+        if (track && track->d_sub)
+            ready &= sub_control(track->d_sub, SD_CTRL_PREPARE, &pts) != CONTROL_FALSE;
+    }
+    double waited = (mp_time_ns() - since) / 1e6;
+    if (!ready && waited < 250) {
+        mp_set_timeout(mpctx, 0.004);
+        return false;
+    }
+    if (waited > 1)
+        MP_INFO(mpctx, "subtitles of the first picture: %s after %.0f ms\n",
+                ready ? "ready" : "not ready", waited);
+    asked = MP_NOPTS_VALUE;
+    return true;
+}
+#endif
+
 void write_video(struct MPContext *mpctx)
 {
     struct MPOpts *opts = mpctx->opts;
@@ -1466,6 +1501,11 @@ void write_video(struct MPContext *mpctx)
         MP_VERBOSE(mpctx, "Video frame delayed due to waiting on subtitles.\n");
         return;
     }
+#if HAVE_TIZEN_ESPLUS
+    if (mpctx->video_pts == MP_NOPTS_VALUE &&
+        !first_subtitles_ready(mpctx, mpctx->next_frames[0]->pts))
+        return;
+#endif
 
     double time_frame = MPMAX(mpctx->time_frame, -1);
     int64_t pts = mp_time_ns() + (int64_t)(time_frame * 1e9);

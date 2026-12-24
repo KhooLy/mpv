@@ -560,6 +560,12 @@ int sub_control(struct dec_sub *sub, enum sd_ctrl cmd, void *arg)
             a[0] = pts_from_subtitle(sub, arg2[0]);
         break;
     }
+    case SD_CTRL_PREPARE: {
+        double pts = pts_to_subtitle(sub, *(double *)arg);
+        if (sub->sd->driver->control)
+            r = sub->sd->driver->control(sub->sd, cmd, &pts);
+        break;
+    }
     case SD_CTRL_UPDATE_OPTS: {
         uint64_t flags = *(uint64_t *)arg;
         struct mp_subtitle_shared_opts was = *sub->shared_opts;

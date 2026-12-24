@@ -23,6 +23,8 @@ enum sd_ctrl {
     SD_CTRL_RESET_SOFT,
     SD_CTRL_UPDATE_OPTS,
     SD_CTRL_APPLY_DVDNAV,   // const struct stream_nav_state *
+    SD_CTRL_PREPARE,        // double *, time of the picture that comes first: make its
+                            // subtitles. CONTROL_FALSE: not ready yet
 };
 
 enum sd_text_type {
