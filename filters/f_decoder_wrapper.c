@@ -39,9 +39,6 @@
 #include "demux/packet.h"
 #include "demux/packet_pool.h"
 #if HAVE_TIZEN_ESPLUS
-#include <dirent.h>
-#include <sys/syscall.h>
-#include <unistd.h>
 #include "video/out/tizen_esplus.h"
 #endif
 #if HAVE_WEBOS_STARFISH
@@ -270,7 +267,6 @@ struct priv {
     int64_t refill_next;
     int refill_num;
     bool refill_rested;
-    unsigned refill_cores;   // the decoder threads' cores, 0: never set
     int64_t framedrop_logged; // last log of mpv's own decoder framedrop
     int dropped_frames; // total frames _probably_ dropped
     int extra_hw_frames; // extra surfaces retained outside the decoder
@@ -350,33 +346,6 @@ static void thread_unlock(struct priv *p)
 // seek reset. This distinction exists only when using timeline stuff (EDL and
 // ordered chapters). timeline stuff needs to reset the decoder state, but keep
 // some of the user-relevant state.
-#if HAVE_TIZEN_ESPLUS
-static void decoder_cores(struct priv *p, unsigned mask)
-{
-    if (p->refill_cores == mask)
-        return;
-    p->refill_cores = mask;
-    int num = 0;
-    DIR *dir = opendir("/proc/self/task");
-    for (struct dirent *d; dir && (d = readdir(dir));) {
-        char path[64], name[32] = "";
-        snprintf(path, sizeof(path), "/proc/self/task/%.20s/comm", d->d_name);
-        FILE *file = fopen(path, "r");
-        if (!file)
-            continue;
-        bool ours = fgets(name, sizeof(name), file) && !strncmp(name, "av:", 3);
-        fclose(file);
-        unsigned long cores = mask;
-        if (ours && !syscall(SYS_sched_setaffinity, atoi(d->d_name), sizeof(cores), &cores))
-            num++;
-    }
-    if (dir)
-        closedir(dir);
-    MP_INFO(p, "%d decoder threads on cores %x\n", num, mask);
-}
-
-#endif
-
 static void reset_decoder(struct priv *p)
 {
     p->first_packet_pdts = MP_NOPTS_VALUE;
@@ -417,10 +386,6 @@ static void decf_reset(struct mp_filter *f)
 
     p->refill_since = p->refill_next = p->refill_num = 0;
     p->refill_rested = false;
-#if HAVE_TIZEN_ESPLUS
-    if (p->refill_cores)
-        decoder_cores(p, 0xf);
-#endif
 
     p->coverart_returned = 0;
     p->eof_output = false;
@@ -1238,19 +1203,11 @@ static void calm_refill(struct priv *p)
     if (!p->queue || p->header->type != STREAM_VIDEO || p->start_pts != MP_NOPTS_VALUE ||
         p->refill_num > (esplus_test_full_speed == 2 ? 3 : 10) * fps ||
         esplus_test_full_speed == 1 || !esplus_sound_only())
-    {
-        if (p->refill_cores && p->start_pts == MP_NOPTS_VALUE)
-            decoder_cores(p, 0xf);
         return;
-    }
     int64_t now = mp_time_ns();
     if (!p->refill_num++) {
         p->refill_since = now;
         log_cpu_cap(p, "before");
-        // Interrupts and the GPU driver's work need a core that is free: with the decoder
-        // on all four, pictures waited 100 ms for the GPU.
-        if (esplus_test_full_speed != 3)
-            decoder_cores(p, esplus_test_full_speed == 4 ? 0x7 : 0xe);
     }
     if (p->refill_num == 48)
         log_cpu_cap(p, "after");
@@ -1269,7 +1226,8 @@ static void calm_refill(struct priv *p)
     // own work waited 100 ms for one. What is ready lasts for this rest.
     if (queued >= ESPLUS_JUMP_LEAD && !p->refill_rested) {
         p->refill_rested = true;
-        p->refill_next = now + MP_TIME_MS_TO_NS(200);
+        if (esplus_test_full_speed != 3)
+            p->refill_next = now + MP_TIME_MS_TO_NS(200);
     }
     if (p->refill_next > now && queued >= ESPLUS_JUMP_LEAD)
         mp_sleep_ns(MPMIN(p->refill_next - now, MP_TIME_MS_TO_NS(200)));
