@@ -869,7 +869,8 @@ void esplus_picture_return(struct esplus *e, struct es_picture *pic, unsigned ge
 
 static void keep_late_pictures(struct esplus *e);
 
-struct es_picture *esplus_picture_take(struct esplus *e, double pts, double timeout)
+struct es_picture *esplus_picture_take(struct esplus *e, double pts, double timeout,
+                                       unsigned generation)
 {
     keep_late_pictures(e);
     struct es_picture *pic = NULL;
@@ -877,7 +878,9 @@ struct es_picture *esplus_picture_take(struct esplus *e, double pts, double time
     int64_t want = llrint(pts * 1000);
     int64_t next = 0; // the TV went on to a later picture without this one
     mp_mutex_lock(&frames.lock);
-    while (frames.h) {
+    // Not from the next player: under the old number it would never be given back, and
+    // its first pictures would be passed over for one from before the jump.
+    while (frames.h && frames.generation == generation) {
         // Whole milliseconds: a picture of the frame before is 16 or more away.
         while (frames.num && (int64_t)frames.queue[0]->pts < want - 4) {
             frames.passed++;

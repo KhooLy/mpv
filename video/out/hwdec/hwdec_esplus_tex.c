@@ -615,7 +615,7 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
     // The TV hands a picture over when its clock reaches it, about 20 ms before
     // mpv's own time for it. Without one, the last picture stays, and so do
     // the subtitles that belong to it.
-    struct es_picture *pic = esplus_picture_take(sink->session, pts, 0.07);
+    struct es_picture *pic = esplus_picture_take(sink->session, pts, 0.07, generation);
     mapper->stayed = p->now.pic;
     mapper->stayed_pts = p->now.pts;
     if (!pic)

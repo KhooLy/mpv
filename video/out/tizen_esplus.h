@@ -76,8 +76,10 @@ bool esplus_pictures(void);
 // Same, and a video is being played that way right now (not Hi10P).
 bool esplus_pictures_playing(void);
 struct es_picture;
-// The picture of this pts, or NULL if it did not come within timeout seconds.
-struct es_picture *esplus_picture_take(struct esplus *e, double pts, double timeout);
+// The picture of this pts, or NULL if it did not come within timeout seconds, or if the
+// player is not the one of `generation` (any more).
+struct es_picture *esplus_picture_take(struct esplus *e, double pts, double timeout,
+                                       unsigned generation);
 void *esplus_picture_surface(struct es_picture *pic);   // tbm_surface_h
 // generation: esplus_picture_generation() when it was taken.
 // `fence`, if any, tells when the GPU has read it: the TV gets it back only then, since
