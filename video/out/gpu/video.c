@@ -3572,7 +3572,6 @@ static void pass_draw_sub_layer(struct gl_video *p, int frame_flags)
     esplus_test_start_ms = test == 6 ? 500 : test == 7 ? 120 : 0;
     esplus_test_inexact = test == 8;
     esplus_test_hear = test == 12;
-    esplus_test_no_boost = test == 13;
     esplus_test_full_speed = test == 9 ? 1 : test == 11 ? 2 : test == 14 ? 3 : 0;
     if (test >= 4)
         test = 0;

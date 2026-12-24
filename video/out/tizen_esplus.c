@@ -1,5 +1,4 @@
 #include <dlfcn.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -1045,48 +1044,6 @@ static void show_notes(void)
     mp_mutex_unlock(&notes.lock);
 }
 
-// The TV's decoder does not wait: a finished picture that nobody fetches in time is gone.
-// Its threads in this process only pass packets and pictures on, but after a jump they
-// had to queue behind everything else that starts up then. Tizen's CPU boosting makes
-// them real-time threads.
-int esplus_test_no_boost; // test: 1 leaves them as they are
-static void boost_decoder(void)
-{
-    struct threads { int pid, *tid, count; };
-    static int (*set)(struct threads, int, int, int);
-    static bool looked;
-    if (!looked) {
-        looked = true;
-        void *lib = dlopen("libcapi-system-resource.so.1", RTLD_NOW);
-        if (lib)
-            *(void **)&set = dlsym(lib, "resource_set_cpu_boosting");
-    }
-    if (!set || esplus_test_no_boost)
-        return;
-    int tid[16], count = 0;
-    char names[160] = "";
-    DIR *dir = opendir("/proc/self/task");
-    for (struct dirent *d; dir && count < 16 && (d = readdir(dir));) {
-        char path[64], name[20] = "";
-        snprintf(path, sizeof(path), "/proc/self/task/%.12s/comm", d->d_name);
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
-        int len = fd < 0 ? -1 : read(fd, name, sizeof(name) - 1);
-        if (fd >= 0)
-            close(fd);
-        if (len < 4 || strncmp(name, "omx", 3))
-            continue;
-        name[strcspn(name, "\n")] = 0;
-        size_t used = strlen(names);
-        snprintf(names + used, sizeof(names) - used, " %s", name);
-        tid[count++] = atoi(d->d_name);
-    }
-    if (dir)
-        closedir(dir);
-    int rc = count ? set((struct threads){getpid(), tid, count}, 1, 0, -1) : 0;
-    if (trace.log)
-        mp_info(trace.log, "TV decoder: priority for%s -> %d\n", names, rc);
-}
-
 static int on_decoder_buffer(void *pad, void *info, void *ud)
 {
     // GstPadProbeInfo: type, id, data. GstBuffer: a GstMiniObject (36 bytes here), the
@@ -1138,8 +1095,6 @@ static int on_decoder_buffer(void *pad, void *info, void *ud)
         mp_info(trace.log, "TV decoder: skipped%s, %.1f s after its start | ms between the last "
                 "pictures: %d, before it %d %d %d | %u in, %u out\n", lost, played,
                 gap[0], gap[1], gap[2], gap[3], in, out);
-    if (ud && out == 1)
-        boost_decoder();
     if (num && trace.log)
         show_notes();
     if (table && trace.log && frames.clock_num >= 2) {
