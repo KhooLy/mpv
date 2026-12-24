@@ -353,6 +353,9 @@ struct demux_cached_range {
 // Packets of held streams are kept at least this long after playback passed them.
 #define HOLD_BACK_SECS 5.0
 
+// How far back lines that are still visible are searched on a seek in the cache.
+#define SPARSE_SEEK_BACK_SECS 10.0
+
 // Don't index packets whose timestamps that are within the last index entry by
 // this amount of time (it's better to seek them manually).
 #define INDEX_STEP_SIZE 1.0
@@ -4114,6 +4117,24 @@ static struct demux_packet *find_seek_target(struct demux_queue *queue,
     return target;
 }
 
+// Like find_seek_target(), but for sparse streams: several packets can be visible
+// at the same time, and each of them is needed. As with demux_mkv's subtitle
+// preroll, how far this goes back is limited.
+static struct demux_packet *find_sparse_seek_target(struct demux_queue *queue,
+                                                    double pts)
+{
+    for (struct demux_packet *dp = queue->head; dp; dp = dp->next) {
+        if (dp->pts == MP_NOPTS_VALUE || dp->pts < pts - SPARSE_SEEK_BACK_SECS)
+            continue;
+        if (dp->pts > pts)
+            break;
+        // (Unknown duration: until the next one, which find_seek_target() finds.)
+        if (dp->duration > 0 && dp->pts + dp->duration > pts)
+            return dp;
+    }
+    return find_seek_target(queue, pts, 0);
+}
+
 // Return a cache range for the given pts/flags, or NULL if none available.
 // must be called locked
 static struct demux_cached_range *find_cache_seek_range(struct demux_internal *in,
@@ -4196,8 +4217,12 @@ static void execute_cache_seek(struct demux_internal *in,
         struct demux_stream *ds = in->streams[n]->ds;
         struct demux_queue *queue = range->streams[n];
 
-        struct demux_packet *target =
-            ds->held ? NULL : find_seek_target(queue, pts, flags);
+        struct demux_packet *target = NULL;
+        if (ds->selected && !ds->eager) {
+            target = ds->held ? NULL : find_sparse_seek_target(queue, pts);
+        } else {
+            target = find_seek_target(queue, pts, flags);
+        }
         ds->reader_head = target;
         ds->skip_to_keyframe = !target && !ds->held;
         if (ds->reader_head)
