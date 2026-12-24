@@ -96,6 +96,7 @@ extern int esplus_test_drop_late, esplus_test_all_workers, esplus_test_send_all,
 bool esplus_sound_only(void);
 int64_t esplus_picture_due(double pts);  // mp_time_ns, 0: not known
 double esplus_time(struct esplus *e);
+double esplus_session_time(void);        // test
 // esplus_time() for the render thread: MP_NOPTS_VALUE instead of waiting
 // while the session is busy (opening, seeking).
 double esplus_time_nowait(struct esplus *e);

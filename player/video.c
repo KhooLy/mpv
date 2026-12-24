@@ -650,6 +650,42 @@ static bool check_for_forced_eof(struct MPContext *mpctx)
 /* Update avsync before a new video frame is displayed. Actually, this can be
  * called arbitrarily often before the actual display.
  * This adjusts the time of the next video frame */
+#if HAVE_TIZEN_ESPLUS
+// Test: the clocks behind the first pictures after a start, in ms against the time gone
+// by: the TV's, what the sound output makes of it, and what the picture was timed with.
+static struct {
+    double raw;
+    int num;
+    struct { double at, tv, raw, used, delay; } row[60];
+} clocks;
+
+static void trace_clocks(struct MPContext *mpctx, double time_frame)
+{
+    if (!esplus_sound_only() || clocks.num >= 60)
+        return;
+    double pts = mpctx->next_frames[0]->pts, now = mp_time_sec(), tv = esplus_session_time();
+    int n = clocks.num++;
+    clocks.row[n].at = now;
+    clocks.row[n].tv = tv == MP_NOPTS_VALUE ? NAN : tv - now;
+    clocks.row[n].raw = written_audio_pts(mpctx) - clocks.raw - now;
+    clocks.row[n].used = pts - time_frame - now;
+    clocks.row[n].delay = clocks.raw;
+    if (clocks.num < 60)
+        return;
+    double base = clocks.row[59].used, start = clocks.row[0].at;
+    for (int i = 0; i < 60; i += 6) {
+        char line[400] = "";
+        for (int k = i; k < i + 6; k++) {
+            size_t len = strlen(line);
+            snprintf(line + len, sizeof(line) - len, " %.0f: %.0f/%.0f/%.0f(%.0f)", (clocks.row[k].at - start) * 1e3,
+                     (clocks.row[k].tv - base) * 1e3, (clocks.row[k].raw - base) * 1e3,
+                     (clocks.row[k].used - base) * 1e3, clocks.row[k].delay * 1e3);
+        }
+        MP_INFO(mpctx, "clocks%s\n", line);
+    }
+}
+#endif
+
 static void update_avsync_before_frame(struct MPContext *mpctx)
 {
     struct MPOpts *opts = mpctx->opts;
@@ -662,6 +698,10 @@ static void update_avsync_before_frame(struct MPContext *mpctx)
     // written past the frame's pts, so the audio sync below shows the frame
     // at its time like any later one.
     bool first_frame = mpctx->video_pts == MP_NOPTS_VALUE;
+#if HAVE_TIZEN_ESPLUS
+    if (first_frame)
+        clocks.num = 0;
+#endif
     if (first_frame && mpctx->audio_status == STATUS_PLAYING) {
         double apts = written_audio_pts(mpctx);
         double pts = mpctx->next_frames[0]->pts;
@@ -675,6 +715,9 @@ static void update_avsync_before_frame(struct MPContext *mpctx)
         // don't touch the timing
     } else if (mpctx->audio_status == STATUS_PLAYING && !ao_untimed(mpctx->ao)) {
         double buffered_audio = ao_get_delay(mpctx->ao);
+#if HAVE_TIZEN_ESPLUS
+        clocks.raw = buffered_audio;
+#endif
 
         double predicted = mpctx->delay / mpctx->video_speed +
                            mpctx->time_frame;
@@ -1433,6 +1476,9 @@ void write_video(struct MPContext *mpctx)
         return;
     }
     trace_picture(mpctx, pts);
+#if HAVE_TIZEN_ESPLUS
+    trace_clocks(mpctx, time_frame);
+#endif
 
     // In encoding mode, wait for the ao to finish initializing.
     if (mpctx->encode_lavc_ctx && mpctx->current_track[0][STREAM_AUDIO] && !mpctx->ao)

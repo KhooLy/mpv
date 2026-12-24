@@ -1932,6 +1932,12 @@ double esplus_time(struct esplus *e)
     return t;
 }
 
+double esplus_session_time(void)
+{
+    struct esplus *e = session;
+    return e ? esplus_time_nowait(e) : MP_NOPTS_VALUE;
+}
+
 double esplus_time_nowait(struct esplus *e)
 {
     double t = MP_NOPTS_VALUE;
