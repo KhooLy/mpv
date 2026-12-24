@@ -96,7 +96,7 @@ cmake_dep libxml2 -DLIBXML2_WITH_PYTHON=OFF -DLIBXML2_WITH_ICONV=OFF \
 # refuses it). FFmpeg has it only for AArch64 and x86. FFmpeg master, pinned to
 # the commit the patch was written for.
 fetch ffmpeg https://github.com/FFmpeg/FFmpeg.git 2fd6d21f76b4419e4c2ae16d9f5b8a6e7d36f036 \
-    "ffmpeg-arm-h264-10bit.patch ffmpeg-arm-h264-10bit-qpel2d.patch ffmpeg-cabac-residual-inline.patch ffmpeg-http-keep-redirect.patch"
+    "ffmpeg-arm-h264-10bit.patch ffmpeg-arm-h264-10bit-qpel2d.patch ffmpeg-cabac-residual-inline.patch ffmpeg-http-keep-redirect.patch ffmpeg-tls-hardware-aes.patch"
 if [ ! -f "$work/ffmpeg/.done" ]; then
     mkdir -p "$work/ffmpeg/build"
     # Keep libdl for the toolchain's getauxval polyfill used by Mbed TLS.

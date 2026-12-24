@@ -1,0 +1,165 @@
+--- a/libavformat/http.c	2026-12-24 07:37:35.103597000 -0800
++++ b/libavformat/http.c	2026-12-24 07:37:35.141545000 -0800
+@@ -111,6 +111,7 @@
+     int reply_code;
+     int short_seek_size;
+     int keep_redirect;
++    char *connection_info;
+     int max_redirects;
+     int respect_retry_after;
+     uint64_t request_size;
+@@ -231,6 +232,8 @@
+     { "resource", "The resource requested by a client", OFFSET(resource), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, E },
+     { "reply_code", "The http status code to return to a client", OFFSET(reply_code), AV_OPT_TYPE_INT, { .i64 = 200}, INT_MIN, 599, E},
+     { "keep_redirect", "seek at the address of the last redirect, ask the original one again only if that fails", OFFSET(keep_redirect), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, D },
++    { "connections", "how many connections were made", OFFSET(nb_connections), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, INT_MAX, D | AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY },
++    { "connection_info", "about the last connection", OFFSET(connection_info), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY },
+     { "short_seek_size", "Threshold to favor readahead over seek.", OFFSET(short_seek_size), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, INT_MAX, D },
+     { "max_redirects", "Maximum number of redirects", OFFSET(max_redirects), AV_OPT_TYPE_INT, { .i64 = MAX_REDIRECTS }, 0, INT_MAX, D },
+     { NULL }
+@@ -353,6 +356,10 @@
+         err = ffurl_open_whitelist(&s->hd, buf, AVIO_FLAG_READ_WRITE,
+                                    &h->interrupt_callback, options,
+                                    h->protocol_whitelist, h->protocol_blacklist, h);
++        av_freep(&s->connection_info);
++        if (err >= 0 && av_opt_get(s->hd, "connection_info", AV_OPT_SEARCH_CHILDREN,
++                                   (uint8_t **)&s->connection_info) < 0)
++            s->connection_info = NULL;
+     }
+ 
+ end:
+--- a/libavformat/tls_mbedtls.c	2026-12-24 07:37:35.171267000 -0800
++++ b/libavformat/tls_mbedtls.c	2026-12-24 07:37:35.201128000 -0800
+@@ -32,6 +32,7 @@
+ #include <psa/crypto.h>
+ #endif
+ 
++#include "config.h"
+ #include "config_components.h"
+ 
+ #include "avformat.h"
+@@ -43,6 +44,11 @@
+ #include "libavutil/parseutils.h"
+ #include "libavutil/avstring.h"
+ #include "libavutil/random_seed.h"
++#include "libavutil/cpu.h"
++#include "libavutil/thread.h"
++#if (ARCH_ARM || ARCH_AARCH64) && HAVE_GETAUXVAL
++#include <sys/auxv.h>
++#endif
+ 
+ static int mbedtls_x509_fingerprint(char *cert_buf, size_t cert_sz, char **fingerprint)
+ {
+@@ -249,8 +255,55 @@
+     mbedtls_tls_prf_types tls_prf_type;
+ } dtls_srtp_keys;
+ 
++/* Whether mbedTLS runs AES-GCM on the processor's own instructions; it looks at the
++ * same bits. */
++static int aes_in_hardware(void)
++{
++#if ARCH_ARM && HAVE_GETAUXVAL && defined(MBEDTLS_AESCE_C)
++    /* AT_HWCAP2: AES and PMULL, AT_HWCAP: NEON */
++    return (getauxval(26) & 3) == 3 && (getauxval(16) & (1 << 12));
++#elif ARCH_AARCH64 && HAVE_GETAUXVAL && defined(MBEDTLS_AESCE_C)
++    return (getauxval(16) & (3 << 3)) == 3 << 3;
++#elif ARCH_X86 && defined(MBEDTLS_AESNI_C)
++    return !!(av_get_cpu_flags() & AV_CPU_FLAG_AESNI);
++#else
++    return 0;
++#endif
++}
++
++/* mbedTLS offers ChaCha20 first, which it only has in plain C, and many servers take what
++ * the client likes best. With AES in hardware that is twice the work, so AES-GCM goes
++ * first there. Without, ChaCha20 is the quicker one by far and mbedTLS' order stays. */
++#define MAX_SUITES 255
++static int suites[MAX_SUITES + 1];
++static AVOnce suites_once = AV_ONCE_INIT;
++
++static int suite_rank(int id)
++{
++    const char *name = mbedtls_ssl_get_ciphersuite_name(id);
++
++    if (strncmp(name, "TLS1-3-", 7) && strncmp(name, "TLS-ECDHE-ECDSA-WITH-", 21) &&
++        strncmp(name, "TLS-ECDHE-RSA-WITH-", 19))
++        return 3;
++    return strstr(name, "AES-128-GCM") ? 0 : strstr(name, "AES-256-GCM") ? 1 : 2;
++}
++
++static void order_suites(void)
++{
++    const int *all = mbedtls_ssl_list_ciphersuites();
++    int num = 0;
++
++    for (int rank = 0; rank < 4; rank++) {
++        for (int n = 0; all[n] && num < MAX_SUITES; n++) {
++            if (suite_rank(all[n]) == rank)
++                suites[num++] = all[n];
++        }
++    }
++}
++
+ typedef struct TLSContext {
+     TLSShared tls_shared;
++    char *connection_info;
+     mbedtls_ssl_context ssl_context;
+     mbedtls_ssl_config ssl_config;
+     mbedtls_entropy_context entropy_context;
+@@ -506,6 +559,27 @@
+     return ret;
+ }
+ 
++static void describe_connection(URLContext *h)
++{
++    TLSContext *c = h->priv_data;
++    const char *suite = mbedtls_ssl_get_ciphersuite(&c->ssl_context);
++    int hardware = aes_in_hardware();
++    const char *how = "in software";
++
++    if (suite && strstr(suite, "AES"))
++        how = hardware && strstr(suite, "GCM") ? "AES in hardware" :
++              hardware ? "AES partly in hardware" :
++              "AES in software, this processor has no instructions for it";
++    else if (suite && strstr(suite, "CHACHA"))
++        how = hardware ? "in software although this processor has AES: the server insists" :
++              "in software, this processor has no AES instructions";
++
++    av_freep(&c->connection_info);
++    c->connection_info = av_asprintf("%s, %s, %s", mbedtls_ssl_get_version(&c->ssl_context),
++                                     suite ? suite : "?", how);
++    av_log(h, AV_LOG_VERBOSE, "%s\n", c->connection_info ? c->connection_info : "");
++}
++
+ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **options)
+ {
+     TLSContext *tls_ctx = h->priv_data;
+@@ -640,6 +714,11 @@
+     }
+ #endif
+ 
++    if (aes_in_hardware()) {
++        ff_thread_once(&suites_once, order_suites);
++        mbedtls_ssl_conf_ciphersuites(&tls_ctx->ssl_config, suites);
++    }
++
+     // not VERIFY_REQUIRED because we manually check after handshake
+     mbedtls_ssl_conf_authmode(&tls_ctx->ssl_config,
+                               shr->verify ? MBEDTLS_SSL_VERIFY_OPTIONAL : MBEDTLS_SSL_VERIFY_NONE);
+@@ -705,6 +784,8 @@
+             goto fail;
+         }
+     }
++    if (!shr->external_sock)
++        describe_connection(h);
+ 
+     return 0;
+ 
+@@ -791,6 +872,7 @@
+ 
+ static const AVOption options[] = {
+     TLS_COMMON_OPTIONS(TLSContext, tls_shared), \
++    {"connection_info", "TLS version, cipher and what does the work", OFFSET(connection_info), AV_OPT_TYPE_STRING, .flags = AV_OPT_FLAG_DECODING_PARAM | AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY }, \
+     {"key_password", "Password for the private key file", OFFSET(priv_key_pw),  AV_OPT_TYPE_STRING, .flags = TLS_OPTFL }, \
+     { NULL }
+ };

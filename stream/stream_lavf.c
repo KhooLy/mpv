@@ -54,19 +54,26 @@ const struct m_sub_options stream_lavf_conf = {
 static const char *const http_like[] =
     {"http", "https", "mmsh", "mmshttp", "httproxy", NULL};
 
+struct priv {
+    AVIOContext *avio;
+    int64_t connections;    // how many of them were logged
+};
+
 static int open_f(stream_t *stream);
 static struct mp_tags *read_icy(stream_t *stream);
 
 static int fill_buffer(stream_t *s, void *buffer, int max_len)
 {
-    AVIOContext *avio = s->priv;
+    struct priv *p = s->priv;
+    AVIOContext *avio = p->avio;
     int r = avio_read_partial(avio, buffer, max_len);
     return (r <= 0) ? -1 : r;
 }
 
 static int write_buffer(stream_t *s, void *buffer, int len)
 {
-    AVIOContext *avio = s->priv;
+    struct priv *p = s->priv;
+    AVIOContext *avio = p->avio;
     avio_write(avio, buffer, len);
     avio_flush(avio);
     if (avio->error)
@@ -74,24 +81,44 @@ static int write_buffer(stream_t *s, void *buffer, int len)
     return len;
 }
 
+// Which cipher a server took, and whether the processor's AES instructions do the work:
+// in software it takes several times as long. Only our FFmpeg tells.
+static void log_connection(stream_t *s)
+{
+    struct priv *p = s->priv;
+    int64_t num = 0;
+    uint8_t *info = NULL;
+    if (av_opt_get_int(p->avio, "connections", AV_OPT_SEARCH_CHILDREN, &num) < 0 ||
+        num == p->connections)
+        return;
+    p->connections = num;
+    if (av_opt_get(p->avio, "connection_info", AV_OPT_SEARCH_CHILDREN, &info) >= 0)
+        MP_INFO(s, "connection %d: %s\n", (int)num, info[0] ? (char *)info : "no TLS");
+    av_free(info);
+}
+
 static int seek(stream_t *s, int64_t newpos)
 {
-    AVIOContext *avio = s->priv;
+    struct priv *p = s->priv;
+    AVIOContext *avio = p->avio;
     if (avio_seek(avio, newpos, SEEK_SET) < 0) {
         return 0;
     }
+    log_connection(s);
     return 1;
 }
 
 static int64_t get_size(stream_t *s)
 {
-    AVIOContext *avio = s->priv;
+    struct priv *p = s->priv;
+    AVIOContext *avio = p->avio;
     return avio_size(avio);
 }
 
 static void close_f(stream_t *stream)
 {
-    AVIOContext *avio = stream->priv;
+    struct priv *p = stream->priv;
+    AVIOContext *avio = p->avio;
     /* NOTE: As of 2011 write streams must be manually flushed before close.
      * Currently write_buffer() always flushes them after writing.
      * avio_close() could return an error, but we have no way to return that
@@ -99,11 +126,13 @@ static void close_f(stream_t *stream)
      */
     if (avio)
         avio_close(avio);
+    talloc_free(p);
 }
 
 static int control(stream_t *s, int cmd, void *arg)
 {
-    AVIOContext *avio = s->priv;
+    struct priv *p = s->priv;
+    AVIOContext *avio = p->avio;
     switch(cmd) {
     case STREAM_CTRL_AVSEEK: {
         struct stream_avseek *c = arg;
@@ -493,7 +522,10 @@ static int open_f(stream_t *stream)
         }
     }
 
-    stream->priv = avio;
+    struct priv *p = talloc_zero(NULL, struct priv);
+    p->avio = avio;
+    stream->priv = p;
+    log_connection(stream);
     stream->seekable = avio->seekable & AVIO_SEEKABLE_NORMAL;
     stream->seek = stream->seekable ? seek : NULL;
     stream->fill_buffer = fill_buffer;
@@ -515,7 +547,8 @@ out:
 
 static struct mp_tags *read_icy(stream_t *s)
 {
-    AVIOContext *avio = s->priv;
+    struct priv *p = s->priv;
+    AVIOContext *avio = p->avio;
 
     if (!avio->av_class)
         return NULL;
