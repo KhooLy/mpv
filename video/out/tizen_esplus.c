@@ -996,6 +996,8 @@ static struct {
     int64_t (*get_lateness)(void *sink);
 } late;
 
+int esplus_test;
+
 // What goes into the TV's video decoder and what comes out, whoever shows it. A picture
 // that went in and is not among those that come out before the next one is skipped.
 #define TRACE_PTS 128

@@ -137,7 +137,7 @@ static void choose_rate(struct priv *p)
     // Twice a film's rate leaves room for a picture that comes early or late. Above
     // 1920x1080 the TV leaves out pictures of anything over 30 a second.
     if (esplus_pictures() && fps > 0 && fps < 31)
-        rate = p->w <= 1920 && p->h <= 1080 ? 60 : fps < 26 ? 30 : 0;
+        rate = esplus_test > 1 ? esplus_test : 0;
     if (rate == p->rate)
         return;
     if (set_rate(p, rate)) {

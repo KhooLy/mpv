@@ -87,6 +87,9 @@ void esplus_picture_return(struct esplus *e, struct es_picture *pic, unsigned ge
 // How to ask for a fence and drop it, from any thread.
 void esplus_picture_fences(bool (*done)(void *fence), void (*drop)(void *fence));
 unsigned esplus_picture_generation(void);
+// Test: 1 reads the number each picture of the test clip shows; more is also the rate
+// the headers get.
+extern int esplus_test;
 // Pictures a decoder on the CPU has ready before playback starts after a jump.
 #define ESPLUS_JUMP_LEAD 10
 

@@ -498,6 +498,7 @@ static OPT_STRING_VALIDATE_FUNC(validate_target_gamut);
 
 const struct m_sub_options gl_video_conf = {
     .opts = (const m_option_t[]) {
+        {"esplus-test", OPT_INT(esplus_test), M_RANGE(0, 240)},
         {"gpu-dumb-mode", OPT_CHOICE(dumb_mode,
             {"auto", 0}, {"yes", 1}, {"no", -1})},
         {"gamma-factor", OPT_FLOAT(gamma), M_RANGE(0.1, 2.0)},
@@ -3547,6 +3548,7 @@ static void pass_draw_osd(struct gl_video *p, int osd_flags, int frame_flags,
 // pass_yuv_target() to put on top of it. Drawn again only if they changed.
 static void pass_draw_sub_layer(struct gl_video *p, int frame_flags)
 {
+    esplus_test = ((struct gl_video_opts *)p->opts_cache->opts)->esplus_test;
     int w = p->sub_tex->params.w, h = p->sub_tex->params.h;
     int64_t start = mp_time_ns();
     p->prepared = 0;
