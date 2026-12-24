@@ -3598,6 +3598,16 @@ static int create_index_until(struct demuxer *demuxer, int64_t timecode)
     return 0;
 }
 
+static bool is_selected_sub(struct mkv_demuxer *mkv_d, int tnum)
+{
+    for (int n = 0; n < mkv_d->num_tracks; n++) {
+        if (mkv_d->tracks[n]->tnum == tnum)
+            return mkv_d->tracks[n]->type == MATROSKA_TRACK_SUBTITLE &&
+                   demux_stream_is_selected(mkv_d->tracks[n]->stream);
+    }
+    return false;
+}
+
 static struct mkv_index *seek_with_cues(struct demuxer *demuxer, int seek_id,
                                         int64_t target_timecode, int flags)
 {
@@ -3657,14 +3667,15 @@ static struct mkv_index *seek_with_cues(struct demuxer *demuxer, int seek_id,
             if (mkv_d->index_has_durations) {
                 // Find the earliest cluster that is not before prev_target,
                 // but contains subtitle packets overlapping with the cluster
-                // at seek_pos.
+                // at seek_pos. Only of the tracks that are shown: all video from
+                // there on is read first.
                 uint64_t target = seek_pos;
                 for (size_t i = 0; i < mkv_d->num_indexes; i++) {
                     struct mkv_index *cur = &mkv_d->indexes[i];
                     if (cur->timecode <= index->timecode &&
                         cur->timecode + cur->duration > index->timecode &&
                         cur->filepos >= prev_target &&
-                        cur->filepos < target)
+                        cur->filepos < target && is_selected_sub(mkv_d, cur->tnum))
                     {
                         target = cur->filepos;
                     }
