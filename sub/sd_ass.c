@@ -1287,11 +1287,16 @@ static void worker_configure(struct sd *sd, struct sub_worker *w,
 // The workers render ahead of time. When all of them start at once with a heavy
 // scene, the threads that draw and hand over the pictures have to go first. The GPU's driver too:
 // it was up to 200 ms late when they took three of the four cores. Not
-// while the processor decodes the video: that would leave them too little.
+// so much while the processor decodes the video, whose threads are at 5 as well:
+// that would leave them too little.
 static bool worker_yield(void)
 {
 #if HAVE_TIZEN_ESPLUS
-    return esplus_pictures_playing() && !setpriority(PRIO_PROCESS, 0, 15);
+    if (esplus_pictures_playing())
+        return !setpriority(PRIO_PROCESS, 0, 15);
+    if (esplus_sound_only())
+        setpriority(PRIO_PROCESS, 0, 5);
+    return false;
 #else
     return false;
 #endif
