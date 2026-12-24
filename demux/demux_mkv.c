@@ -53,6 +53,7 @@
 #include "options/options.h"
 #include "misc/bstr.h"
 #include "osdep/threads.h"
+#include "osdep/timer.h"
 #include "stream/stream.h"
 #include "video/csputils.h"
 #include "video/mp_image.h"
@@ -239,6 +240,13 @@ typedef struct mkv_demuxer {
     // Packets to return.
     struct demux_packet **packets;
     int num_packets;
+
+    // Where the time of a jump goes, until its first video packet is there.
+    struct {
+        int64_t asked, sought, first;   // mp_time_ns; 0: no jump
+        int64_t from;                   // file position it starts reading at
+        int64_t start_tc;               // of the first video block read
+    } jump;
 
     bool probably_webm_dash_init;
 
@@ -3166,6 +3174,24 @@ exit:
     return res;
 }
 
+// The seek call holds the connection, the request and the reply to it.
+static void log_jump(demuxer_t *demuxer, struct block_info *block)
+{
+    mkv_demuxer_t *mkv_d = demuxer->priv;
+    int64_t now = mp_time_ns(), size = 0;
+    for (int n = 0; n < block->num_laces; n++)
+        size += block->laces[n]->size;
+    MP_INFO(demuxer, "jump: data for %.3f after %.0f ms: seek call %.0f, first block %.0f, "
+            "then %.2f MB with %.1f s of video before it, and %.2f MB for the keyframe, %.0f\n",
+            block->timecode / 1e9, (now - mkv_d->jump.asked) / 1e6,
+            (mkv_d->jump.sought - mkv_d->jump.asked) / 1e6,
+            (mkv_d->jump.first - mkv_d->jump.sought) / 1e6,
+            MPMAX(0, block->filepos - mkv_d->jump.from) / 1e6,
+            (block->timecode - mkv_d->jump.start_tc) / 1e9, size / 1e6,
+            (now - mkv_d->jump.first) / 1e6);
+    mkv_d->jump.asked = 0;
+}
+
 static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
 {
     mkv_demuxer_t *mkv_d = (mkv_demuxer_t *) demuxer->priv;
@@ -3176,6 +3202,11 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
     mkv_track_t *track = block_info->track;
     struct sh_stream *stream = track->stream;
     bool use_this_block = tc >= mkv_d->skip_to_timecode;
+
+    if (mkv_d->jump.asked && !mkv_d->jump.first && track->type == MATROSKA_TRACK_VIDEO) {
+        mkv_d->jump.first = mp_time_ns();
+        mkv_d->jump.start_tc = tc;
+    }
 
     // Keep BL blocks flowing to feed the Dolby Vision splitter when its
     // virtual EL is selected, even if the BL itself isn't selected.
@@ -3291,6 +3322,8 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
         }
 
         if (stream->type == STREAM_VIDEO) {
+            if (mkv_d->jump.asked)
+                log_jump(demuxer, block_info);
             mkv_d->v_skip_to_keyframe = 0;
             mkv_d->skip_to_timecode = INT64_MIN;
             mkv_d->subtitle_preroll = 0;
@@ -3654,6 +3687,7 @@ static void demux_mkv_seek(demuxer_t *demuxer, double seek_pts, int flags)
     uint64_t v_tnum = -1;
     uint64_t a_tnum = -1;
     bool st_active[STREAM_TYPE_COUNT] = {0};
+    int64_t asked = mp_time_ns();
     mkv_seek_reset(demuxer);
     for (int i = 0; i < mkv_d->num_tracks; i++) {
         mkv_track_t *track = mkv_d->tracks[i];
@@ -3733,6 +3767,13 @@ static void demux_mkv_seek(demuxer_t *demuxer, double seek_pts, int flags)
     mkv_d->v_skip_to_keyframe = st_active[STREAM_VIDEO];
     mkv_d->a_skip_to_keyframe = st_active[STREAM_AUDIO];
     mkv_d->a_skip_preroll = mkv_d->a_skip_to_keyframe;
+
+    memset(&mkv_d->jump, 0, sizeof(mkv_d->jump));
+    if (st_active[STREAM_VIDEO]) {
+        mkv_d->jump.asked = asked;
+        mkv_d->jump.sought = mp_time_ns();
+        mkv_d->jump.from = stream_tell(demuxer->stream);
+    }
 }
 
 static void probe_last_timestamp(struct demuxer *demuxer, int64_t start_pos)
