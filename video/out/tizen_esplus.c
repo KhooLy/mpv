@@ -792,7 +792,6 @@ void esplus_picture_return(struct esplus *e, struct es_picture *pic, unsigned ge
 }
 
 static void keep_late_pictures(struct esplus *e);
-static void trace_report(struct esplus *e, int64_t want);
 
 struct es_picture *esplus_picture_take(struct esplus *e, double pts, double timeout)
 {
@@ -838,8 +837,6 @@ struct es_picture *esplus_picture_take(struct esplus *e, double pts, double time
                 "%.3f and %.3f, %.0f ms ago | came:%s\n", want / 1e3, next ? "it went on to" : "none after",
                 (next ? next : (int64_t)last_pts) / 1e3, (now - start) / 1e6, before_pts / 1e3,
                 last_pts / 1e3, last ? (now - last) / 1e6 : -1, came);
-    if (!pic && next)
-        trace_report(e, want);
     return pic;
 }
 
@@ -1001,82 +998,80 @@ static struct {
 int esplus_test_drop_late; // test: 1 leaves the player's own rule
 int esplus_test_all_workers; // test: 1 starts all the subtitle threads at once
 
-// Test: where in the player a picture gets lost. The times of the last buffers that went
-// through each pad of each element, told when a picture is missing.
-#define TRACE_PADS 24
-#define TRACE_PTS 64
+// What goes into the TV's video decoder and what comes out, whoever shows it. A picture
+// that went in and is not among those that come out before the next one is skipped.
+#define TRACE_PTS 128
 static struct {
     mp_static_mutex lock;
     void *(*static_pad)(void *element, const char *name);
     unsigned long (*add_probe)(void *pad, int mask, void *cb, void *ud, void *destroy);
-    struct trace_pad {
-        char name[40];
-        int num;
-        struct { int ms; int64_t at; } b[TRACE_PTS];
-    } pad[TRACE_PADS];
-    int next;
+    int in[TRACE_PTS];
+    unsigned num_in, num_out, skipped;
+    int last;
+    int64_t start, since;
 } trace = {.lock = MP_STATIC_MUTEX_INITIALIZER};
 
-static int on_trace_buffer(void *pad, void *info, void *ud)
+static int on_decoder_buffer(void *pad, void *info, void *ud)
 {
-    struct trace_pad *p = ud;
     // GstPadProbeInfo: type, id, data. GstBuffer: a GstMiniObject (36 bytes here), the
     // pool, then the time in ns.
     const char *buffer = ((void **)info)[2];
     uint64_t pts = buffer ? *(const uint64_t *)(buffer + 40) : UINT64_MAX;
+    if (pts == UINT64_MAX)
+        return 1; // GST_PAD_PROBE_OK
+    int ms = pts / 1000000;
+    int64_t now = mp_time_ns();
+    char lost[80] = "";
+    int num = 0;
     mp_mutex_lock(&trace.lock);
-    int n = p->num++ % TRACE_PTS;
-    p->b[n].ms = pts == UINT64_MAX ? -1 : (int)(pts / 1000000);
-    p->b[n].at = mp_time_ns();
+    if (!ud) {
+        trace.in[trace.num_in++ % TRACE_PTS] = ms;
+    } else {
+        if (!trace.num_out)
+            trace.start = trace.since = now;
+        for (unsigned n = 0; trace.num_out && n < MPMIN(trace.num_in, TRACE_PTS); n++) {
+            if (trace.in[n] > trace.last + 4 && trace.in[n] < ms - 4) {
+                size_t len = strlen(lost);
+                snprintf(lost + len, sizeof(lost) - len, " %.3f", trace.in[n] / 1e3);
+                num++;
+            }
+        }
+        trace.skipped += num;
+        trace.num_out++;
+        trace.last = ms;
+    }
+    double played = (now - trace.start) / 1e9;
+    unsigned in = trace.num_in, out = trace.num_out, skipped = trace.skipped;
+    bool tell = ud && now - trace.since > MP_TIME_S_TO_NS(10);
+    if (tell)
+        trace.since = now;
     mp_mutex_unlock(&trace.lock);
-    return 1; // GST_PAD_PROBE_OK
+    if (num && glog)
+        mp_info(glog, "TV decoder: skipped%s, %.1f s after its start\n", lost, played);
+    if (tell && glog) {
+        mp_info(glog, "TV decoder: %.0f s, %u in, %u out, %u skipped\n",
+                played, in, out, skipped);
+    }
+    return 1;
 }
 
 static void trace_element(void *element, const char *type)
 {
+    if (glog)
+        mp_info(glog, "TV player: uses %s\n", type);
+    if (!strstr(type, "VideoDec") || !trace.static_pad || !trace.add_probe)
+        return;
+    mp_mutex_lock(&trace.lock);
+    trace.num_in = trace.num_out = trace.skipped = 0;
+    mp_mutex_unlock(&trace.lock);
     static const char *const names[] = {"sink", "src"};
-    for (int n = 0; n < 2 && trace.static_pad && trace.add_probe; n++) {
+    for (int n = 0; n < 2; n++) {
         void *pad = trace.static_pad(element, names[n]);
         if (!pad)
             continue;
-        mp_mutex_lock(&trace.lock);
-        struct trace_pad *p = &trace.pad[trace.next++ % TRACE_PADS];
-        snprintf(p->name, sizeof(p->name), "%s %s", type, n ? "out" : "in");
-        p->num = 0;
-        mp_mutex_unlock(&trace.lock);
-        trace.add_probe(pad, 1 << 4, (void *)on_trace_buffer, p, NULL); // buffers
+        trace.add_probe(pad, 1 << 4, (void *)on_decoder_buffer, n ? &trace : NULL, NULL);
         late.unref(pad);
     }
-}
-
-// Which pads the picture of this time went through, and when.
-static void trace_report(struct esplus *e, int64_t want)
-{
-    char line[900] = "";
-    int64_t now = mp_time_ns();
-    mp_mutex_lock(&trace.lock);
-    for (int i = 0; i < TRACE_PADS; i++) {
-        struct trace_pad *p = &trace.pad[i];
-        int have = MPMIN(p->num, TRACE_PTS), at = -1, before = -1, after = -1;
-        if (!have || now - p->b[(p->num - 1) % TRACE_PTS].at > MP_TIME_S_TO_NS(1))
-            continue;
-        for (int n = 0; n < have; n++) {
-            int d = p->b[n].ms - (int)want;
-            if (abs(d) <= 4)
-                at = n;
-            else if (d < 0 && d > -60)
-                before = n;
-            else if (d > 0 && d < 60)
-                after = n;
-        }
-        size_t len = strlen(line);
-        #define AGO(n) ((n) < 0 ? -1 : (int)((now - p->b[n].at) / 1000000))
-        snprintf(line + len, sizeof(line) - len, " | %s: %s (%d ms ago; before it %d, after it %d)",
-                 p->name, at < 0 ? "MISSING" : "seen", AGO(at), AGO(before), AGO(after));
-        #undef AGO
-    }
-    mp_mutex_unlock(&trace.lock);
-    MP_INFO(e, "way of %.3f%s\n", want / 1e3, line);
 }
 
 // "element-added" of any GstBin in the process: the bin, then the element.
@@ -1154,7 +1149,6 @@ static void keep_late_pictures(struct esplus *e)
 
 static void ask_for_pictures(struct esplus *e)
 {
-    find_sink(e);
     mp_mutex_lock(&frames.lock);
     if (!frames.ready) {
         mp_cond_init(&frames.wake);
@@ -1194,6 +1188,7 @@ static bool ensure_open(struct esplus *e)
         MP_ERR(e, "no window to show video on\n");
         return false;
     }
+    find_sink(e);
     e->h = fn.create();
     MP_INFO(e, "create -> %p\n", e->h);
     if (!e->h) {
