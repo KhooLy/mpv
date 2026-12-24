@@ -365,9 +365,11 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
 
 #if HAVE_TIZEN_ESPLUS
     // The host leaves exact jumps to the TV (hr-seek=no). When the TV hands its
-    // pictures to mpv it starts at the keyframe, so mpv does the exact part.
+    // pictures to mpv it starts at the keyframe, so mpv does the exact part. The same
+    // when mpv decodes the video: the TV's clock started at the target while mpv was
+    // still seconds before it, and all of those pictures came too late.
     if (seek.exact != MPSEEK_KEYFRAME && seek_pts != MP_NOPTS_VALUE &&
-        seek.type != MPSEEK_FACTOR && esplus_pictures_playing())
+        seek.type != MPSEEK_FACTOR && (esplus_pictures_playing() || esplus_sound_only()))
         hr_seek = true;
 #endif
 

@@ -3570,7 +3570,8 @@ static void pass_draw_sub_layer(struct gl_video *p, int frame_flags)
     esplus_test_drop_late = test == 4;
     esplus_test_all_workers = test == 5;
     esplus_test_send_all = test == 6;
-    esplus_test_start_ms = test == 7 ? 120 : test == 8 ? 300 : 0;
+    esplus_test_no_delay = test == 7;
+    esplus_test_inexact = test == 8;
     if (test >= 4)
         test = 0;
     int64_t t0 = gpu_test_done(p);
