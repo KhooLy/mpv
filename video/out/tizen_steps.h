@@ -13,7 +13,8 @@ struct mp_log;
 #define ESPLUS_FIX_STORE   2 // subtitle memory made by a thread that nothing holds up
 #define ESPLUS_FIX_WATCH   4 // test: note what every thread waits in during a stall
 #define ESPLUS_FIX_UPLOAD  8 // never write a picture over one the GPU still reads
-#define ESPLUS_FIX_DEFAULT (ESPLUS_FIX_IMPORTS | ESPLUS_FIX_STORE | ESPLUS_FIX_UPLOAD)
+// Without ESPLUS_FIX_UPLOAD: with it 6 of 12 seeks in Hi10P had a picture that stood, without 1.
+#define ESPLUS_FIX_DEFAULT (ESPLUS_FIX_IMPORTS | ESPLUS_FIX_STORE)
 
 // What the drawing thread does for one picture, step by step. If all of it takes over
 // 25 ms, one log line names the step that took longest. Steps outside of begin and
