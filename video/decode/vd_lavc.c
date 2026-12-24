@@ -62,10 +62,6 @@
 
 #include "options/m_option.h"
 
-#if HAVE_TIZEN_ESPLUS
-#include <sys/resource.h>
-#endif
-
 #if HAVE_LIBDOVI
 #include <libdovi/rpu_parser.h>
 #include "dovi_rpu.h"
@@ -923,42 +919,6 @@ static void dovi_stats_path(struct mp_filter *vd,
     av_free(name);
 }
 
-#if HAVE_TIZEN_ESPLUS
-struct open_job {
-    AVCodecContext *avctx;
-    const AVCodec *codec;
-    int ret, low;
-};
-
-static MP_THREAD_VOID open_thread(void *arg)
-{
-    struct open_job *job = arg;
-    job->low = !setpriority(PRIO_PROCESS, 0, 5);
-    job->ret = avcodec_open2(job->avctx, job->codec, NULL);
-    MP_THREAD_RETURN();
-}
-#endif
-
-// The TV has four cores. After a jump a decoder on the CPU takes all of them until
-// its queue is full, and the GPU's driver had to wait: the first pictures were up to
-// 130 ms late. The decoder has a second of lead, so its threads let the others go
-// first. They inherit that from the thread that opens the codec, and only an
-// ordinary thread may be lowered: it cannot be raised again.
-static int open_codec(struct mp_filter *vd, AVCodecContext *avctx, const AVCodec *codec)
-{
-#if HAVE_TIZEN_ESPLUS
-    vd_ffmpeg_ctx *ctx = vd->priv;
-    struct open_job job = {avctx, codec};
-    mp_thread thread;
-    if (!ctx->use_hwdec && !mp_thread_create(&thread, open_thread, &job)) {
-        mp_thread_join(thread);
-        MP_INFO(vd, "decoder threads: lower priority %s\n", job.low ? "set" : "refused");
-        return job.ret;
-    }
-#endif
-    return avcodec_open2(avctx, codec, NULL);
-}
-
 static void init_avctx(struct mp_filter *vd)
 {
     vd_ffmpeg_ctx *ctx = vd->priv;
@@ -1121,7 +1081,7 @@ static void init_avctx(struct mp_filter *vd)
 #endif
 
     /* open it */
-    if (open_codec(vd, avctx, lavc_codec) < 0)
+    if (avcodec_open2(avctx, lavc_codec, NULL) < 0)
         goto error;
 
     uint8_t *path = NULL;
