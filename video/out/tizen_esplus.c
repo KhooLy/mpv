@@ -1006,6 +1006,7 @@ int esplus_test_send_all; // test: 1 leaves nothing out on the way to a jump's t
 // What goes into the TV's video decoder and what comes out, whoever shows it. A picture
 // that went in and is not among those that come out before the next one is skipped.
 #define TRACE_PTS 128
+#define TRACE_LEAD 130
 static struct {
     mp_static_mutex lock;
     void *(*static_pad)(void *element, const char *name);
@@ -1016,6 +1017,8 @@ static struct {
     int64_t last_at;
     int gap[4];     // ms between the last pictures that came out
     int64_t start, since;
+    int64_t at[TRACE_LEAD];
+    int pts[TRACE_LEAD];
     struct mp_log *log; // the running player's
 } trace = {.lock = MP_STATIC_MUTEX_INITIALIZER};
 
@@ -1053,6 +1056,7 @@ static int on_decoder_buffer(void *pad, void *info, void *ud)
     int64_t now = mp_time_ns();
     char lost[80] = "";
     int num = 0;
+    bool table = false;
     mp_mutex_lock(&trace.lock);
     if (!ud) {
         trace.in[trace.num_in++ % TRACE_PTS] = ms;
@@ -1072,6 +1076,12 @@ static int on_decoder_buffer(void *pad, void *info, void *ud)
         memmove(trace.gap + 1, trace.gap, sizeof(trace.gap) - sizeof(trace.gap[0]));
         trace.gap[0] = trace.last_at ? (now - trace.last_at) / 1000000 : 0;
         trace.last_at = now;
+        // test: how long before its time the decoder gives a picture out
+        if (trace.num_out <= TRACE_LEAD) {
+            trace.at[trace.num_out - 1] = now;
+            trace.pts[trace.num_out - 1] = ms;
+        }
+        table = trace.num_out == TRACE_LEAD;
     }
     double played = (now - trace.start) / 1e9;
     unsigned in = trace.num_in, out = trace.num_out, skipped = trace.skipped;
@@ -1087,6 +1097,16 @@ static int on_decoder_buffer(void *pad, void *info, void *ud)
                 gap[0], gap[1], gap[2], gap[3], in, out);
     if (num && trace.log)
         show_notes();
+    if (table && trace.log && frames.clock_num >= 2) {
+        char row[900] = "";
+        size_t len = 0;
+        for (int n = 0; n < TRACE_LEAD && len < sizeof(row) - 24; n++) {
+            bool gone = n && trace.pts[n] - trace.pts[n - 1] > 60;
+            len += snprintf(row + len, sizeof(row) - len, "%s%d", gone ? " [skip] " : " ",
+                (int)((frames.clock + trace.pts[n] * 1000000LL - trace.at[n]) / 1000000));
+        }
+        mp_info(trace.log, "TV decoder: ms ahead of each picture's time:%s\n", row);
+    }
     if (tell && trace.log) {
         mp_info(trace.log, "TV decoder: %.0f s, %u in, %u out, %u skipped, %d notes heard\n",
                 played, in, out, skipped, atomic_load(&heard));
