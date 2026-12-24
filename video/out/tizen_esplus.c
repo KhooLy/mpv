@@ -1009,12 +1009,22 @@ static struct {
     int in[TRACE_PTS];
     unsigned num_in, num_out, skipped;
     int last;
+    int64_t last_at;
+    int gap[4];     // ms between the last pictures that came out
     int64_t start, since;
     struct mp_log *log; // the running player's
 } trace = {.lock = MP_STATIC_MUTEX_INITIALIZER};
 
+int esplus_test_spacing; // test: at least this many ms between two pictures
+
 static int on_decoder_buffer(void *pad, void *info, void *ud)
 {
+    // The decoder's own output thread: holding it up holds up the decoder.
+    if (ud && esplus_test_spacing && trace.last_at) {
+        int64_t wait = trace.last_at + MP_TIME_MS_TO_NS(esplus_test_spacing) - mp_time_ns();
+        if (wait > 0 && wait < MP_TIME_MS_TO_NS(100))
+            mp_sleep_ns(wait);
+    }
     // GstPadProbeInfo: type, id, data. GstBuffer: a GstMiniObject (36 bytes here), the
     // pool, then the time in ns.
     const char *buffer = ((void **)info)[2];
@@ -1041,15 +1051,22 @@ static int on_decoder_buffer(void *pad, void *info, void *ud)
         trace.skipped += num;
         trace.num_out++;
         trace.last = ms;
+        memmove(trace.gap + 1, trace.gap, sizeof(trace.gap) - sizeof(trace.gap[0]));
+        trace.gap[0] = trace.last_at ? (now - trace.last_at) / 1000000 : 0;
+        trace.last_at = now;
     }
     double played = (now - trace.start) / 1e9;
     unsigned in = trace.num_in, out = trace.num_out, skipped = trace.skipped;
+    int gap[4];
+    memcpy(gap, trace.gap, sizeof(gap));
     bool tell = ud && now - trace.since > MP_TIME_S_TO_NS(10);
     if (tell)
         trace.since = now;
     mp_mutex_unlock(&trace.lock);
     if (num && trace.log)
-        mp_info(trace.log, "TV decoder: skipped%s, %.1f s after its start\n", lost, played);
+        mp_info(trace.log, "TV decoder: skipped%s, %.1f s after its start | ms between the last "
+                "pictures: %d, before it %d %d %d | %u in, %u out\n", lost, played,
+                gap[0], gap[1], gap[2], gap[3], in, out);
     if (tell && trace.log) {
         mp_info(trace.log, "TV decoder: %.0f s, %u in, %u out, %u skipped\n",
                 played, in, out, skipped);
@@ -1065,6 +1082,7 @@ static void trace_element(void *element, const char *type)
         return;
     mp_mutex_lock(&trace.lock);
     trace.num_in = trace.num_out = trace.skipped = 0;
+    trace.last_at = 0;
     mp_mutex_unlock(&trace.lock);
     static const char *const names[] = {"sink", "src"};
     for (int n = 0; n < 2; n++) {
