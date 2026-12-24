@@ -150,6 +150,11 @@ struct esplus {
     void (*wakeup[2])(void *ctx);
     void *wakeup_ctx[2];
     int display_delay_ms;   // 0 = not read yet, -1 = unavailable
+    // A jump gets its new player from jump_thread(), while its data is still on the way.
+    // Until then there is no player (h is NULL), but configured[] stays.
+    bool jump_busy;
+    double jump_target;     // of the last jump asked for
+    int64_t jump_at;
 };
 
 static mp_static_mutex lock = MP_STATIC_MUTEX_INITIALIZER;
@@ -319,6 +324,8 @@ static void on_eos(void *ud)
 static void on_conflict(void *ud)
 {
     struct esplus *e = ud;
+    if (atomic_load(&e->stopping))
+        return;
     mp_err(e->log, "callback: resource conflicted, lost the decoder to another player\n");
     atomic_store(&e->failed, true);
     wake(e, -1);
@@ -412,11 +419,9 @@ struct esplus *esplus_get(struct mp_log *log)
 static void drop_pictures(void *h);
 static void give_back(void *h, bool all);
 
-static void teardown(struct esplus *e)
+// Takes 60 to 330 ms, and does not need the session lock.
+static void stop_player(struct esplus *e)
 {
-    if (e->h)
-        MP_INFO(e, "teardown (state %s, prepared %d, started %d)\n",
-                state_name(state_of(e->h)), e->prepared, e->started);
     // Stop first so a submit blocked by the renderer can finish before destruction.
     void *h = atomic_exchange(&live, NULL);
     if (h) {
@@ -436,6 +441,18 @@ static void teardown(struct esplus *e)
             fn.destroy(h);
         atomic_store(&e->stopping, false);
     }
+}
+
+static void clear_reports(struct esplus *e)
+{
+    atomic_store(&e->ready[0], false);
+    atomic_store(&e->ready[1], false);
+    atomic_store(&e->prepare_result, 0);
+    atomic_store(&e->failed, false);
+}
+
+static void clear_player(struct esplus *e)
+{
     e->generation++;
     e->h = NULL;
     e->preparing = e->prepared = e->started = e->seek_pending = false;
@@ -445,11 +462,34 @@ static void teardown(struct esplus *e)
     atomic_store(&e->seek_at, 0);
     e->configured[0] = e->configured[1] = false;
     e->audio_kept = false;
-    atomic_store(&e->ready[0], false);
-    atomic_store(&e->ready[1], false);
-    atomic_store(&e->prepare_result, 0);
-    atomic_store(&e->failed, false);
+    e->skip_to = 0;
+    clear_reports(e);
     memset(e->applied_roi, 0, sizeof(e->applied_roi));
+}
+
+static void log_teardown(struct esplus *e)
+{
+    if (e->h)
+        MP_INFO(e, "teardown (state %s, prepared %d, started %d)\n",
+                state_name(state_of(e->h)), e->prepared, e->started);
+}
+
+static void teardown(struct esplus *e)
+{
+    log_teardown(e);
+    stop_player(e);
+    clear_player(e);
+}
+
+static mp_cond jump_wake, jump_done;    // with the session lock
+static bool jump_ready;                 // the thread runs, for the life of the process
+
+// Whoever changes the player waits for a jump that is being set up. The session lock is
+// held, but not while waiting.
+static void wait_for_jump(struct esplus *e)
+{
+    while (e->jump_busy)
+        mp_cond_wait(&jump_done, &lock);
 }
 
 void esplus_put(struct esplus *e)
@@ -457,6 +497,8 @@ void esplus_put(struct esplus *e)
     if (!e)
         return;
     mp_mutex_lock(&lock);
+    if (e->refs == 1)
+        wait_for_jump(e);
     if (--e->refs == 0) {
         teardown(e);
         tizen_dlog_tap_attach(NULL);
@@ -587,6 +629,7 @@ static bool ensure_open(struct esplus *e);
 void esplus_set_window(struct esplus *e, void *window, int w, int h)
 {
     mp_mutex_lock(&lock);
+    wait_for_jump(e);
     bool open = e->h != NULL;
     e->window = window;
     e->win_w = w;
@@ -972,7 +1015,8 @@ bool esplus_pictures(void)
 bool esplus_pictures_playing(void)
 {
     mp_mutex_lock(&lock);
-    bool r = session && session->h && session->configured[ESPLUS_VIDEO] && esplus_pictures();
+    bool r = session && (session->h || session->jump_busy) &&
+             session->configured[ESPLUS_VIDEO] && esplus_pictures();
     mp_mutex_unlock(&lock);
     return r;
 }
@@ -1289,6 +1333,7 @@ static bool set_video(struct esplus *e, const struct esplus_video_info *info)
 bool esplus_video_open(struct esplus *e, const struct esplus_video_info *info)
 {
     mp_mutex_lock(&lock);
+    wait_for_jump(e);
     bool ok = false;
     if (e->prepared) {
         MP_ERR(e, "video stream changes during playback are not supported\n");
@@ -1338,6 +1383,83 @@ static bool reopen(struct esplus *e)
     return true;
 }
 
+// Sets up the player of a jump; there is none now. The video starts at the keyframe
+// before the target; without the start position the clock does too, and the picture
+// stands until it reaches the target.
+static bool open_for_jump(struct esplus *e, double target)
+{
+    bool video = e->configured[ESPLUS_VIDEO], audio = e->configured[ESPLUS_AUDIO];
+    e->configured[ESPLUS_VIDEO] = e->configured[ESPLUS_AUDIO] = false;
+    if (!ensure_open(e) || (video && !set_video(e, &e->vinfo)) ||
+        (audio && !set_audio(e, e->audio_rate, e->audio_channels, e->audio_bits)))
+    {
+        MP_ERR(e, "no new player for the jump\n");
+        atomic_store(&e->failed, true);
+        return false;
+    }
+    e->configured[ESPLUS_AUDIO] = audio;
+    uint64_t ms = llrint(MPMAX(0, target) * 1e3);
+    int rc = fn.seek(e->h, ms);
+    MP_INFO(e, "start position %.3f -> %d\n", ms / 1e3, rc);
+    e->skip_to = ms / 1e3;
+    maybe_prepare(e);
+    return true;
+}
+
+// Stopping the old player takes 100 to 330 ms. Done here, it goes on while the data of
+// the jump is loaded, and nobody waits for it: mpv's core used to, and the UI with it.
+static MP_THREAD_VOID jump_thread(void *arg)
+{
+    mp_thread_set_name("esplus-jump");
+    mp_mutex_lock(&lock);
+    for (;;) {
+        while (!session || !session->jump_busy)
+            mp_cond_wait(&jump_wake, &lock);
+        struct esplus *e = session;
+        mp_mutex_unlock(&lock);
+        stop_player(e);
+        mp_mutex_lock(&lock);
+        clear_reports(e);   // what the old one still said
+        int64_t stopped = mp_time_ns();
+        // A jump that came meanwhile only changes the target.
+        open_for_jump(e, e->jump_target);
+        e->jump_busy = false;
+        MP_INFO(e, "jump to %.3f: a new player took %.0f ms, %.0f of them to stop the old one\n",
+                e->jump_target, (mp_time_ns() - e->jump_at) / 1e6, (stopped - e->jump_at) / 1e6);
+        mp_cond_broadcast(&jump_done);
+        wake(e, -1);
+    }
+    MP_THREAD_RETURN();
+}
+
+// Give the player away to jump_thread(). The session lock is held.
+static bool start_jump(struct esplus *e, double target)
+{
+    if (!jump_ready) {
+        mp_cond_init(&jump_wake);
+        mp_cond_init(&jump_done);
+        mp_thread thread;
+        if (mp_thread_create(&thread, jump_thread, NULL))
+            return false;
+        mp_thread_detach(thread);
+        jump_ready = true;
+    }
+    log_teardown(e);
+    bool video = e->configured[ESPLUS_VIDEO], audio = e->configured[ESPLUS_AUDIO];
+    clear_player(e);
+    e->configured[ESPLUS_VIDEO] = video;
+    e->configured[ESPLUS_AUDIO] = audio;
+    e->video_flushed = false;
+    e->submitted[0] = e->submitted[1] = 0;
+    e->streak[0] = e->streak[1] = 0;
+    e->seeks++;
+    e->jump_target = target;
+    e->jump_at = mp_time_ns();
+    e->jump_busy = true;
+    mp_cond_signal(&jump_wake);
+    return true;
+}
+
 void esplus_audio_limits(int *max_channels, int *bits)
 {
     int lv = atomic_load(&audio_level);
@@ -1348,6 +1470,7 @@ void esplus_audio_limits(int *max_channels, int *bits)
 bool esplus_audio_open(struct esplus *e, int rate, int channels, int bits)
 {
     mp_mutex_lock(&lock);
+    wait_for_jump(e);
     bool ok = false;
     if (!ensure_open(e))
         goto done;
@@ -1400,6 +1523,7 @@ done:
 void esplus_close(struct esplus *e, enum esplus_stream type)
 {
     mp_mutex_lock(&lock);
+    wait_for_jump(e);
     if (e->configured[type]) {
         e->configured[type] = false;
         if (e->configured[!type] && e->prepared) {
@@ -1519,6 +1643,10 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
 {
     enum esplus_submit res = ESPLUS_ERROR;
     mp_mutex_lock(&lock);
+    if (e->jump_busy) {
+        res = ESPLUS_AGAIN; // woken up when the new player is there
+        goto done;
+    }
     if (atomic_load(&e->failed) || !e->h || !e->configured[type])
         goto done;
     maybe_prepare(e);
@@ -1556,22 +1684,15 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
             // After esplusplayer_seek the TV takes packets but hands over no
             // picture any more (found in nuvioNL, same here). A new player
             // set up from the first packets after the jump does.
+            // Only when the target was not known before, else start_jump() did it.
             bool audio = e->configured[ESPLUS_AUDIO];
             res = ESPLUS_AGAIN;
-            if (!reopen(e) || (audio && !set_audio(e, e->audio_rate, e->audio_channels,
-                                                   e->audio_bits))) {
-                MP_ERR(e, "no new player for the jump\n");
-                atomic_store(&e->failed, true);
-                goto done;
-            }
+            teardown(e);
+            e->configured[ESPLUS_VIDEO] = true;
             e->configured[ESPLUS_AUDIO] = audio;
-            e->seek_pending = e->video_flushed = false;
-            // The video starts at the keyframe before; without this the clock
-            // does too, and the picture stands until it reaches the target.
-            int rc = fn.seek(e->h, ms);
-            MP_INFO(e, "start position %.3f -> %d\n", ms / 1e3, rc);
-            e->skip_to = ms / 1e3;
-            maybe_prepare(e);
+            e->video_flushed = false;
+            if (!open_for_jump(e, ms / 1e3))
+                goto done;
             MP_INFO(e, "jump to %.3f: a new player took %.0f ms\n", ms / 1e3,
                     (mp_time_ns() - now) / 1e6);
             goto done;
@@ -1662,7 +1783,8 @@ void esplus_flush(struct esplus *e, enum esplus_stream type)
     mp_mutex_lock(&lock);
     MP_INFO(e, "flush %s (h %d, prepared %d, preparing %d, started %d, state %s)%s\n",
             type ? "video" : "audio", !!e->h, e->prepared, e->preparing, e->started,
-            state_name(state_of(e->h)), e->h && e->prepared ? "" : ", no seek will follow");
+            state_name(state_of(e->h)), e->jump_busy ? ", a new player is on its way" :
+            e->h && e->prepared ? "" : ", no seek will follow");
     if (e->h && (e->prepared || (esplus_pictures() && e->preparing))) {
         if (type == ESPLUS_VIDEO)
             e->video_flushed = true;
@@ -1670,6 +1792,8 @@ void esplus_flush(struct esplus *e, enum esplus_stream type)
         e->seek_target = MP_NOPTS_VALUE;
         e->seek_deadline = 0;
         e->seek_restarting = false;
+    } else if (e->jump_busy && type == ESPLUS_VIDEO) {
+        e->video_flushed = true; // the seek may come when the new player is there
     }
     mp_mutex_unlock(&lock);
 }
@@ -1678,6 +1802,17 @@ void esplus_seek(double target, bool retry)
 {
     mp_mutex_lock(&lock);
     struct esplus *e = session;
+    if (e && e->jump_busy) {
+        if (!retry && target != MP_NOPTS_VALUE) {
+            MP_INFO(e, "seek request %.3f instead of %.3f, before its player is there\n",
+                    target, e->jump_target);
+            e->jump_target = target;
+            e->video_flushed = false;
+            goto done;
+        }
+        wait_for_jump(e);
+        e->video_flushed = true; // comes before each seek
+    }
     if (!e || !e->h || (!e->configured[0] && !e->configured[1]))
         goto done;
 
@@ -1686,10 +1821,21 @@ void esplus_seek(double target, bool retry)
                 target, e->prepared, e->preparing, e->started);
         e->seek_restarting = false;
         e->seek_deadline = 0;
+        if (!e->prepared && !e->preparing && e->skip_to > 0) {
+            // Made for a jump, but it still waits for a stream.
+            uint64_t ms = llrint(MPMAX(0, target == MP_NOPTS_VALUE ? 0 : target) * 1e3);
+            MP_INFO(e, "start position %.3f instead -> %d\n", ms / 1e3, fn.seek(e->h, ms));
+            e->skip_to = ms / 1e3;
+            e->video_flushed = false;
+            goto done;
+        }
         if (!e->prepared && !e->preparing) {
             MP_INFO(e, "playback starts at the first packet, ignoring the early seek\n");
             goto done;
         }
+        if (esplus_pictures() && e->configured[ESPLUS_VIDEO] && e->video_flushed &&
+            target != MP_NOPTS_VALUE && !atomic_load(&e->failed) && start_jump(e, target))
+            goto done;
         e->seek_target = target;
         e->seek_pending = true;
         goto done;
