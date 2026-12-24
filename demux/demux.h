@@ -226,6 +226,9 @@ struct demuxer_params {
     bool demuxer_failed;
 };
 
+// The keyframes around a time (MP_NOPTS_VALUE: none), once the file's index was read.
+bool demux_mkv_keyframes(const char *filename, double pts, double *before, double *after);
+
 typedef struct demuxer {
     const demuxer_desc_t *desc; ///< Demuxer description structure
     const char *filetype; // format name when not identified by demuxer (libavformat)

@@ -52,6 +52,7 @@
 #include "options/m_option.h"
 #include "options/options.h"
 #include "misc/bstr.h"
+#include "osdep/threads.h"
 #include "stream/stream.h"
 #include "video/csputils.h"
 #include "video/mp_image.h"
@@ -1076,6 +1077,54 @@ static void add_block_position(demuxer_t *demuxer, struct mkv_track *track,
     track->last_index_entry = mkv_d->num_indexes - 1;
 }
 
+// Where the video can be entered, for the player to pick a jump's target. A copy: the
+// index itself belongs to the demuxer's thread.
+static struct {
+    mp_static_mutex lock;
+    char *filename;
+    double *times;
+    int num;
+} keyframes = {.lock = MP_STATIC_MUTEX_INITIALIZER};
+
+static void publish_keyframes(struct demuxer *demuxer)
+{
+    mkv_demuxer_t *mkv_d = demuxer->priv;
+    int tnum = -1;
+    for (int n = 0; n < mkv_d->num_tracks && tnum < 0; n++) {
+        if (mkv_d->tracks[n]->type == MATROSKA_TRACK_VIDEO)
+            tnum = mkv_d->tracks[n]->tnum;
+    }
+    mp_mutex_lock(&keyframes.lock);
+    talloc_free(keyframes.filename);
+    keyframes.filename = talloc_strdup(NULL, demuxer->filename);
+    keyframes.times = NULL;
+    keyframes.num = 0;
+    for (size_t n = 0; n < mkv_d->num_indexes; n++) {
+        if (mkv_d->indexes[n].tnum == tnum) {
+            MP_TARRAY_APPEND(keyframes.filename, keyframes.times, keyframes.num,
+                             mkv_d->indexes[n].timecode * mkv_d->tc_scale / 1e9);
+        }
+    }
+    mp_mutex_unlock(&keyframes.lock);
+}
+
+bool demux_mkv_keyframes(const char *filename, double pts, double *before, double *after)
+{
+    *before = *after = MP_NOPTS_VALUE;
+    mp_mutex_lock(&keyframes.lock);
+    if (filename && keyframes.filename && !strcmp(filename, keyframes.filename)) {
+        for (int n = 0; n < keyframes.num; n++) {
+            double t = keyframes.times[n];
+            if (t <= pts && (*before == MP_NOPTS_VALUE || t > *before))
+                *before = t;
+            if (t > pts && (*after == MP_NOPTS_VALUE || t < *after))
+                *after = t;
+        }
+    }
+    mp_mutex_unlock(&keyframes.lock);
+    return *before != MP_NOPTS_VALUE;
+}
+
 static int demux_mkv_read_cues(demuxer_t *demuxer)
 {
     mkv_demuxer_t *mkv_d = (mkv_demuxer_t *) demuxer->priv;
@@ -1129,6 +1178,7 @@ static int demux_mkv_read_cues(demuxer_t *demuxer)
 
     // Do not attempt to create index on the fly.
     mkv_d->index_complete = true;
+    publish_keyframes(demuxer);
 
 done:
     if (!mkv_d->index_complete)

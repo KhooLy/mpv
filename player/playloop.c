@@ -356,6 +356,26 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
     default: MP_ASSERT_UNREACHABLE();
     }
 
+    // The TV's decoder needs up to 4 s from the keyframe to a target between two of them.
+    // So the nearest keyframe it is, but never one that does not get us anywhere.
+    double before, after;
+    if (opts->seek_keyframes && seek_pts != MP_NOPTS_VALUE && opts->play_dir > 0 &&
+        (seek.type == MPSEEK_ABSOLUTE || seek.type == MPSEEK_RELATIVE) &&
+        seek.exact <= MPSEEK_EXACT && !(seek.flags & MPSEEK_FLAG_ESPLUS_RETRY) &&
+        fabs(seek_pts - current_time) > 1 &&
+        demux_mkv_keyframes(mpctx->demuxer->filename, seek_pts, &before, &after))
+    {
+        double to = before;
+        if (after != MP_NOPTS_VALUE && (after - seek_pts < seek_pts - before ||
+            (seek_pts > current_time && before < current_time + 1)))
+            to = after;
+        if (seek_pts < current_time && to > current_time - 1)
+            to = before;
+        MP_INFO(mpctx, "jump from %.3f to %.3f: lands on the keyframe at %.3f\n",
+                current_time, seek_pts, to);
+        seek_pts = to + 0.001;
+    }
+
     double demux_pts = seek_pts;
 
     bool hr_seek = seek.exact != MPSEEK_KEYFRAME && seek_pts != MP_NOPTS_VALUE &&
