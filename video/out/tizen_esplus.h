@@ -90,6 +90,7 @@ unsigned esplus_picture_generation(void);
 // Pictures a decoder on the CPU has ready before playback starts after a jump.
 #define ESPLUS_JUMP_LEAD 10
 extern int esplus_test_hear;
+extern int esplus_test_no_boost;
 extern int esplus_test_drop_late, esplus_test_all_workers, esplus_test_send_all, esplus_test_start_ms, esplus_test_inexact, esplus_test_full_speed;
 
 // The TV plays only the sound; mpv decodes the video (Hi10P).
