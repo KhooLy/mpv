@@ -77,8 +77,8 @@ static int tap_print(int log_id, int prio, const char *tag, const char *fmt, ...
                 msg[--len] = '\0';
             int lost = atomic_exchange(&dropped, 0);
             if (lost)
-                mp_info(tap_log, "dlog: %d messages skipped\n", lost);
-            mp_info(tap_log, "dlog %s: %s\n", tag ? tag : "?", msg);
+                mp_verbose(tap_log, "dlog: %d messages skipped\n", lost);
+            mp_verbose(tap_log, "dlog %s: %s\n", tag ? tag : "?", msg);
         }
     }
     mp_mutex_unlock(&tap_lock);
