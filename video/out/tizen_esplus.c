@@ -687,6 +687,7 @@ static struct {
     mp_cond back_wake;
     bool ready;
     void *h;                    // player they belong to, NULL: none
+    bool runs;                  // its clock was started: none comes before
     unsigned generation;        // changes with the player
     struct es_picture *queue[MAX_PICTURES];
     int num;
@@ -794,6 +795,7 @@ static void drop_pictures(void *h)
         while (frames.num)
             return_picture(pop_picture(), NULL);
         frames.h = NULL;
+        frames.runs = false;
         frames.generation++;
         frames.clock_num = frames.clock_off = 0;
         mp_cond_broadcast(&frames.wake);
@@ -858,7 +860,8 @@ struct es_picture *esplus_picture_take(struct esplus *e, double pts, double time
                 next = frames.queue[0]->pts;
             break;
         }
-        if (mp_cond_timedwait_until(&frames.wake, &frames.lock, until))
+        // The sound for the start waits until this first one is drawn.
+        if (!frames.runs || mp_cond_timedwait_until(&frames.wake, &frames.lock, until))
             break;
     }
     if (pic)
@@ -1210,6 +1213,7 @@ static void ask_for_pictures(struct esplus *e)
             mp_thread_detach(thread);
     }
     frames.h = e->h;
+    frames.runs = false;
     frames.num = frames.count = frames.bad_return = frames.still_read = 0;
     frames.out = 0;
     frames.taken = frames.missed = frames.passed = frames.still_read = 0;
@@ -1605,6 +1609,9 @@ static void advance(struct esplus *e)
     if (e->prepared && play && !e->started && start_wait(e) > 0)
         return; // esplus_check_playback() has mpv's core ask again right then
     if (e->prepared && play && !e->started) {
+        mp_mutex_lock(&frames.lock);
+        frames.runs = true;
+        mp_mutex_unlock(&frames.lock);
         int rc = fn.start(e->h);
         if (bad(rc)) {
             MP_ERR(e, "start failed (%d)\n", rc);
