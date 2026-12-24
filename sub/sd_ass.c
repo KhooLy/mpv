@@ -66,6 +66,11 @@
 // to draw as it is on screen, and the quiet seconds before it have time to spare.
 #define RENDER_AHEAD_MAX_SEC 2.0
 #define RENDER_AHEAD_BYTES (80 << 20)
+// One worker alone while there is more time than the first, two down to the second.
+// All of them started at once when a heavy sign came in reach, 2 s before it was due,
+// and for 0.1 s the picture, the GPU and the TV's decoder got nothing done.
+#define ONE_WORKER_SEC 1.2
+#define TWO_WORKERS_SEC 0.6
 // Below this the render scale goes down, if frames take too long.
 #define RENDER_AHEAD_LOW_SEC 0.25
 #define ASYNC_ENABLE_SEC 0.020
@@ -1373,6 +1378,17 @@ static MP_THREAD_VOID worker_main(void *arg)
         if (ctx->sched < lo - ctx->step || ctx->sched > lo + RENDER_AHEAD_MAX_SEC + 1.0)
             ctx->sched = lo;
         if (ctx->sched > hi) {
+            mp_cond_timedwait(&ctx->cv, &ctx->mu, 10000000LL);
+            continue;
+        }
+        // The same one each time: each has shapes of its own that the next frame needs again.
+        int wanted = ctx->sched - base > ONE_WORKER_SEC ? 1 :
+                     ctx->sched - base > TWO_WORKERS_SEC ? 2 : MAX_WORKERS;
+#if HAVE_TIZEN_ESPLUS
+        if (esplus_test_all_workers)
+            wanted = MAX_WORKERS;
+#endif
+        if (w - ctx->workers >= wanted) {
             mp_cond_timedwait(&ctx->cv, &ctx->mu, 10000000LL);
             continue;
         }

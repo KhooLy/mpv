@@ -499,7 +499,7 @@ static OPT_STRING_VALIDATE_FUNC(validate_target_gamut);
 
 const struct m_sub_options gl_video_conf = {
     .opts = (const m_option_t[]) {
-        {"sub-gpu-test", OPT_INT(sub_gpu_test), M_RANGE(0, 4)},
+        {"sub-gpu-test", OPT_INT(sub_gpu_test), M_RANGE(0, 5)},
         {"gpu-dumb-mode", OPT_CHOICE(dumb_mode,
             {"auto", 0}, {"yes", 1}, {"no", -1})},
         {"gamma-factor", OPT_FLOAT(gamma), M_RANGE(0.1, 2.0)},
@@ -3568,7 +3568,8 @@ static void pass_draw_sub_layer(struct gl_video *p, int frame_flags)
     int w = p->sub_tex->params.w, h = p->sub_tex->params.h;
     int test = gpu_test(p);
     esplus_test_drop_late = test == 4;
-    if (test == 4)
+    esplus_test_all_workers = test == 5;
+    if (test >= 4)
         test = 0;
     int64_t t0 = gpu_test_done(p);
     int64_t start = mp_time_ns();

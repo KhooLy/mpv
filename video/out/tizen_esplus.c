@@ -999,6 +999,7 @@ static struct {
 } late;
 
 int esplus_test_drop_late; // test: 1 leaves the player's own rule
+int esplus_test_all_workers; // test: 1 starts all the subtitle threads at once
 
 // Test: where in the player a picture gets lost. The times of the last buffers that went
 // through each pad of each element, told when a picture is missing.
