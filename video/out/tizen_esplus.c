@@ -1009,6 +1009,7 @@ static struct {
     unsigned num_in, num_out, skipped;
     int last;
     int64_t start, since;
+    struct mp_log *log; // the running player's
 } trace = {.lock = MP_STATIC_MUTEX_INITIALIZER};
 
 static int on_decoder_buffer(void *pad, void *info, void *ud)
@@ -1046,10 +1047,10 @@ static int on_decoder_buffer(void *pad, void *info, void *ud)
     if (tell)
         trace.since = now;
     mp_mutex_unlock(&trace.lock);
-    if (num && glog)
-        mp_info(glog, "TV decoder: skipped%s, %.1f s after its start\n", lost, played);
-    if (tell && glog) {
-        mp_info(glog, "TV decoder: %.0f s, %u in, %u out, %u skipped\n",
+    if (num && trace.log)
+        mp_info(trace.log, "TV decoder: skipped%s, %.1f s after its start\n", lost, played);
+    if (tell && trace.log) {
+        mp_info(trace.log, "TV decoder: %.0f s, %u in, %u out, %u skipped\n",
                 played, in, out, skipped);
     }
     return 1;
@@ -1057,8 +1058,8 @@ static int on_decoder_buffer(void *pad, void *info, void *ud)
 
 static void trace_element(void *element, const char *type)
 {
-    if (glog)
-        mp_info(glog, "TV player: uses %s\n", type);
+    if (trace.log)
+        mp_info(trace.log, "TV player: uses %s\n", type);
     if (!strstr(type, "VideoDec") || !trace.static_pad || !trace.add_probe)
         return;
     mp_mutex_lock(&trace.lock);
@@ -1196,6 +1197,7 @@ static bool ensure_open(struct esplus *e)
     }
     atomic_store(&live, e->h);
     // Not before: the player is what starts GStreamer.
+    trace.log = e->log;
     find_sink(e);
     if (legacy) {
         fn.set_error_cb(e->h, legacy_error, NULL);
