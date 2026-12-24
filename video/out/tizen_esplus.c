@@ -1569,9 +1569,23 @@ static void report(struct esplus *e)
 
 // This decoder gives out one picture per frame time and no more, whatever it is told. If
 // the clock starts with the first picture, it is never ahead, and it gets there by leaving
-// pictures out: one or two after each jump, up to 17 s later. This long after the player
-// is ready, the next pictures are waiting.
-#define START_DELAY_MS 300
+// pictures out: one or two after each jump, up to 17 s later. This long after its first
+// picture, the next ones are waiting.
+#define START_DELAY_MS 380
+
+// How long until the clock may start, in ns; 0 or less: now. The player is ready.
+static int64_t start_wait(struct esplus *e)
+{
+    if (!esplus_pictures() || !e->configured[ESPLUS_VIDEO])
+        return 0;
+    int64_t from = e->prepared_at;
+    // The player can be ready later than the decoder, when the sound comes late.
+    mp_mutex_lock(&trace.lock);
+    if (trace.num_out)
+        from = MPMIN(from, trace.start);
+    mp_mutex_unlock(&trace.lock);
+    return from + MP_TIME_MS_TO_NS(START_DELAY_MS) - mp_time_ns();
+}
 
 static void advance(struct esplus *e)
 {
@@ -1588,10 +1602,8 @@ static void advance(struct esplus *e)
         e->prepared_at = mp_time_ns();
     }
     bool play = e->play || !e->configured[ESPLUS_AUDIO];
-    if (e->prepared && play && !e->started &&
-        esplus_pictures() && e->configured[ESPLUS_VIDEO] &&
-        mp_time_ns() - e->prepared_at < MP_TIME_MS_TO_NS(START_DELAY_MS))
-        return; // asked again within a few ms
+    if (e->prepared && play && !e->started && start_wait(e) > 0)
+        return; // esplus_check_playback() has mpv's core ask again right then
     if (e->prepared && play && !e->started) {
         int rc = fn.start(e->h);
         if (bad(rc)) {
@@ -1872,6 +1884,12 @@ bool esplus_check_playback(double *timeout, double *retry_target)
 {
     mp_mutex_lock(&lock);
     struct esplus *e = session;
+    // The sound output asks every 125 ms only: the start came 80 ms late.
+    if (e && e->h && !e->started && !atomic_load(&e->failed)) {
+        advance(e);
+        if (e->prepared && !e->started && (e->play || !e->configured[ESPLUS_AUDIO]))
+            *timeout = MPMAX(0, MP_TIME_NS_TO_S(start_wait(e)));
+    }
     if (e && e->restart_at != MP_NOPTS_VALUE) {
         *retry_target = e->restart_at;
         e->restart_at = MP_NOPTS_VALUE;
@@ -1883,8 +1901,9 @@ bool esplus_check_playback(double *timeout, double *retry_target)
         if (ready) {
             e->seek_deadline = 0;
         } else {
-            *timeout = MP_TIME_NS_TO_S(e->seek_deadline - mp_time_ns());
-            if (*timeout <= 0) {
+            double left = MP_TIME_NS_TO_S(e->seek_deadline - mp_time_ns());
+            *timeout = MPMIN(*timeout, left);
+            if (left <= 0) {
                 e->seek_deadline = 0;
                 if (e->seek_restarting) {
                     MP_ERR(e, "seek recovery timed out\n");
@@ -1906,6 +1925,8 @@ void esplus_play(struct esplus *e, bool play)
     mp_mutex_lock(&lock);
     e->play = play;
     advance(e);
+    if (e->prepared && !e->started)
+        wake(e, ESPLUS_VIDEO); // mpv's core times the start
     mp_mutex_unlock(&lock);
 }
 
