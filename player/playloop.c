@@ -1397,6 +1397,10 @@ static void handle_playback_restart(struct MPContext *mpctx)
     {
         const char *env = getenv("MPV_RESTART_LEAD");
         int lead = env ? atoi(env) : 0;
+#if HAVE_TIZEN_ESPLUS
+        if (esplus_sound_only() && !esplus_test_full_speed)
+            lead = MPMAX(lead, ESPLUS_JUMP_LEAD);
+#endif
         struct mp_decoder_wrapper *dec = mpctx->vo_chain->track->dec;
         int queued = lead > 0 ? mp_decoder_wrapper_get_queued_frames(dec) : -1;
         if (queued >= 0) {

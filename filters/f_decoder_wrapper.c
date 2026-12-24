@@ -264,6 +264,7 @@ struct priv {
     int catchup_out;          // pictures output since the last reset
     int catchup_skipped;      // packets skipped in the current run
     int64_t refill_since;     // see calm_refill()
+    int64_t refill_next;
     int refill_num;
     int64_t framedrop_logged; // last log of mpv's own decoder framedrop
     int dropped_frames; // total frames _probably_ dropped
@@ -382,7 +383,7 @@ static void decf_reset(struct mp_filter *f)
     p->dropped_frames = 0;
     mp_mutex_unlock(&p->cache_lock);
 
-    p->refill_since = p->refill_num = 0;
+    p->refill_since = p->refill_next = p->refill_num = 0;
 
     p->coverart_returned = 0;
     p->eof_output = false;
@@ -1207,9 +1208,20 @@ static void calm_refill(struct priv *p)
     }
     if (p->refill_num == 48)
         log_cpu_cap(p, "after");
-    int64_t at = p->refill_since + (int64_t)((p->refill_num - 4) * 1e9 / (1.5 * fps));
-    if (at > now && mp_async_queue_get_frames(p->queue) >= 2)
-        mp_sleep_ns(MPMIN(at - now, MP_TIME_MS_TO_NS(40)));
+    int queued = mp_async_queue_get_frames(p->queue);
+    if (esplus_test_full_speed == 2) { // test: as it was
+        int64_t at = p->refill_since + (int64_t)((p->refill_num - 4) * 1e9 / (1.5 * fps));
+        if (at > now && queued >= 2)
+            mp_sleep_ns(MPMIN(at - now, MP_TIME_MS_TO_NS(40)));
+        return;
+    }
+    // At full speed up to what playback starts with, then hardly faster than it plays
+    // for a second and a half.
+    if (queued < ESPLUS_JUMP_LEAD || p->refill_next < now - MP_TIME_MS_TO_NS(200))
+        p->refill_next = now;
+    if (p->refill_next > now && queued >= ESPLUS_JUMP_LEAD)
+        mp_sleep_ns(MPMIN(p->refill_next - now, MP_TIME_MS_TO_NS(40)));
+    p->refill_next += (int64_t)(1e9 / ((now - p->refill_since < MP_TIME_S_TO_NS(2) ? 1.1 : 1.5) * fps));
 }
 #endif
 
