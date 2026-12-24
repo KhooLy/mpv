@@ -3672,6 +3672,13 @@ static bool tv_picture_gone(struct gl_video *p)
 #endif
 }
 
+// Subtitles can be drawn before the picture is there: for the TV's pictures, and for
+// those that mpv decodes, which are uploaded.
+static bool subs_can_go_first(struct gl_video *p)
+{
+    return p->hwdec_mapper ? p->hwdec_mapper->tv_pictures : !p->hwdec_overlay;
+}
+
 // The main rendering function, takes care of everything up to and including
 // upscaling. p->image is rendered.
 // flags: bit set of RENDER_FRAME_* flags
@@ -3691,7 +3698,7 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
     int64_t start = mp_time_ns();
 
     // The TV's picture comes about 20 ms from now: time for its subtitles.
-    bool early = p->yuv_layer && p->hwdec_mapper && p->hwdec_mapper->tv_pictures &&
+    bool early = p->yuv_layer && subs_can_go_first(p) &&
                  id != p->image.id && mpi->pts != MP_NOPTS_VALUE;
     p->yuv.sub = 0;
     if (early) {
@@ -4397,8 +4404,7 @@ bool gl_video_prepare_yuv(struct gl_video *p, struct vo_frame *frame)
     struct mp_image *mpi = frame->current;
     if (!mpi || mpi->pts == MP_NOPTS_VALUE || frame->redraw || frame->still ||
         frame->frame_id == p->image.id || frame->frame_id == p->prepared ||
-        !p->osd || !p->sub_tex || !p->yuv_warm || !p->dumb_mode || p->hwdec_overlay ||
-        !p->hwdec_mapper || !p->hwdec_mapper->tv_pictures)
+        !p->osd || !p->sub_tex || !p->yuv_warm || !p->dumb_mode || !subs_can_go_first(p))
         return false;
     pass_info_reset(p, false);
     p->components = 0;
