@@ -1020,6 +1020,27 @@ static struct {
 } trace = {.lock = MP_STATIC_MUTEX_INITIALIZER};
 
 static atomic_int heard;
+int esplus_test_hear; // test: 1 keeps the decoder's own notes and shows them at a skip
+#define NOTES 48
+static struct {
+    mp_static_mutex lock;
+    int64_t at[NOTES];
+    char text[NOTES][120];
+    unsigned num;
+} notes = {.lock = MP_STATIC_MUTEX_INITIALIZER};
+
+static void show_notes(void)
+{
+    if (!esplus_test_hear)
+        return;
+    int64_t now = mp_time_ns();
+    mp_mutex_lock(&notes.lock);
+    for (unsigned n = notes.num > NOTES ? notes.num - NOTES : 0; n < notes.num; n++)
+        mp_info(trace.log, "note %.1f ms before: %s\n", (now - notes.at[n % NOTES]) / 1e6,
+                notes.text[n % NOTES]);
+    mp_mutex_unlock(&notes.lock);
+}
+
 static int on_decoder_buffer(void *pad, void *info, void *ud)
 {
     // GstPadProbeInfo: type, id, data. GstBuffer: a GstMiniObject (36 bytes here), the
@@ -1064,6 +1085,8 @@ static int on_decoder_buffer(void *pad, void *info, void *ud)
         mp_info(trace.log, "TV decoder: skipped%s, %.1f s after its start | ms between the last "
                 "pictures: %d, before it %d %d %d | %u in, %u out\n", lost, played,
                 gap[0], gap[1], gap[2], gap[3], in, out);
+    if (num && trace.log)
+        show_notes();
     if (tell && trace.log) {
         mp_info(trace.log, "TV decoder: %.0f s, %u in, %u out, %u skipped, %d notes heard\n",
                 played, in, out, skipped, atomic_load(&heard));
@@ -1074,20 +1097,21 @@ static int on_decoder_buffer(void *pad, void *info, void *ud)
 // Test only: what the TV's decoder itself says about buffers it leaves out. GStreamer's
 // own log, only the decoder plugin's part of it, only the lines about that.
 static const char *(*debug_text)(void *message);
-static atomic_int heard;
+static void (*note_level)(const char *, int);
+static void (*note_active)(int);
 
 static void on_gst_debug(void *category, int level, const char *file, const char *function,
                          int line, void *object, void *message, void *ud)
 {
-    static atomic_int num;
     atomic_fetch_add(&heard, 1);
     const char *text = debug_text(message);
-    if (!text || !(strstr(text, "SKIP") || strstr(text, "drop") || strstr(text, "Drop") ||
-                   strstr(text, "iscard") || strstr(text, "skip")))
+    if (!text)
         return;
-    int n = atomic_fetch_add(&num, 1);
-    if (trace.log && n < 3000)
-        mp_info(trace.log, "TV decoder says: %s:%d %s\n", function ? function : "?", line, text);
+    mp_mutex_lock(&notes.lock);
+    unsigned n = notes.num++ % NOTES;
+    notes.at[n] = mp_time_ns();
+    snprintf(notes.text[n], sizeof(notes.text[n]), "%s:%d %s", function ? function : "?", line, text);
+    mp_mutex_unlock(&notes.lock);
 }
 
 static void hear_decoder(void *gst)
@@ -1107,8 +1131,8 @@ static void hear_decoder(void *gst)
     if (drop && stock)
         drop(stock);
     add((void *)on_gst_debug, NULL, NULL);
-    level("*omx*", 6);
-    active(1);
+    note_level = level;
+    note_active = active;
 }
 
 static void trace_element(void *element, const char *type)
@@ -1117,6 +1141,10 @@ static void trace_element(void *element, const char *type)
         mp_info(trace.log, "TV player: uses %s\n", type);
     if (!strstr(type, "VideoDec") || !trace.static_pad || !trace.add_probe)
         return;
+    if (note_level && note_active) {
+        note_level("*omx*", esplus_test_hear ? 6 : 0);
+        note_active(esplus_test_hear);
+    }
     mp_mutex_lock(&trace.lock);
     trace.num_in = trace.num_out = trace.skipped = 0;
     trace.last_at = 0;
