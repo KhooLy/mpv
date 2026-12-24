@@ -1000,8 +1000,7 @@ int esplus_test_drop_late; // test: 1 leaves the player's own rule
 int esplus_test_all_workers; // test: 1 starts all the subtitle threads at once
 int esplus_test_start_ms; // test: another START_DELAY_MS
 int esplus_test_full_speed; // test: 1 fills the queue at full speed after a jump
-int esplus_test_rate; // test: the pictures a second written into the headers, 0 leaves them
-int esplus_test_fps; // test: the frame rate the TV's decoder is told, 0 is the video's own
+int esplus_test_own_rate; // test: 1 leaves the picture rate in the headers
 int esplus_test_inexact;  // test: 1 leaves the exact part of a Hi10P jump undone
 int esplus_test_send_all; // test: 1 leaves nothing out on the way to a jump's target
 
@@ -1397,11 +1396,6 @@ static bool set_video(struct esplus *e, const struct esplus_video_info *info)
         .framerate_num = info->fps_num > 0 ? info->fps_num : 30,
         .framerate_den = info->fps_den > 0 ? info->fps_den : 1,
     };
-    if (esplus_test_fps && esplus_pictures()) {
-        vi.framerate_num = esplus_test_fps;
-        vi.framerate_den = 1;
-    }
-    MP_INFO(e, "TV decoder: told %d/%d pictures a second\n", vi.framerate_num, vi.framerate_den);
     int rc = fn.set_video_stream_info(e->h, &vi);
     if (bad(rc)) {
         MP_ERR(e, "set_video_stream_info failed (%d; mime %d %dx%d)\n",

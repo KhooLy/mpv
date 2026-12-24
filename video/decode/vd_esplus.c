@@ -30,6 +30,7 @@ struct priv {
     AVPacket *retimed;
     int rate;             // 0: the headers stay as they are
     bool use_retimed;
+    int w, h;
     AVPacket *in, *out;
     struct demux_packet *held;
     double pending[REORDER_DEPTH + 1];
@@ -127,6 +128,23 @@ static bool has_sps(const AVPacket *pkt, bool hevc)
             return true;
     }
     return false;
+}
+
+static void choose_rate(struct priv *p)
+{
+    double fps = p->codec->fps;
+    int rate = 0;
+    // Twice a film's rate leaves room for a picture that comes early or late. Above
+    // 1920x1080 the TV leaves out pictures of anything over 30 a second.
+    if (esplus_pictures() && !esplus_test_own_rate && fps > 0 && fps < 31)
+        rate = p->w <= 1920 && p->h <= 1080 ? 60 : fps < 26 ? 30 : 0;
+    if (rate == p->rate)
+        return;
+    if (set_rate(p, rate)) {
+        MP_INFO(p, "TV decoder: headers say %d pictures a second (0: the video's own)\n", p->rate);
+    } else {
+        MP_WARN(p, "TV decoder: could not set up another rate for the headers\n");
+    }
 }
 
 static void retime(struct priv *p)
@@ -270,11 +288,7 @@ static void reset(struct mp_filter *f)
     p->need_keyframe = true;
     if (p->bsf)
         av_bsf_flush(p->bsf);
-    int rate = esplus_pictures() ? esplus_test_rate : 0;
-    if (rate != p->rate) {
-        bool ok = set_rate(p, rate);
-        MP_INFO(p, "TV decoder: headers say %d pictures a second%s\n", p->rate, ok ? "" : " (failed)");
-    }
+    choose_rate(p);
     esplus_flush(p->esplus, ESPLUS_VIDEO);
 }
 
@@ -388,6 +402,10 @@ static struct mp_decoder *create(struct mp_filter *parent,
         talloc_free(f);
         return NULL;
     }
+
+    p->w = w;
+    p->h = h;
+    choose_rate(p);
 
     p->esplus = esplus_get(f->log);
     if (!p->esplus) {
