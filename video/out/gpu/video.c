@@ -3718,7 +3718,7 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
         return false;
     p->yuv.image = mp_time_ns() - start;
     // Without a new one the last stays on the screen, with its own subtitles.
-    if (p->yuv_target && (tv_picture_gone(p) || (early && p->hwdec_mapper->stayed))) {
+    if (p->yuv_target && (tv_picture_gone(p) || (early && p->hwdec_mapper && p->hwdec_mapper->stayed))) {
         p->yuv_kept = true;
         return false;
     }
