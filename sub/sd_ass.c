@@ -1394,17 +1394,11 @@ static MP_THREAD_VOID worker_main(void *arg)
         // The same one each time: each has shapes of its own that the next frame needs again.
         int wanted = ctx->sched - base > ONE_WORKER_SEC ? 1 :
                      ctx->sched - base > TWO_WORKERS_SEC ? 2 : MAX_WORKERS;
-        int table = wanted;
-        (void)table;
         bool covered = false; // by one that will do until this one is made
         for (int n = 0; n < ctx->num_queue; n++)
             covered |= fabs(ctx->queue[n].pts - ctx->sched) < ctx->step / 2;
         if (covered || ctx->sched - base > NEEDED_WORKERS_SEC)
             wanted = MPMIN(wanted, needed);
-#if HAVE_TIZEN_ESPLUS
-        if (esplus_test_all_workers)
-            wanted = esplus_test_all_workers == 2 ? table : MAX_WORKERS;
-#endif
         if (w - ctx->workers >= wanted) {
             mp_cond_timedwait(&ctx->cv, &ctx->mu, 10000000LL);
             continue;
@@ -2355,9 +2349,6 @@ static int control(struct sd *sd, enum sd_ctrl cmd, void *arg)
         if (sd->only_moved && ctx->num_workers && ctx->ass_configured) {
             mp_mutex_lock(&ctx->mu);
             bool gently = ctx->cfg_valid && !ctx->cfg.converted && !ctx->cfg.nv_on;
-#if HAVE_TIZEN_ESPLUS
-            gently &= esplus_test_all_workers != 2;
-#endif
             if (gently) {
                 ctx->cfg.gen++;
                 ctx->sched = MPMIN(ctx->sched, ctx->req_pts + MOVED_SEC);

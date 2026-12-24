@@ -996,19 +996,9 @@ static struct {
     int64_t (*get_lateness)(void *sink);
 } late;
 
-int esplus_test_drop_late; // test: 1 leaves the player's own rule
-int esplus_test_all_workers; // test: 1 starts all the subtitle threads at once
-int esplus_test_start_ms; // test: another START_DELAY_MS
-int esplus_test_old_clock; // test: 1 times the first Hi10P pictures as before
-int esplus_test_full_speed; // test: 1 fills the queue at full speed after a jump
-int esplus_test_own_rate; // test: 1 leaves the picture rate in the headers
-int esplus_test_inexact;  // test: 1 leaves the exact part of a Hi10P jump undone
-int esplus_test_send_all; // test: 1 leaves nothing out on the way to a jump's target
-
 // What goes into the TV's video decoder and what comes out, whoever shows it. A picture
 // that went in and is not among those that come out before the next one is skipped.
 #define TRACE_PTS 128
-#define TRACE_LEAD 130
 static struct {
     mp_static_mutex lock;
     void *(*static_pad)(void *element, const char *name);
@@ -1019,42 +1009,8 @@ static struct {
     int64_t last_at;
     int gap[4];     // ms between the last pictures that came out
     int64_t start, since;
-    int64_t at[TRACE_LEAD];
-    int pts[TRACE_LEAD];
     struct mp_log *log; // the running player's
 } trace = {.lock = MP_STATIC_MUTEX_INITIALIZER};
-
-static atomic_int heard;
-int esplus_test_hear; // test: 1 keeps the decoder's own notes and shows them at a skip
-int esplus_test_omx;  // test: 1 keeps the messages of the decoder below that
-#define NOTES 90
-static struct {
-    mp_static_mutex lock;
-    int64_t at[NOTES];
-    char text[NOTES][120];
-    unsigned num;
-} notes = {.lock = MP_STATIC_MUTEX_INITIALIZER};
-
-static void note(const char *text)
-{
-    mp_mutex_lock(&notes.lock);
-    unsigned n = notes.num++ % NOTES;
-    notes.at[n] = mp_time_ns();
-    snprintf(notes.text[n], sizeof(notes.text[n]), "%s", text);
-    mp_mutex_unlock(&notes.lock);
-}
-
-static void show_notes(void)
-{
-    if (!esplus_test_hear && !esplus_test_omx)
-        return;
-    int64_t now = mp_time_ns();
-    mp_mutex_lock(&notes.lock);
-    for (unsigned n = notes.num > NOTES ? notes.num - NOTES : 0; n < notes.num; n++)
-        mp_info(trace.log, "note %.1f ms before: %s\n", (now - notes.at[n % NOTES]) / 1e6,
-                notes.text[n % NOTES]);
-    mp_mutex_unlock(&notes.lock);
-}
 
 static int on_decoder_buffer(void *pad, void *info, void *ud)
 {
@@ -1068,7 +1024,6 @@ static int on_decoder_buffer(void *pad, void *info, void *ud)
     int64_t now = mp_time_ns();
     char lost[80] = "";
     int num = 0;
-    bool table = false;
     mp_mutex_lock(&trace.lock);
     if (!ud) {
         trace.in[trace.num_in++ % TRACE_PTS] = ms;
@@ -1088,12 +1043,6 @@ static int on_decoder_buffer(void *pad, void *info, void *ud)
         memmove(trace.gap + 1, trace.gap, sizeof(trace.gap) - sizeof(trace.gap[0]));
         trace.gap[0] = trace.last_at ? (now - trace.last_at) / 1000000 : 0;
         trace.last_at = now;
-        // test: how long before its time the decoder gives a picture out
-        if (trace.num_out <= TRACE_LEAD) {
-            trace.at[trace.num_out - 1] = now;
-            trace.pts[trace.num_out - 1] = ms;
-        }
-        table = trace.num_out == TRACE_LEAD;
     }
     double played = (now - trace.start) / 1e9;
     unsigned in = trace.num_in, out = trace.num_out, skipped = trace.skipped;
@@ -1107,86 +1056,17 @@ static int on_decoder_buffer(void *pad, void *info, void *ud)
         mp_info(trace.log, "TV decoder: skipped%s, %.1f s after its start | ms between the last "
                 "pictures: %d, before it %d %d %d | %u in, %u out\n", lost, played,
                 gap[0], gap[1], gap[2], gap[3], in, out);
-    if (ud && esplus_test_omx) {
-        if (out == 1) {
-            int slots = tizen_omx_tap(note);
-            if (trace.log && slots)
-                mp_info(trace.log, "TV decoder: listening to its own messages (%d)\n", slots);
-        }
-        char given[40];
-        snprintf(given, sizeof(given), "GIVEN OUT %d", ms);
-        note(given);
-    }
-    if (num && trace.log)
-        show_notes();
-    if (table && trace.log && frames.clock_num >= 2) {
-        char row[900] = "";
-        size_t len = 0;
-        for (int n = 0; n < TRACE_LEAD && len < sizeof(row) - 24; n++) {
-            bool gone = n && trace.pts[n] - trace.pts[n - 1] > 60;
-            len += snprintf(row + len, sizeof(row) - len, "%s%d", gone ? " [skip] " : " ",
-                (int)((frames.clock + trace.pts[n] * 1000000LL - trace.at[n]) / 1000000));
-        }
-        mp_info(trace.log, "TV decoder: ms ahead of each picture's time:%s\n", row);
-    }
     if (tell && trace.log) {
-        mp_info(trace.log, "TV decoder: %.0f s, %u in, %u out, %u skipped, %d notes heard\n",
-                played, in, out, skipped, atomic_load(&heard));
+        mp_info(trace.log, "TV decoder: %.0f s, %u in, %u out, %u skipped\n",
+                played, in, out, skipped);
     }
     return 1;
 }
 
-// Test only: what the TV's decoder itself says about buffers it leaves out. GStreamer's
-// own log, only the decoder plugin's part of it, only the lines about that.
-static const char *(*debug_text)(void *message);
-static void (*note_level)(const char *, int);
-static void (*note_active)(int);
-
-static void on_gst_debug(void *category, int level, const char *file, const char *function,
-                         int line, void *object, void *message, void *ud)
-{
-    atomic_fetch_add(&heard, 1);
-    const char *text = debug_text(message);
-    if (!text)
-        return;
-    mp_mutex_lock(&notes.lock);
-    unsigned n = notes.num++ % NOTES;
-    notes.at[n] = mp_time_ns();
-    snprintf(notes.text[n], sizeof(notes.text[n]), "%s:%d %s", function ? function : "?", line, text);
-    mp_mutex_unlock(&notes.lock);
-}
-
-static void hear_decoder(void *gst)
-{
-    static bool done;
-    void (*add)(void *, void *, void *) =
-        (void (*)(void *, void *, void *))dlsym(gst, "gst_debug_add_log_function");
-    void (*level)(const char *, int) =
-        (void (*)(const char *, int))dlsym(gst, "gst_debug_set_threshold_for_name");
-    void (*active)(int) = (void (*)(int))dlsym(gst, "gst_debug_set_active");
-    unsigned (*drop)(void *) = (unsigned (*)(void *))dlsym(gst, "gst_debug_remove_log_function");
-    void *stock = dlsym(gst, "gst_debug_log_default");
-    *(void **)&debug_text = dlsym(gst, "gst_debug_message_get");
-    if (done || !add || !level || !active || !debug_text)
-        return;
-    done = true;
-    if (drop && stock)
-        drop(stock);
-    add((void *)on_gst_debug, NULL, NULL);
-    note_level = level;
-    note_active = active;
-}
-
 static void trace_element(void *element, const char *type)
 {
-    if (trace.log)
-        mp_info(trace.log, "TV player: uses %s\n", type);
     if (!strstr(type, "VideoDec") || !trace.static_pad || !trace.add_probe)
         return;
-    if (note_level && note_active) {
-        note_level("*omx*", esplus_test_hear ? 6 : 0);
-        note_active(esplus_test_hear);
-    }
     mp_mutex_lock(&trace.lock);
     trace.num_in = trace.num_out = trace.skipped = 0;
     trace.last_at = 0;
@@ -1246,7 +1126,6 @@ static void find_sink(struct esplus *e)
         !late.weak_set || !late.unref || !late.value_object || !late.type_name ||
         !late.set_lateness || !late.get_lateness || sizeof(void *) != 4)
         return;
-    hear_decoder(gst);
     *(void **)&trace.static_pad = dlsym(gst, "gst_element_get_static_pad");
     *(void **)&trace.add_probe = dlsym(gst, "gst_pad_add_probe");
     weak_init(&late.sink, NULL);
@@ -1260,19 +1139,17 @@ static void find_sink(struct esplus *e)
 // On the renderer's thread, for each picture.
 static void keep_late_pictures(struct esplus *e)
 {
-    int want = esplus_test_drop_late ? 2 : 1;
-    if (!late.ready || late.now == want)
+    if (!late.ready || late.now)
         return;
     void *sink = late.weak_get(&late.sink);
     if (!sink)
         return;
     int64_t was = late.get_lateness(sink);
-    late.set_lateness(sink, want == 1 ? -1 : 0);
-    MP_INFO(e, "late pictures: %s (max-lateness %lld -> %lld)\n",
-            want == 1 ? "kept" : "thrown away by the TV", (long long)was,
+    late.set_lateness(sink, -1);
+    MP_INFO(e, "late pictures: kept (max-lateness %lld -> %lld)\n", (long long)was,
             (long long)late.get_lateness(sink));
     late.unref(sink);
-    late.now = want;
+    late.now = 1;
 }
 
 static void ask_for_pictures(struct esplus *e)
@@ -1587,7 +1464,7 @@ static void advance(struct esplus *e)
     bool play = e->play || !e->configured[ESPLUS_AUDIO];
     if (e->prepared && play && !e->started &&
         esplus_pictures() && e->configured[ESPLUS_VIDEO] &&
-        mp_time_ns() - e->prepared_at < MP_TIME_MS_TO_NS(esplus_test_start_ms ? esplus_test_start_ms : START_DELAY_MS))
+        mp_time_ns() - e->prepared_at < MP_TIME_MS_TO_NS(START_DELAY_MS))
         return; // asked again within a few ms
     if (e->prepared && play && !e->started) {
         int rc = fn.start(e->h);
@@ -1714,7 +1591,7 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
     // told, so the way from the keyframe to the target took as long as playing
     // it. Leaving out what nothing refers to made 5.8 s into 1.8 (HEVC).
     if (type == ESPLUS_VIDEO && e->skip_to > 0 && pts != MP_NOPTS_VALUE &&
-        !esplus_test_send_all && pts < e->skip_to - 0.1 && unreferenced(e->vinfo.mime, data, len))
+        pts < e->skip_to - 0.1 && unreferenced(e->vinfo.mime, data, len))
     {
         res = ESPLUS_OK;
         goto done;
@@ -1909,7 +1786,7 @@ bool esplus_sound_only(void)
 {
     mp_mutex_lock(&lock);
     bool r = session && session->configured[ESPLUS_AUDIO] &&
-             !session->configured[ESPLUS_VIDEO] && !esplus_test_inexact;
+             !session->configured[ESPLUS_VIDEO];
     mp_mutex_unlock(&lock);
     return r;
 }

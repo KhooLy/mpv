@@ -89,14 +89,12 @@ void esplus_picture_fences(bool (*done)(void *fence), void (*drop)(void *fence))
 unsigned esplus_picture_generation(void);
 // Pictures a decoder on the CPU has ready before playback starts after a jump.
 #define ESPLUS_JUMP_LEAD 10
-extern int esplus_test_hear, esplus_test_omx, esplus_test_own_rate;
-extern int esplus_test_drop_late, esplus_test_all_workers, esplus_test_send_all, esplus_test_start_ms, esplus_test_inexact, esplus_test_full_speed, esplus_test_old_clock;
 
 // The TV plays only the sound; mpv decodes the video (Hi10P).
 bool esplus_sound_only(void);
 int64_t esplus_picture_due(double pts);  // mp_time_ns, 0: not known
 double esplus_time(struct esplus *e);
-double esplus_session_time(void);        // test
+double esplus_session_time(void);        // of the running player
 // esplus_time() for the render thread: MP_NOPTS_VALUE instead of waiting
 // while the session is busy (opening, seeking).
 double esplus_time_nowait(struct esplus *e);

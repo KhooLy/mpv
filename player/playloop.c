@@ -1398,7 +1398,7 @@ static void handle_playback_restart(struct MPContext *mpctx)
         const char *env = getenv("MPV_RESTART_LEAD");
         int lead = env ? atoi(env) : 0;
 #if HAVE_TIZEN_ESPLUS
-        if (esplus_sound_only() && esplus_test_full_speed != 1 && esplus_test_full_speed != 2)
+        if (esplus_sound_only())
             lead = MPMAX(lead, ESPLUS_JUMP_LEAD);
 #endif
         struct mp_decoder_wrapper *dec = mpctx->vo_chain->track->dec;
