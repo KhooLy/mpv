@@ -109,6 +109,7 @@ static struct {
 } fn;
 
 struct esplus {
+    int64_t prepared_at;
     struct mp_log *log;
     int refs;
     void *h;
@@ -997,6 +998,7 @@ static struct {
 
 int esplus_test_drop_late; // test: 1 leaves the player's own rule
 int esplus_test_all_workers; // test: 1 starts all the subtitle threads at once
+int esplus_test_start_ms; // test: the clock starts this long after the player is ready
 int esplus_test_send_all; // test: 1 leaves nothing out on the way to a jump's target
 
 // What goes into the TV's video decoder and what comes out, whoever shows it. A picture
@@ -1015,16 +1017,8 @@ static struct {
     struct mp_log *log; // the running player's
 } trace = {.lock = MP_STATIC_MUTEX_INITIALIZER};
 
-int esplus_test_spacing; // test: at least this many ms between two pictures
-
 static int on_decoder_buffer(void *pad, void *info, void *ud)
 {
-    // The decoder's own output thread: holding it up holds up the decoder.
-    if (ud && esplus_test_spacing && trace.last_at) {
-        int64_t wait = trace.last_at + MP_TIME_MS_TO_NS(esplus_test_spacing) - mp_time_ns();
-        if (wait > 0 && wait < MP_TIME_MS_TO_NS(100))
-            mp_sleep_ns(wait);
-    }
     // GstPadProbeInfo: type, id, data. GstBuffer: a GstMiniObject (36 bytes here), the
     // pool, then the time in ns.
     const char *buffer = ((void **)info)[2];
@@ -1468,8 +1462,12 @@ static void advance(struct esplus *e)
         MP_INFO(e, "prepared (state %s)\n", state_name(state_of(e->h)));
         e->preparing = false;
         e->prepared = true;
+        e->prepared_at = mp_time_ns();
     }
     bool play = e->play || !e->configured[ESPLUS_AUDIO];
+    if (e->prepared && play && !e->started && esplus_pictures() &&
+        mp_time_ns() - e->prepared_at < MP_TIME_MS_TO_NS(esplus_test_start_ms))
+        return; // asked again within a few ms
     if (e->prepared && play && !e->started) {
         int rc = fn.start(e->h);
         if (bad(rc)) {
@@ -1479,7 +1477,8 @@ static void advance(struct esplus *e)
         }
         e->started = true;
         tizen_dlog_tap_install(e->log);
-        MP_INFO(e, "start -> %d (state %s)\n", rc, state_name(state_of(e->h)));
+        MP_INFO(e, "start -> %d (state %s), %.0f ms after it was ready\n", rc,
+                state_name(state_of(e->h)), (mp_time_ns() - e->prepared_at) / 1e6);
         if (e->paused)
             MP_INFO(e, "pause -> %d\n", fn.pause(e->h));
     }
