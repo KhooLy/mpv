@@ -1188,7 +1188,6 @@ static bool ensure_open(struct esplus *e)
         MP_ERR(e, "no window to show video on\n");
         return false;
     }
-    find_sink(e);
     e->h = fn.create();
     MP_INFO(e, "create -> %p\n", e->h);
     if (!e->h) {
@@ -1196,6 +1195,8 @@ static bool ensure_open(struct esplus *e)
         return false;
     }
     atomic_store(&live, e->h);
+    // Not before: the player is what starts GStreamer.
+    find_sink(e);
     if (legacy) {
         fn.set_error_cb(e->h, legacy_error, NULL);
         fn.set_buffer_status_cb(e->h, legacy_buffer, NULL);
