@@ -314,6 +314,36 @@ static double calculate_framestep_pts(MPContext *mpctx, double current_time,
     return current_time + pts;
 }
 
+static bool is_loaded(struct demux_reader_state *s, double pts)
+{
+    for (int n = 0; n < s->num_seek_ranges; n++) {
+        if (pts >= s->seek_ranges[n].start && pts < s->seek_ranges[n].end - 0.5)
+            return true;
+    }
+    return false;
+}
+
+// A small step whose keyframe would have to be fetched again (1 to 2 s) lands on one
+// that is loaded and closer, as long as that is still a step of at least 3 s.
+static double loaded_keyframe(struct MPContext *mpctx, double from, double target,
+                              double keyframe)
+{
+    if (fabs(target - from) > 15)
+        return keyframe;
+    struct demux_reader_state s;
+    demux_get_reader_state(mpctx->demuxer, &s);
+    double pts = keyframe, before, after;
+    while (!is_loaded(&s, pts)) {
+        if (!demux_mkv_keyframes(mpctx->demuxer->filename,
+                                 target < from ? pts : pts - 0.001, &before, &after))
+            return keyframe;
+        pts = target < from ? after : before;
+        if (pts == MP_NOPTS_VALUE || (target < from ? pts > from - 3 : pts < from + 3))
+            return keyframe;
+    }
+    return pts;
+}
+
 static void mp_seek(MPContext *mpctx, struct seek_params seek)
 {
     struct MPOpts *opts = mpctx->opts;
@@ -371,8 +401,11 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
             to = after;
         if (seek_pts < current_time && to > current_time - 1)
             to = before;
-        MP_INFO(mpctx, "jump from %.3f to %.3f: lands on the keyframe at %.3f\n",
-                current_time, seek_pts, to);
+        double loaded = loaded_keyframe(mpctx, current_time, seek_pts, to);
+        MP_INFO(mpctx, "jump from %.3f to %.3f: lands on the keyframe at %.3f%s\n",
+                current_time, seek_pts, loaded,
+                loaded != to ? ", the nearest one is not loaded" : "");
+        to = loaded;
         seek_pts = to + 0.001;
     }
 
