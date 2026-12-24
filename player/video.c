@@ -651,6 +651,40 @@ static bool check_for_forced_eof(struct MPContext *mpctx)
  * called arbitrarily often before the actual display.
  * This adjusts the time of the next video frame */
 #if HAVE_TIZEN_ESPLUS
+// After a start or a jump the TV's sound clock stands still for a moment after the first
+// picture is out. Timed by it, the next pictures were 100 to 130 ms off, and the smoothing
+// below took that back over a second: the picture crawled and stumbled. So the second
+// picture waits until the clock runs and is timed by it alone.
+static struct {
+    bool wait, snap;
+    double since, at, tv;
+} start_clock;
+
+static bool sound_clock_runs(struct MPContext *mpctx)
+{
+    double now = mp_time_sec(), tv = esplus_session_time();
+    if (!start_clock.since)
+        start_clock.since = now;
+    double waited = now - start_clock.since, step = now - start_clock.at;
+    if (mpctx->paused || mpctx->audio_status != STATUS_PLAYING || waited > 1.0) {
+        start_clock.wait = false;
+        return true;
+    }
+    if (start_clock.at && step < 0.004)
+        return false;
+    bool runs = tv != MP_NOPTS_VALUE && fabs(tv - mpctx->video_pts) < 1.0 &&
+                start_clock.at && start_clock.tv != MP_NOPTS_VALUE &&
+                fabs(tv - start_clock.tv - step) < 0.003;
+    start_clock.at = now;
+    start_clock.tv = tv;
+    if (!runs)
+        return false;
+    start_clock.wait = false;
+    start_clock.snap = true;
+    MP_INFO(mpctx, "sound clock runs %.0f ms after the first picture\n", waited * 1e3);
+    return true;
+}
+
 // Test: the clocks behind the first pictures after a start, in ms against the time gone
 // by: the TV's, what the sound output makes of it, and what the picture was timed with.
 static struct {
@@ -699,8 +733,11 @@ static void update_avsync_before_frame(struct MPContext *mpctx)
     // at its time like any later one.
     bool first_frame = mpctx->video_pts == MP_NOPTS_VALUE;
 #if HAVE_TIZEN_ESPLUS
-    if (first_frame)
+    if (first_frame) {
         clocks.num = 0;
+        memset(&start_clock, 0, sizeof(start_clock));
+        start_clock.wait = esplus_sound_only() && !esplus_test_old_clock;
+    }
 #endif
     if (first_frame && mpctx->audio_status == STATUS_PLAYING) {
         double apts = written_audio_pts(mpctx);
@@ -717,6 +754,7 @@ static void update_avsync_before_frame(struct MPContext *mpctx)
         double buffered_audio = ao_get_delay(mpctx->ao);
 #if HAVE_TIZEN_ESPLUS
         clocks.raw = buffered_audio;
+        first_frame |= start_clock.snap;
 #endif
 
         double predicted = mpctx->delay / mpctx->video_speed +
@@ -1435,6 +1473,12 @@ void write_video(struct MPContext *mpctx)
         mp_mutex_unlock(&vo->params_mutex);
     }
 
+#if HAVE_TIZEN_ESPLUS
+    if (start_clock.wait && mpctx->video_pts != MP_NOPTS_VALUE && !sound_clock_runs(mpctx)) {
+        mp_set_timeout(mpctx, 0.005);
+        return;
+    }
+#endif
     mpctx->time_frame -= get_relative_time(mpctx);
     update_avsync_before_frame(mpctx);
 
@@ -1477,6 +1521,7 @@ void write_video(struct MPContext *mpctx)
     }
     trace_picture(mpctx, pts);
 #if HAVE_TIZEN_ESPLUS
+    start_clock.snap = false;
     trace_clocks(mpctx, time_frame);
 #endif
 

@@ -999,6 +999,7 @@ static struct {
 int esplus_test_drop_late; // test: 1 leaves the player's own rule
 int esplus_test_all_workers; // test: 1 starts all the subtitle threads at once
 int esplus_test_start_ms; // test: another START_DELAY_MS
+int esplus_test_old_clock; // test: 1 times the first Hi10P pictures as before
 int esplus_test_full_speed; // test: 1 fills the queue at full speed after a jump
 int esplus_test_own_rate; // test: 1 leaves the picture rate in the headers
 int esplus_test_inexact;  // test: 1 leaves the exact part of a Hi10P jump undone

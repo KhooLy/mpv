@@ -3574,7 +3574,8 @@ static void pass_draw_sub_layer(struct gl_video *p, int frame_flags)
     esplus_test_hear = test == 12;
     esplus_test_omx = test == 13 || test == 15;
     esplus_test_own_rate = test == 15;
-    esplus_test_full_speed = test == 9 ? 1 : test == 11 ? 2 : test == 14 ? 3 : test == 16 ? 4 : 0;
+    esplus_test_full_speed = test == 9 ? 1 : test == 11 ? 2 : test == 14 ? 3 : 0;
+    esplus_test_old_clock = test == 16;
     if (test >= 4)
         test = 0;
     int64_t t0 = gpu_test_done(p);
