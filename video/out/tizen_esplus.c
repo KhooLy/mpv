@@ -1070,6 +1070,46 @@ static int on_decoder_buffer(void *pad, void *info, void *ud)
     return 1;
 }
 
+// Test only: what the TV's decoder itself says about buffers it leaves out. GStreamer's
+// own log, only the decoder plugin's part of it, only the lines about that.
+static const char *(*debug_text)(void *message);
+
+static void on_gst_debug(void *category, int level, const char *file, const char *function,
+                         int line, void *object, void *message, void *ud)
+{
+    static atomic_int num;
+    if (!file || !strstr(file, "omx"))
+        return;
+    const char *text = debug_text(message);
+    if (!text || !(strstr(text, "SKIP") || strstr(text, "drop") || strstr(text, "Drop") ||
+                   strstr(text, "iscard") || strstr(text, "skip")))
+        return;
+    int n = atomic_fetch_add(&num, 1);
+    if (trace.log && n < 3000)
+        mp_info(trace.log, "TV decoder says: %s:%d %s\n", function ? function : "?", line, text);
+}
+
+static void hear_decoder(void *gst)
+{
+    static bool done;
+    void (*add)(void *, void *, void *) =
+        (void (*)(void *, void *, void *))dlsym(gst, "gst_debug_add_log_function");
+    void (*level)(const char *, int) =
+        (void (*)(const char *, int))dlsym(gst, "gst_debug_set_threshold_for_name");
+    void (*active)(int) = (void (*)(int))dlsym(gst, "gst_debug_set_active");
+    unsigned (*drop)(void *) = (unsigned (*)(void *))dlsym(gst, "gst_debug_remove_log_function");
+    void *stock = dlsym(gst, "gst_debug_log_default");
+    *(void **)&debug_text = dlsym(gst, "gst_debug_message_get");
+    if (done || !add || !level || !active || !debug_text)
+        return;
+    done = true;
+    if (drop && stock)
+        drop(stock);
+    add((void *)on_gst_debug, NULL, NULL);
+    level("*omx*", 6);
+    active(1);
+}
+
 static void trace_element(void *element, const char *type)
 {
     if (trace.log)
@@ -1135,6 +1175,7 @@ static void find_sink(struct esplus *e)
         !late.weak_set || !late.unref || !late.value_object || !late.type_name ||
         !late.set_lateness || !late.get_lateness || sizeof(void *) != 4)
         return;
+    hear_decoder(gst);
     *(void **)&trace.static_pad = dlsym(gst, "gst_element_get_static_pad");
     *(void **)&trace.add_probe = dlsym(gst, "gst_pad_add_probe");
     weak_init(&late.sink, NULL);
