@@ -508,7 +508,7 @@ void reselect_demux_stream(struct MPContext *mpctx, struct track *track,
     } else if (track->type == STREAM_SUB && track->demuxer == mpctx->demuxer &&
                track->demuxer->opts->hold_subs)
     {
-        if (track->selected && mpctx->playback_initialized)
+        if (track->selected)
             demuxer_reposition_track(track->demuxer, track->stream, pts);
         else
             demuxer_hold_track(track->demuxer, track->stream);

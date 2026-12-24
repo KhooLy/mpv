@@ -350,6 +350,9 @@ struct demux_cached_range {
 #define QUEUE_INDEX_ENTRY(queue, idx) \
     ((queue)->index[((queue)->index0 + (idx)) & QUEUE_INDEX_SIZE_MASK(queue)])
 
+// Packets of held streams are kept at least this long after playback passed them.
+#define HOLD_BACK_SECS 5.0
+
 // Don't index packets whose timestamps that are within the last index entry by
 // this amount of time (it's better to seek them manually).
 #define INDEX_STEP_SIZE 1.0
@@ -419,6 +422,8 @@ struct demux_stream {
     bool eager;             // try to keep at least 1 packet queued
                             // if false, this stream is disabled, or passively
                             // read (like subtitles)
+    bool held;              // selected only to have its packets ready in case the
+                            // user picks it (--demuxer-hold-subs); no reader
     bool still_image;       // stream consists of multiple sparse still images
     bool refreshing;        // finding old position after track switches
     bool eof;               // end of demuxed stream? (true if no more packets)
@@ -2376,7 +2381,7 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
 
     // (keep in mind that even if the reader went out of data, the queue is not
     // necessarily empty due to the backbuffer)
-    if (!ds->reader_head && (!ds->skip_to_keyframe || dp->keyframe)) {
+    if (!ds->reader_head && !ds->held && (!ds->skip_to_keyframe || dp->keyframe)) {
         ds->reader_head = dp;
         ds->skip_to_keyframe = false;
     }
@@ -2647,9 +2652,21 @@ static void prune_old_packets(struct demux_internal *in)
         double earliest_ts = MP_NOPTS_VALUE;
         struct demux_stream *earliest_stream = NULL;
 
+        // Nobody reads the held streams: keep what playback has not reached yet.
+        double play_ts = MP_NOPTS_VALUE;
+        for (int n = 0; n < in->num_streams; n++) {
+            struct demux_stream *ds = in->streams[n]->ds;
+            if (ds->eager)
+                play_ts = MP_PTS_MIN(play_ts, ds->base_ts);
+        }
+
         for (int n = 0; n < range->num_streams; n++) {
             struct demux_queue *queue = range->streams[n];
             struct demux_stream *ds = queue->ds;
+
+            if (ds->held && range == in->current_range && queue->head &&
+                (play_ts == MP_NOPTS_VALUE || queue->head->pts > play_ts - HOLD_BACK_SECS))
+                continue;
 
             if (queue->head && queue->head != ds->reader_head) {
                 struct demux_packet *dp = queue->head;
@@ -4179,9 +4196,10 @@ static void execute_cache_seek(struct demux_internal *in,
         struct demux_stream *ds = in->streams[n]->ds;
         struct demux_queue *queue = range->streams[n];
 
-        struct demux_packet *target = find_seek_target(queue, pts, flags);
+        struct demux_packet *target =
+            ds->held ? NULL : find_seek_target(queue, pts, flags);
         ds->reader_head = target;
-        ds->skip_to_keyframe = !target;
+        ds->skip_to_keyframe = !target && !ds->held;
         if (ds->reader_head)
             ds->base_ts = MP_PTS_OR_DEF(ds->reader_head->pts, ds->reader_head->dts);
 
@@ -4488,6 +4506,7 @@ static bool select_track(struct demux_internal *in,
         return false;
     MP_VERBOSE(in, "%sselect track %d\n", selected ? "" : "de", stream->index);
     ds->selected = selected;
+    ds->held = false;
     update_stream_selection_state(in, ds);
     in->tracks_switched = true;
     if (ds->selected)
@@ -4567,8 +4586,12 @@ void demuxer_hold_track(struct demuxer *demuxer, struct sh_stream *stream)
     struct demux_internal *in = demuxer->in;
     struct demux_stream *ds = stream->ds;
     mp_mutex_lock(&in->lock);
-    if (!ds->selected) {
-        ds->selected = true;
+    if (ds->selected) {
+        // The user picked another one.
+        ds->held = true;
+        ds_clear_reader_state(ds, true);
+    } else {
+        ds->selected = ds->held = true;
         update_stream_selection_state(in, ds);
         in->tracks_switched = true;
         if (in->threading) {
@@ -4592,12 +4615,15 @@ void demuxer_reposition_track(struct demuxer *demuxer, struct sh_stream *stream,
         return;
     }
     ref_pts = ts_to_internal(in, ref_pts);
-    struct demux_packet *target = ref_pts == MP_NOPTS_VALUE
-        ? ds->queue->head
-        : find_seek_target(ds->queue, ref_pts, SEEK_FORWARD);
+    ds->held = false;
+    // Start with the first line that is still visible.
+    struct demux_packet *target = ds->queue->head;
+    while (target && ref_pts != MP_NOPTS_VALUE && target->duration >= 0 &&
+           target->pts + target->duration < ref_pts)
+        target = target->next;
     ds_clear_reader_queue_state(ds);
     ds->reader_head = target;
-    ds->skip_to_keyframe = !target;
+    ds->skip_to_keyframe = false;
     ds->last_ret_pos = -1;
     ds->last_ret_dts = MP_NOPTS_VALUE;
     if (target)
