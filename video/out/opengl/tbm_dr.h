@@ -31,6 +31,9 @@ bool tbm_dr_enabled(void);
 // then holds the real width).
 struct tbm_dr *tbm_dr_alloc(void *ta_parent, struct mp_log *log,
                             int row_texels, int rows);
+// On the decoder's thread, right before it asks for one more buffer: makes the memory for
+// it, as big as the last one. other_size: the last one does not suit.
+void tbm_dr_make_ahead(struct mp_log *log, bool other_size);
 // Makes the CPU's writes visible to the GPU (after decoding finished).
 bool tbm_dr_flush(struct tbm_dr *dr, struct mp_log *log);
 // The same as soon as a picture is decoded, on the decoder's thread; data is anywhere in

@@ -1663,9 +1663,9 @@ static int get_buffer2_direct(AVCodecContext *avctx, AVFrame *pic, int flags)
 
     // (For simplicity, we realloc on any parameter change, instead of trying
     // to be clever.)
-    if (stride_align != p->dr_stride_align || w != p->dr_w || h != p->dr_h ||
-        imgfmt != p->dr_imgfmt)
-    {
+    bool other_size = stride_align != p->dr_stride_align || w != p->dr_w ||
+                      h != p->dr_h || imgfmt != p->dr_imgfmt;
+    if (other_size) {
         mp_image_pool_clear(p->dr_pool);
         p->dr_imgfmt = imgfmt;
         p->dr_w = w;
@@ -1680,6 +1680,9 @@ static int get_buffer2_direct(AVCodecContext *avctx, AVFrame *pic, int flags)
         bool host_cached = p->opts->dr == -1; // auto
         int dr_flags = host_cached ? VO_DR_FLAG_HOST_CACHED : 0;
         MP_DBG(p, "Allocating new%s DR image...\n", host_cached ? " (host-cached)" : "");
+#if HAVE_TIZEN_ESPLUS
+        tbm_dr_make_ahead(vd->log, other_size);
+#endif
         img = vo_get_image(p->vo, imgfmt, w, h, stride_align, dr_flags);
         if (!img) {
             MP_DBG(p, "...failed..\n");

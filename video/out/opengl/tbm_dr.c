@@ -150,6 +150,87 @@ bool tbm_dr_enabled(void)
     return env && strcmp(env, "1") == 0;
 }
 
+// A surface of *row_texels x rows whose rows are not padded, mapped. *row_texels can grow.
+static void *make_surface(struct mp_log *log, int *row_texels, int rows, tbm_info *info)
+{
+    // The texture is row_texels wide, so the bytes after them in a padded
+    // row are out of its reach: if the surface pads its rows, ask again for
+    // a surface as wide as its stride.
+    for (int attempt = 0; ; attempt++) {
+        TRACE("alloc %dx%d\n", *row_texels, rows);
+        void *surface = fn.create(*row_texels, rows, TBM_FORMAT_ARGB8888);
+        TRACE("surface %p\n", surface);
+        if (!surface) {
+            mp_warn(log, "tbm zero-copy: surface %dx%d not created\n", *row_texels, rows);
+            return NULL;
+        }
+        memset(info, 0xA5, sizeof(*info));
+        if (fn.map(surface, 3, info) || !info->planes[0].ptr ||
+            (info->planes[0].stride & 3) ||
+            info->planes[0].stride < (uint32_t)*row_texels * 4 ||
+            info->planes[0].stride / 4 > INT_MAX)
+        {
+            mp_warn(log, "tbm zero-copy: map failed\n");
+            fn.destroy(surface);
+            return NULL;
+        }
+        if (info->planes[0].stride == (uint32_t)*row_texels * 4)
+            return surface;
+        TRACE("stride %u for %d texels\n", info->planes[0].stride, *row_texels);
+        fn.unmap(surface);
+        fn.destroy(surface);
+        if (attempt) {
+            mp_warn(log, "tbm zero-copy: surface rows padded\n");
+            return NULL;
+        }
+        *row_texels = info->planes[0].stride / 4;
+    }
+}
+
+// Making a surface takes 13 to 54 ms on the S95C (6 MB of connected memory, and the system
+// may have to clear it out first). libtbm holds its lock all that time. So the decoder's
+// thread makes it and the drawing thread only takes it.
+static struct {
+    mp_static_mutex lock;
+    int asked_texels, texels, rows; // of the last buffer: as asked for and as it became
+    void *surface;                  // of that size, waiting to be taken
+    tbm_info info;
+} ahead = {.lock = MP_STATIC_MUTEX_INITIALIZER};
+
+static void drop_surface(void *surface)
+{
+    if (surface) {
+        fn.unmap(surface);
+        fn.destroy(surface);
+    }
+}
+
+void tbm_dr_make_ahead(struct mp_log *log, bool other_size)
+{
+    mp_mutex_lock(&ahead.lock);
+    if (other_size)
+        ahead.rows = 0;
+    int texels = ahead.texels, rows = ahead.rows;
+    bool want = rows && !ahead.surface && (atomic_load(&esplus_fix) & ESPLUS_FIX_MAKE);
+    mp_mutex_unlock(&ahead.lock);
+    if (!want)
+        return;
+    tbm_info info;
+    int64_t start = mp_time_ns();
+    void *surface = make_surface(log, &texels, rows, &info);
+    if (!surface)
+        return; // the drawing thread tries it, as before
+    mp_mutex_lock(&ahead.lock);
+    if (!ahead.surface && ahead.rows == rows && ahead.texels == texels) {
+        ahead.surface = surface;
+        ahead.info = info;
+        surface = NULL;
+    }
+    mp_mutex_unlock(&ahead.lock);
+    drop_surface(surface);
+    mp_info(log, "decoder buffer made ahead in %.0f ms\n", (mp_time_ns() - start) / 1e6);
+}
+
 struct tbm_dr *tbm_dr_alloc(void *ta_parent, struct mp_log *log,
                             int row_texels, int rows)
 {
@@ -157,39 +238,27 @@ struct tbm_dr *tbm_dr_alloc(void *ta_parent, struct mp_log *log,
         return NULL;
     if (row_texels <= 0 || rows <= 0)
         return NULL;
-    // The texture is row_texels wide, so the bytes after them in a padded
-    // row are out of its reach: if the surface pads its rows, ask again for
-    // a surface as wide as its stride.
-    void *surface;
     tbm_info info;
-    for (int attempt = 0; ; attempt++) {
-        TRACE("alloc %dx%d\n", row_texels, rows);
-        surface = fn.create(row_texels, rows, TBM_FORMAT_ARGB8888);
-        TRACE("surface %p\n", surface);
-        if (!surface) {
-            mp_warn(log, "tbm zero-copy: surface %dx%d not created\n", row_texels, rows);
+    int asked = row_texels;
+    mp_mutex_lock(&ahead.lock);
+    void *surface = ahead.surface;
+    ahead.surface = NULL;
+    bool fits = surface && ahead.asked_texels == asked && ahead.rows == rows;
+    if (fits) {
+        info = ahead.info;
+        row_texels = ahead.texels;
+    }
+    mp_mutex_unlock(&ahead.lock);
+    if (!fits) {
+        drop_surface(surface);
+        surface = make_surface(log, &row_texels, rows, &info);
+        if (!surface)
             return NULL;
-        }
-        memset(&info, 0xA5, sizeof(info));
-        if (fn.map(surface, 3, &info) || !info.planes[0].ptr ||
-            (info.planes[0].stride & 3) ||
-            info.planes[0].stride < (uint32_t)row_texels * 4 ||
-            info.planes[0].stride / 4 > INT_MAX)
-        {
-            mp_warn(log, "tbm zero-copy: map failed\n");
-            fn.destroy(surface);
-            return NULL;
-        }
-        if (info.planes[0].stride == (uint32_t)row_texels * 4)
-            break;
-        TRACE("stride %u for %d texels\n", info.planes[0].stride, row_texels);
-        fn.unmap(surface);
-        fn.destroy(surface);
-        if (attempt) {
-            mp_warn(log, "tbm zero-copy: surface rows padded\n");
-            return NULL;
-        }
-        row_texels = info.planes[0].stride / 4;
+        mp_mutex_lock(&ahead.lock);
+        ahead.asked_texels = asked;
+        ahead.texels = row_texels;
+        ahead.rows = rows;
+        mp_mutex_unlock(&ahead.lock);
     }
     TRACE("mapped at %p stride %u; the library wrote %d bytes of info (header: %d)\n",
           (void *)info.planes[0].ptr, info.planes[0].stride, info_written(&info),
