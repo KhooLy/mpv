@@ -155,6 +155,8 @@ struct esplus {
     // Until then there is no player (h is NULL), but configured[] stays.
     bool jump_busy;
     double jump_target;     // of the last jump asked for
+    void *jump_same;        // sound alone: the player that is sent there, it stays
+    uint64_t sought_clock;  // its clock then, ms
     int64_t jump_at;
 };
 
@@ -483,6 +485,7 @@ static void teardown(struct esplus *e)
     e->configured[0] = e->configured[1] = false;
 }
 
+static bool sound_seek_late;            // the TV's clock did not wait for the first packet
 static mp_cond jump_wake, jump_done;    // with the session lock
 static bool jump_ready;                 // the thread runs, for the life of the process
 
@@ -1445,6 +1448,40 @@ static bool open_for_jump(struct esplus *e, double target)
     return true;
 }
 
+// The sound alone goes to its new place in the same player, 10 to 90 ms, while mpv
+// decodes the first pictures; it used to follow after them. The clock stands until the
+// first packet comes, and that comes when mpv starts playback, as before. The session
+// lock is held, but not during the call: mpv's core and the UI do not wait for it.
+static void seek_sound(struct esplus *e)
+{
+    double target;
+    int rc;
+    do {
+        target = e->jump_target;
+        uint64_t ms = llrint(MPMAX(0, target) * 1e3);
+        atomic_store(&e->ready[ESPLUS_AUDIO], false);
+        atomic_store(&e->seek_at, mp_time_ns());
+        mp_mutex_unlock(&lock);
+        rc = fn.seek(e->jump_same, ms);
+        mp_mutex_lock(&lock);
+    } while (!bad(rc) && target != e->jump_target);
+    e->h = e->jump_same;
+    e->jump_same = NULL;
+    e->jump_busy = false;
+    e->seek_target = e->sought_to = target;
+    e->seek_deadline = mp_time_ns() + MP_TIME_S_TO_NS(SEEK_TIMEOUT_S);
+    e->sought_clock = 0;
+    fn.get_playing_time(e->h, &e->sought_clock);
+    MP_INFO(e, "sound sent to %.3f -> %d (state %s) in %.0f ms\n", target, rc,
+            state_name(state_of(e->h)), (mp_time_ns() - e->jump_at) / 1e6);
+    if (bad(rc)) {
+        MP_ERR(e, "seek failed (%d)\n", rc);
+        atomic_store(&e->failed, true);
+    }
+    mp_cond_broadcast(&jump_done);
+    wake(e, -1);
+}
+
 // Stopping the old player takes 100 to 330 ms. Done here, it goes on while the data of
 // the jump is loaded, and nobody waits for it: mpv's core used to, and the UI with it.
 static MP_THREAD_VOID jump_thread(void *arg)
@@ -1455,6 +1492,10 @@ static MP_THREAD_VOID jump_thread(void *arg)
         while (!session || !session->jump_busy)
             mp_cond_wait(&jump_wake, &lock);
         struct esplus *e = session;
+        if (e->jump_same) {
+            seek_sound(e);
+            continue;
+        }
         mp_mutex_unlock(&lock);
         stop_player(e);
         mp_mutex_lock(&lock);
@@ -1472,8 +1513,7 @@ static MP_THREAD_VOID jump_thread(void *arg)
     MP_THREAD_RETURN();
 }
 
-// Give the player away to jump_thread(). The session lock is held.
-static bool start_jump(struct esplus *e, double target)
+static bool start_jump_thread(void)
 {
     if (!jump_ready) {
         mp_cond_init(&jump_wake);
@@ -1484,11 +1524,12 @@ static bool start_jump(struct esplus *e, double target)
         mp_thread_detach(thread);
         jump_ready = true;
     }
-    log_teardown(e);
-    // From here on, not only once the thread stops it, the old player's reports are void.
-    atomic_store(&e->stopping, true);
-    clear_player(e);
-    e->video_flushed = false;
+    return true;
+}
+
+// Until jump_thread() is done there is no player. The session lock is held.
+static void hand_over_jump(struct esplus *e, double target)
+{
     e->submitted[0] = e->submitted[1] = 0;
     e->streak[0] = e->streak[1] = 0;
     e->seeks++;
@@ -1496,6 +1537,30 @@ static bool start_jump(struct esplus *e, double target)
     e->jump_at = mp_time_ns();
     e->jump_busy = true;
     mp_cond_signal(&jump_wake);
+}
+
+static bool start_sound_seek(struct esplus *e, double target)
+{
+    if (!start_jump_thread())
+        return false;
+    e->jump_same = e->h;
+    e->h = NULL;
+    e->seek_pending = false;
+    hand_over_jump(e, target);
+    return true;
+}
+
+// Give the player away to jump_thread(). The session lock is held.
+static bool start_jump(struct esplus *e, double target)
+{
+    if (!start_jump_thread())
+        return false;
+    log_teardown(e);
+    // From here on, not only once the thread stops it, the old player's reports are void.
+    atomic_store(&e->stopping, true);
+    clear_player(e);
+    e->video_flushed = false;
+    hand_over_jump(e, target);
     return true;
 }
 
@@ -1773,6 +1838,22 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
         res = ESPLUS_OK;
         goto done;
     }
+    if (type == ESPLUS_AUDIO && !e->submitted[type] && e->sought_to != MP_NOPTS_VALUE) {
+        // The clock must have waited for this packet, else the sound comes too late.
+        uint64_t clock = 0;
+        bool known = !e->paused && !bad(fn.get_playing_time(e->h, &clock));
+        int ran = known ? (int)(clock - e->sought_clock) : 0;
+        MP_INFO(e, "first sound %.0f ms after the jump, the clock moved %d ms since it was "
+                "sent there\n", (mp_time_ns() - e->jump_at) / 1e6, ran);
+        if (ran > 30 && ran < 10000 && fabs(clock / 1e3 - e->sought_to) < 10) {
+            MP_WARN(e, "the clock did not wait for the sound: from now on it is sent there last\n");
+            sound_seek_late = true;
+            e->seek_target = e->sought_to;
+            e->seek_pending = true;
+            e->sought_to = MP_NOPTS_VALUE;
+            goto done;
+        }
+    }
     void *h = e->h;
     unsigned generation = e->generation;
     int count = e->submitted[type]++;
@@ -1843,7 +1924,7 @@ void esplus_flush(struct esplus *e, enum esplus_stream type)
         if (type == ESPLUS_VIDEO)
             e->video_flushed = true;
         e->seek_pending = true;
-        e->seek_target = MP_NOPTS_VALUE;
+        e->seek_target = e->sought_to = MP_NOPTS_VALUE;
         e->seek_deadline = 0;
         e->seek_restarting = false;
     } else if (e->jump_busy && type == ESPLUS_VIDEO) {
@@ -1896,6 +1977,9 @@ void esplus_seek(double target, bool retry)
         }
         if (esplus_pictures() && e->configured[ESPLUS_VIDEO] && e->video_flushed &&
             target != MP_NOPTS_VALUE && !atomic_load(&e->failed) && start_jump(e, target))
+            goto done;
+        if (!e->configured[ESPLUS_VIDEO] && e->started && !legacy && !sound_seek_late &&
+            target != MP_NOPTS_VALUE && !atomic_load(&e->failed) && start_sound_seek(e, target))
             goto done;
         e->seek_target = target;
         e->seek_pending = true;
@@ -1983,6 +2067,8 @@ void esplus_play(struct esplus *e, bool play)
 void esplus_pause(struct esplus *e, bool paused)
 {
     mp_mutex_lock(&lock);
+    if (e->jump_same)
+        wait_for_jump(e);
     if (e->paused != paused && e->started) {
         int rc = paused ? fn.pause(e->h) : fn.resume(e->h);
         MP_INFO(e, "%s -> %d\n", paused ? "pause" : "resume", rc);
