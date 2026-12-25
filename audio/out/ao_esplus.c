@@ -10,6 +10,8 @@
 
 #define BUFFER_SECS 0.5
 #define MAX_QUEUED 4
+#define IEC61937_HEADER 4
+#define PASSTHROUGH_CHANNELS 6
 
 struct priv {
     struct esplus *esplus;
@@ -18,7 +20,27 @@ struct priv {
     double start_pts;
     double end_pts;
     bool playing;
+    enum esplus_audio_codec codec;
+    uint8_t *bitstream;
 };
+
+static int unwrap_burst(struct ao *ao, const uint16_t *burst, int bytes)
+{
+    struct priv *p = ao->priv;
+
+    if (bytes < IEC61937_HEADER * 2 || burst[0] != 0xf872 || burst[1] != 0x4e1f)
+        return 0;
+    int len = p->codec == ESPLUS_AC3 ? burst[3] / 8 : burst[3];
+    if (len <= 0 || len > bytes - IEC61937_HEADER * 2)
+        return 0;
+    MP_TARRAY_GROW(p, p->bitstream, len + 1);
+    for (int n = 0; n < (len + 1) / 2; n++) {
+        uint16_t word = burst[IEC61937_HEADER + n];
+        p->bitstream[n * 2] = word >> 8;
+        p->bitstream[n * 2 + 1] = word & 0xff;
+    }
+    return len;
+}
 
 static void wakeup(void *ctx)
 {
@@ -40,8 +62,14 @@ static void drain_queue(struct ao *ao)
         double len = frame_secs(ao, f);
         uint8_t **data = mp_aframe_get_data_ro(f);
         int bytes = mp_aframe_get_size(f) * ao->sstride;
-        enum esplus_submit r = esplus_submit(p->esplus, ESPLUS_AUDIO, data[0], bytes,
-                                             pts, len, NULL, 0);
+        const void *packet = data[0];
+        if (p->codec == ESPLUS_AC3 || p->codec == ESPLUS_EAC3) {
+            bytes = unwrap_burst(ao, packet, bytes);
+            packet = p->bitstream;
+        }
+        enum esplus_submit r = bytes ?
+            esplus_submit(p->esplus, ESPLUS_AUDIO, packet, bytes, pts, len, NULL, 0) :
+            ESPLUS_ERROR;
         if (r == ESPLUS_AGAIN)
             return;
         if (r == ESPLUS_OK && pts != MP_NOPTS_VALUE) {
@@ -64,13 +92,29 @@ static void clear_queue(struct priv *p)
 static int init(struct ao *ao)
 {
     struct priv *p = ao->priv;
+    int channels = PASSTHROUGH_CHANNELS;
 
-    ao->format = AF_FORMAT_S16;
-    ao->samplerate = 48000;
     struct mp_chmap_sel sel = {0};
-    mp_chmap_sel_add_map(&sel, &(struct mp_chmap)MP_CHMAP_INIT_STEREO);
+    if (af_fmt_is_spdif(ao->format)) {
+        if (ao->format == AF_FORMAT_S_AC3) {
+            p->codec = ESPLUS_AC3;
+        } else if (ao->format == AF_FORMAT_S_EAC3) {
+            p->codec = ESPLUS_EAC3;
+        } else {
+            return -1;
+        }
+        mp_chmap_sel_add_map(&sel, &(struct mp_chmap)MP_CHMAP_INIT_STEREO);
+    } else {
+        bool wide = af_fmt_to_bytes(ao->format) > 2;
+        p->codec = wide ? ESPLUS_PCM_S32 : ESPLUS_PCM_S16;
+        ao->format = wide ? AF_FORMAT_S32 : AF_FORMAT_S16;
+        ao->samplerate = MPCLAMP(ao->samplerate, 44100, 48000);
+        mp_chmap_sel_add_waveext(&sel);
+    }
     if (!ao_chmap_sel_adjust2(ao, &sel, &ao->channels, false))
         return -1;
+    if (!af_fmt_is_spdif(ao->format))
+        channels = ao->channels.num;
     ao->device_buffer = BUFFER_SECS * ao->samplerate;
     p->start_pts = p->end_pts = MP_NOPTS_VALUE;
 
@@ -78,7 +122,8 @@ static int init(struct ao *ao)
     if (!p->esplus)
         return -1;
     esplus_set_wakeup(p->esplus, ESPLUS_AUDIO, wakeup, ao);
-    if (!esplus_audio_open(p->esplus, ao->samplerate, ao->channels.num)) {
+    int rate = af_fmt_is_spdif(ao->format) ? 48000 : ao->samplerate;
+    if (!esplus_audio_open(p->esplus, p->codec, rate, channels)) {
         esplus_set_wakeup(p->esplus, ESPLUS_AUDIO, NULL, NULL);
         esplus_put(p->esplus);
         p->esplus = NULL;
@@ -150,7 +195,8 @@ static void get_state(struct ao *ao, struct mp_pcm_state *state)
     double queued = 0;
     for (int n = 0; n < p->num_queued; n++)
         queued += frame_secs(ao, p->queue[n]);
-    if (p->end_pts != MP_NOPTS_VALUE) {
+    bool starved = !p->num_queued && esplus_audio_starved(p->esplus);
+    if (p->end_pts != MP_NOPTS_VALUE && !starved) {
         double now = esplus_time(p->esplus);
         if (now == MP_NOPTS_VALUE)
             now = p->start_pts;

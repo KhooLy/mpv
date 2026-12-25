@@ -10,6 +10,13 @@ enum esplus_stream {
     ESPLUS_VIDEO = 1,
 };
 
+enum esplus_audio_codec {
+    ESPLUS_PCM_S16,
+    ESPLUS_PCM_S32,
+    ESPLUS_AC3,
+    ESPLUS_EAC3,
+};
+
 enum esplus_submit {
     ESPLUS_OK,
     ESPLUS_AGAIN,
@@ -46,7 +53,8 @@ void esplus_set_roi(struct esplus *e, int x, int y, int w, int h);
 void esplus_expect(enum esplus_stream type, bool expected);
 
 bool esplus_video_open(struct esplus *e, const struct esplus_video_info *info);
-bool esplus_audio_open(struct esplus *e, int rate, int channels);
+bool esplus_audio_open(struct esplus *e, enum esplus_audio_codec codec,
+                       int rate, int channels);
 void esplus_close(struct esplus *e, enum esplus_stream type);
 
 void esplus_set_wakeup(struct esplus *e, enum esplus_stream type,
