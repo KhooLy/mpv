@@ -668,12 +668,22 @@ static bool sound_clock_runs(struct MPContext *mpctx)
         start_clock.since = now;
     double waited = now - start_clock.since, step = now - start_clock.at;
     bool pictures = mpctx->next_frames[0]->imgfmt == IMGFMT_ESPLUS;
+    // A jump lands on a keyframe, and the sound often begins some ms after it: then it is
+    // held back for that gap. That is not "no sound": without the wait the next pictures
+    // were timed by a clock that did not run yet, and stumbled for up to a second.
+    struct ao_chain *ao_c = mpctx->ao_chain;
+    bool soon = !pictures && mpctx->audio_status == STATUS_READY && ao_c &&
+                ao_c->delaying_audio_start && ao_c->delayed_start_gap < 0.15;
     if (mpctx->paused || waited > (pictures ? 2.0 : 1.0) ||
-        (!pictures && mpctx->audio_status != STATUS_PLAYING))
+        (!pictures && mpctx->audio_status != STATUS_PLAYING && !soon))
     {
+        MP_INFO(mpctx, "sound clock not awaited, %.0f ms after the first picture (sound: state %d%s)\n",
+                waited * 1e3, mpctx->audio_status, mpctx->paused ? ", paused" : "");
         start_clock.wait = false;
         return true;
     }
+    if (soon)
+        return false;
     if (!pictures && start_clock.at && step < 0.004)
         return false;
     bool runs = pictures ? esplus_picture_due(mpctx->next_frames[0]->pts) != 0 :
