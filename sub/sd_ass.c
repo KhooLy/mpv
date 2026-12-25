@@ -196,7 +196,7 @@ struct sd_ass_priv {
     bool cfg_valid;
     double req_pts;
     int64_t req_time;
-    struct render_entry still[4]; // of the pictures from before a jump that are still drawn
+    struct render_entry still[8]; // of the pictures from before a jump that are still drawn
     int num_still;
 #ifdef ASS_PLACEMENTS_API
     struct placements places[8]; // of the frames made last
@@ -1894,9 +1894,10 @@ static void still_keep(struct sd *sd)
 #else
     bool wanted = true;
 #endif
-    still_drop(ctx);
-    double shown = MP_NOPTS_VALUE;
-    for (int n = 0; n < ctx->num_queue && wanted && ctx->last_kind == 1; n++) {
+    // After a jump that this one interrupts: its first picture, which can come yet. What
+    // was kept for that jump stays too.
+    double shown = wanted && ctx->prepared ? ctx->req_pts : MP_NOPTS_VALUE;
+    for (int n = 0; n < ctx->num_queue && wanted && !ctx->prepared && ctx->last_kind == 1; n++) {
         if (ctx->queue[n].serial == ctx->last_val)
             shown = ctx->queue[n].pts;
     }
@@ -1946,10 +1947,8 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
         // frames itself.
         ctx->cfg.render_scale = cfg->render_scale;
     }
-    bool old = false;
     for (int n = 0; n < ctx->num_still; n++) {
         struct render_entry *e = &ctx->still[n];
-        old |= fabs(e->pts - pts) < 3 * ctx->step;
         if (fabs(e->pts - pts) >= ctx->step / 2)
             continue;
         res = sub_bitmaps_copy(&ctx->copy_cache, e->bm);
@@ -1961,8 +1960,11 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
         ctx->stat_exact++;
         break;
     }
-    // An old picture must not move the threads away from the new place.
-    if (*hit || (old && ctx->prepared && fabs(ctx->req_pts - pts) >= ctx->step / 2)) {
+    // An old picture must not move the threads away from the new place. The new ones are
+    // drawn soon after they were asked for.
+    bool old = ctx->prepared && now - ctx->req_time < 1000000000LL &&
+               (pts < ctx->req_pts - ctx->step / 2 || pts > ctx->req_pts + 1.0);
+    if (*hit || old) {
         mp_mutex_unlock(&ctx->mu);
         return res;
     }
