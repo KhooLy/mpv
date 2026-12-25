@@ -63,6 +63,8 @@ void mp_decoder_wrapper_set_coverart_flag(struct mp_decoder_wrapper *d, bool c);
 // True if a pts reset was observed (audio only, heuristic).
 bool mp_decoder_wrapper_get_pts_reset(struct mp_decoder_wrapper *d);
 
+bool mp_decoder_wrapper_is_video_plane(struct mp_decoder_wrapper *d);
+
 void mp_decoder_wrapper_set_play_dir(struct mp_decoder_wrapper *d, int dir);
 
 struct mp_decoder_list *video_decoder_list(void);

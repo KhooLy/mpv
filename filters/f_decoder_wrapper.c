@@ -192,6 +192,7 @@ struct priv {
 
     struct mp_codec_params *codec;
     struct mp_decoder *decoder;
+    bool video_plane;
 
     // Demuxer output.
     struct mp_pin *demux;
@@ -502,6 +503,7 @@ static bool reinit_decoder(struct priv *p)
     if (p->decoder)
         talloc_free(p->decoder->f);
     p->decoder = NULL;
+    p->video_plane = false;
 
     reset_decoder(p);
     p->has_broken_packet_pts = -10; // needs 10 packets to reach decision
@@ -587,6 +589,7 @@ static bool reinit_decoder(struct priv *p)
         if (p->decoder) {
             p->codec->decoder = talloc_strdup(p->codec, "esplus");
             p->codec->decoder_desc = talloc_strdup(p->codec, "Tizen hardware video plane");
+            p->video_plane = true;
             MP_VERBOSE(p, "Selected decoder: esplus\n");
             update_cached_values(p);
             return true;
@@ -600,6 +603,7 @@ static bool reinit_decoder(struct priv *p)
         if (p->decoder) {
             p->codec->decoder = talloc_strdup(p->codec, "starfish");
             p->codec->decoder_desc = talloc_strdup(p->codec, "webOS hardware video pipeline");
+            p->video_plane = true;
             MP_VERBOSE(p, "Selected decoder: starfish\n");
             update_cached_values(p);
             return true;
@@ -778,6 +782,12 @@ void mp_decoder_wrapper_set_coverart_flag(struct mp_decoder_wrapper *d, bool c)
     mp_mutex_lock(&p->cache_lock);
     p->attached_picture = c;
     mp_mutex_unlock(&p->cache_lock);
+}
+
+bool mp_decoder_wrapper_is_video_plane(struct mp_decoder_wrapper *d)
+{
+    struct priv *p = d->f->priv;
+    return p->video_plane;
 }
 
 bool mp_decoder_wrapper_get_pts_reset(struct mp_decoder_wrapper *d)
