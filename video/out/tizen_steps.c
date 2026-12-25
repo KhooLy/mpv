@@ -203,108 +203,123 @@ static void read_place(const char *call, char *out, size_t size)
         fclose(f);
 }
 
-// Test: how long our threads that feed the GPU ran and how long they were ready to run but
-// had no core, and how often the GPU reported something done. That tells a TV without a
-// free core from a GPU with nothing to do and from one that is done but nobody was told.
-#define FEEDERS 4
+// Test: what the GPU and the cores did from before the picture was drawn until it was done,
+// in steps of the watching thread (8 ms). Interrupts at the start and then none until the
+// end: the GPU was done and it was reported late. None at all and 0% busy: the work did not
+// get to it. Busy and none: one long job, or a slow clock.
+#define IRQ_LINES 4
+struct gpu_now { long long irq[IRQ_LINES], cpu[4]; int busy; };
 static struct {
-    int tid[FEEDERS];
-    char name[FEEDERS][16];
-    long long ran[FEEDERS], waited[FEEDERS];
-    long long irqs;         // -1: cannot be read
-    int64_t of, at;         // of which picture, and when
-} feed;
+    struct gpu_now last, before; // the step before this one, and the one before the picture
+    int64_t of;                  // which picture
+    char steps[700];
+    size_t len;
+    // For the calm line: all pictures and interrupts in 10 s.
+    struct gpu_now since;
+    int64_t since_at;
+    int pictures;
+    double sum;
+} gpu_log;
 
-static long long gpu_irqs(void)
+static struct gpu_now read_gpu(void)
 {
     static char buf[32768]; // the watching thread only
+    struct gpu_now now = {.irq = {-1, -1, -1, -1}};
     read_file("/proc/interrupts", buf, sizeof(buf));
-    long long sum = -1;
-    for (char *line = buf; line && *line; line = strchr(line, '\n'), line = line ? line + 1 : NULL) {
-        size_t len = strcspn(line, "\n");
-        char one[400];
-        snprintf(one, sizeof(one), "%.*s", (int)MPMIN(len, sizeof(one) - 1), line);
-        if (!strcasestr(one, "mali") && !strcasestr(one, "gpu"))
-            continue;
-        char *at = strchr(one, ':');
-        for (sum = MPMAX(sum, 0); at;) { // one count per core
-            char *end;
-            long long n = strtoll(at + 1, &end, 10);
-            if (end == at + 1 || (*end != ' ' && *end))
-                break;
-            sum += n;
-            at = end - 1 + (*end == ' ');
-            if (!*end)
-                break;
-        }
-    }
-    return sum;
-}
-
-static bool read_sched(int tid, long long *ran, long long *waited)
-{
-    char text[96];
-    read_task(tid, "schedstat", text, sizeof(text));
-    return sscanf(text, "%lld %lld", ran, waited) == 2;
-}
-
-static void find_feeders(void)
-{
-    static const char *const names[FEEDERS] = {"mpv-draw", "mali-cmar", "video-path", "dec/video"};
-    memset(feed.tid, 0, sizeof(feed.tid));
-    DIR *dir = opendir("/proc/self/task");
-    for (struct dirent *d; dir && (d = readdir(dir));) {
-        char name[32];
-        int tid = atoi(d->d_name);
-        if (!tid)
-            continue;
-        read_task(tid, "comm", name, sizeof(name));
-        for (int n = 0; n < FEEDERS; n++) {
-            if (!feed.tid[n] && !strncmp(name, names[n], strlen(names[n]))) {
-                feed.tid[n] = tid;
-                snprintf(feed.name[n], sizeof(feed.name[n]), "%.15s", name);
+    int found = 0;
+    for (char *line = buf; line && *line && found < IRQ_LINES;) {
+        char *end = strchr(line, '\n');
+        if (end)
+            *end = 0;
+        char *at = strchr(line, ':');
+        if (at && (strcasestr(at, "mali") || strcasestr(at, "gpu"))) {
+            long long sum = 0;
+            for (at++;;) { // one count per core, then names
+                char *next;
+                long long n = strtoll(at, &next, 10);
+                if (next == at || (*next && *next != ' '))
+                    break;
+                sum += n;
+                at = next;
             }
+            now.irq[found++] = sum;
         }
+        line = end ? end + 1 : NULL;
     }
-    if (dir)
-        closedir(dir);
+    char text[256];
+    read_file("/proc/stat", text, sizeof(text));
+    long long t[8] = {0};
+    if (sscanf(text, "cpu %lld %lld %lld %lld %lld %lld %lld %lld", &t[0], &t[1], &t[2], &t[3],
+               &t[4], &t[5], &t[6], &t[7]) == 8)
+    {
+        long hz = MPMAX(sysconf(_SC_CLK_TCK), 1);
+        now.cpu[0] = (t[0] + t[1]) * 1000 / hz; // programs
+        now.cpu[1] = t[2] * 1000 / hz;          // the kernel for them
+        now.cpu[2] = (t[5] + t[6]) * 1000 / hz; // interrupts
+        now.cpu[3] = (t[3] + t[4]) * 1000 / hz; // nothing
+    }
+    char load[32];
+    read_file("/sys/class/misc/mali0/device/dvfs_usage", load, sizeof(load));
+    now.busy = atoi(load);
+    return now;
 }
 
-static void feed_start(int64_t picture)
+static void add_irqs(char *out, size_t size, const struct gpu_now *a, const struct gpu_now *b)
 {
-    feed.of = picture;
-    feed.at = mp_time_ns();
-    for (int n = 0; n < FEEDERS; n++) {
-        if (feed.tid[n] && !read_sched(feed.tid[n], &feed.ran[n], &feed.waited[n]))
-            feed.tid[n] = 0;
-    }
-    feed.irqs = gpu_irqs();
+    size_t len = strlen(out);
+    for (int n = 0; n < IRQ_LINES && a->irq[n] >= 0 && len < size; n++)
+        len += snprintf(out + len, size - len, "%s%lld", n ? "+" : "", b->irq[n] - a->irq[n]);
+    if (a->irq[0] < 0 && len < size)
+        snprintf(out + len, size - len, "?");
 }
 
-static void feed_text(int64_t picture, char *out, size_t size)
+// Every step. picture: that the GPU has not done yet, or 0.
+static void watch_gpu_step(int64_t picture)
 {
-    out[0] = 0;
-    if (feed.of != picture)
+    struct gpu_now now = read_gpu();
+    if (picture && gpu_log.of != picture) {
+        gpu_log.of = picture;
+        gpu_log.before = gpu_log.last;
+        gpu_log.len = 0;
+        gpu_log.steps[0] = 0;
+    }
+    if (picture && gpu_log.len < sizeof(gpu_log.steps) - 60) {
+        char irqs[60] = "";
+        add_irqs(irqs, sizeof(irqs), &gpu_log.last, &now);
+        gpu_log.len += snprintf(gpu_log.steps + gpu_log.len, sizeof(gpu_log.steps) - gpu_log.len,
+                                " %s/%d", irqs, now.busy);
+    }
+    gpu_log.last = now;
+}
+
+static void picture_done(int64_t picture, int64_t took)
+{
+    int64_t now = mp_time_ns();
+    struct gpu_now *last = &gpu_log.last;
+    if (took > MP_TIME_MS_TO_NS(50) && gpu_log.of == picture) {
+        char irqs[60] = "";
+        add_irqs(irqs, sizeof(irqs), &gpu_log.before, last);
+        long long c[4];
+        for (int n = 0; n < 4; n++)
+            c[n] = last->cpu[n] - gpu_log.before.cpu[n];
+        fprintf(stderr, "stall: that picture: %s interrupts in all | per step, interrupts/busy "
+                "percent:%s | cores, ms: programs %lld, kernel %lld, interrupts %lld, idle %lld\n",
+                irqs, gpu_log.steps, c[0], c[1], c[2], c[3]);
+    }
+    gpu_log.pictures++;
+    gpu_log.sum += took / 1e6;
+    if (now - gpu_log.since_at < MP_TIME_S_TO_NS(10))
         return;
-    int len = snprintf(out, size, " | in the last %.0f ms:", (mp_time_ns() - feed.at) / 1e6);
-    bool any = false;
-    for (int n = 0; n < FEEDERS && len < size; n++) {
-        long long ran, waited;
-        if (!feed.tid[n] || !read_sched(feed.tid[n], &ran, &waited))
-            continue;
-        any = true;
-        len += snprintf(out + len, size - len, " %s ran %.1f, no core for %.1f;", feed.name[n],
-                        (ran - feed.ran[n]) / 1e6, (waited - feed.waited[n]) / 1e6);
+    if (gpu_log.since_at) {
+        char irqs[60] = "";
+        add_irqs(irqs, sizeof(irqs), &gpu_log.since, last);
+        fprintf(stderr, "stall: GPU 10s: %d pictures, done after %.0f ms on average, "
+                "%s interrupts\n", gpu_log.pictures, gpu_log.sum / gpu_log.pictures, irqs);
     }
-    if (!any && len < size)
-        len += snprintf(out + len, size - len, " times per thread cannot be read;");
-    long long irqs = gpu_irqs();
-    if (len < size) {
-        if (irqs < 0 || feed.irqs < 0)
-            snprintf(out + len, size - len, " GPU interrupts cannot be read");
-        else
-            snprintf(out + len, size - len, " GPU interrupts %lld", irqs - feed.irqs);
-    }
+    gpu_log.since = *last;
+    gpu_log.since_at = now;
+    gpu_log.pictures = 0;
+    gpu_log.sum = 0;
 }
 
 // If a thread waits for a lock (futex, 0x80): who has it. The C library keeps the owner's
@@ -382,12 +397,10 @@ static void note_threads(int64_t since, const char *step, const long long vm[NUM
     char load[32];
     read_file("/sys/class/misc/mali0/device/dvfs_usage", load, sizeof(load));
     load[strcspn(load, "\n")] = 0;
-    char fed[400];
-    feed_text(since, fed, sizeof(fed));
     // Not through mpv's log, which can go away while this thread runs.
-    fprintf(stderr, "stall: %.0f ms so far in \"%s\" | GPU busy %s%%%s |%s | in the last second: %lld waits for "
+    fprintf(stderr, "stall: %.0f ms so far in \"%s\" | GPU busy %s%% |%s | in the last second: %lld waits for "
             "free memory, %lld pages looked at for it, %lld from swap, %lld to swap, "
-            "%lld read from disk\n", (mp_time_ns() - since) / 1e6, step ? step : "", load, fed, line,
+            "%lld read from disk\n", (mp_time_ns() - since) / 1e6, step ? step : "", load, line,
             now[STALLS] - vm[STALLS], now[SCANNED] - vm[SCANNED],
             now[SWAP_IN] - vm[SWAP_IN], now[SWAP_OUT] - vm[SWAP_OUT],
             now[MAJOR] - vm[MAJOR]);
@@ -416,8 +429,7 @@ static MP_THREAD_VOID watch_thread(void *arg)
         if (fence) {
             int64_t drawn = atomic_load(&gpu.since);
             bool done = gpu.wait(gpu.display, fence, 0, 0) != 0x30F5; // timeout
-            if (!done && feed.of != drawn)
-                feed_start(drawn);
+            watch_gpu_step(drawn);
             if (!done && now - drawn > MP_TIME_MS_TO_NS(40) &&
                 now - gpu_told_at > MP_TIME_MS_TO_NS(40))
             {
@@ -426,20 +438,19 @@ static MP_THREAD_VOID watch_thread(void *arg)
                              atomic_load(&watch_tid));
             }
             if (done || now - drawn > MP_TIME_S_TO_NS(2)) {
-                if (now - drawn > MP_TIME_MS_TO_NS(50)) {
-                    char fed[400];
-                    feed_text(drawn, fed, sizeof(fed));
-                    fprintf(stderr, "stall: the GPU was done %.0f ms after the picture was drawn%s%s\n",
-                            (now - drawn) / 1e6, done ? "" : ", or not at all", fed);
-                }
+                if (now - drawn > MP_TIME_MS_TO_NS(50))
+                    fprintf(stderr, "stall: the GPU was done %.0f ms after the picture was drawn%s\n",
+                            (now - drawn) / 1e6, done ? "" : ", or not at all");
+                picture_done(drawn, now - drawn);
                 gpu.destroy(gpu.display, fence);
                 atomic_store(&gpu.fence, NULL);
             }
+        } else {
+            watch_gpu_step(0);
         }
         if (!since || now - since < SLOW_NS) {
             if (!vm_at || now - vm_at > MP_TIME_S_TO_NS(1)) {
                 read_vm(vm);
-                find_feeders();
                 vm_at = now;
             }
             continue;
