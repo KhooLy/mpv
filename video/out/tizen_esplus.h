@@ -22,6 +22,10 @@ struct esplus_video_info {
     int fps_num, fps_den;
     const uint8_t *codec_data;
     int codec_data_len;
+    float prim[8];
+    float min_luma, max_luma;
+    int max_cll, max_fall;
+    bool full_range;
 };
 
 struct esplus_sink {
@@ -50,7 +54,9 @@ void esplus_set_wakeup(struct esplus *e, enum esplus_stream type,
 
 enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
                                  const void *data, int len, double pts,
-                                 double duration);
+                                 double duration, const void *hdr10p,
+                                 int hdr10p_len);
+bool esplus_audio_starved(struct esplus *e);
 void esplus_submit_eos(struct esplus *e, enum esplus_stream type);
 
 void esplus_flush(struct esplus *e, enum esplus_stream type);

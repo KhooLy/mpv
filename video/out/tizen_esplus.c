@@ -27,12 +27,24 @@ enum {
 };
 
 typedef struct {
+    uint32_t matrix, bits;
+    uint32_t chroma_sub_horz, chroma_sub_vert;
+    uint32_t cb_sub_horz, cb_sub_vert;
+    uint32_t siting_horz, siting_vert;
+    uint32_t range, transfer, primaries;
+    uint32_t max_cll, max_fall;
+    double prim[8];
+    double max_luma, min_luma;
+    uint32_t hdr10plus;
+} es_color;
+
+typedef struct {
     uint32_t type;
     const char *buffer;
     uint32_t buffer_size;
     uint64_t pts;
     uint64_t duration;
-    void *matroska_color;
+    es_color *matroska_color;
     uint32_t hdr10p_size;
     void *hdr10p;
 } es_packet;
@@ -123,6 +135,8 @@ struct esplus {
     mp_cond submit_idle;
     int submitting;
     unsigned generation;
+    es_color color;
+    bool color_sent;
     mp_mutex cb_lock;
     mp_mutex roi_lock;
     void (*wakeup[2])(void *ctx);
@@ -608,6 +622,23 @@ static bool set_video(struct esplus *e, const struct esplus_video_info *info)
         .framerate_num = info->fps_num > 0 ? info->fps_num : 30,
         .framerate_den = info->fps_den > 0 ? info->fps_den : 1,
     };
+    e->color = (es_color){
+        .matrix = 9,
+        .bits = 10,
+        .chroma_sub_horz = 1,
+        .chroma_sub_vert = 1,
+        .range = info->full_range ? 2 : 1,
+        .transfer = 16,
+        .primaries = 9,
+        .max_cll = info->max_cll,
+        .max_fall = info->max_fall,
+        .max_luma = info->max_luma,
+        .min_luma = info->min_luma,
+        .hdr10plus = 1,
+    };
+    for (int n = 0; n < 8; n++)
+        e->color.prim[n] = info->prim[n];
+    e->color_sent = false;
     int rc = fn.set_video_stream_info(e->h, &vi);
     if (bad(rc)) {
         MP_ERR(e, "set_video_stream_info failed (%d; mime %d %dx%d)\n",
@@ -785,7 +816,8 @@ void esplus_poll(struct esplus *e)
 
 enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
                                  const void *data, int len, double pts,
-                                 double duration)
+                                 double duration, const void *hdr10p,
+                                 int hdr10p_len)
 {
     enum esplus_submit res = ESPLUS_ERROR;
     mp_mutex_lock(&lock);
@@ -804,6 +836,7 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
         atomic_store(&e->ready[1], false);
         e->submitted[0] = e->submitted[1] = 0;
         e->streak[0] = e->streak[1] = 0;
+        e->color_sent = false;
         int64_t now = mp_time_ns();
         atomic_store(&e->seek_at, now);
         e->seek_deadline = now + MP_TIME_S_TO_NS(SEEK_TIMEOUT_S);
@@ -836,6 +869,13 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
         .pts = pts > 0 ? llrint(pts * unit) : 0,
         .duration = duration > 0 ? llrint(duration * unit) : 0,
     };
+    es_color color = e->color;
+    if (hdr10p_len > 0) {
+        pkt.hdr10p = (void *)hdr10p;
+        pkt.hdr10p_size = hdr10p_len;
+        if (!e->color_sent)
+            pkt.matroska_color = &color;
+    }
     int64_t t0 = mp_time_ns();
     int r = fn.submit_packet(h, &pkt);
     int64_t took = mp_time_ns() - t0;
@@ -851,6 +891,10 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
                 type ? "video" : "audio", len, pts, r, took / 1e6, count);
     e->last_res[type] = r;
     if (r == SUBMIT_SUCCESS) {
+        if (pkt.matroska_color) {
+            e->color_sent = true;
+            MP_INFO(e, "HDR10+ metadata passed to the decoder\n");
+        }
         e->streak[type] = 0;
         res = ESPLUS_OK;
     } else {

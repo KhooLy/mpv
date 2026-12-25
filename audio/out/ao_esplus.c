@@ -41,7 +41,7 @@ static void drain_queue(struct ao *ao)
         uint8_t **data = mp_aframe_get_data_ro(f);
         int bytes = mp_aframe_get_size(f) * ao->sstride;
         enum esplus_submit r = esplus_submit(p->esplus, ESPLUS_AUDIO, data[0], bytes,
-                                             pts, len);
+                                             pts, len, NULL, 0);
         if (r == ESPLUS_AGAIN)
             return;
         if (r == ESPLUS_OK && pts != MP_NOPTS_VALUE) {
