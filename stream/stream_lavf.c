@@ -279,6 +279,9 @@ void mp_setup_av_network_options(AVDictionary **dict, const char *target_fmt,
     // The old connection of a jump goes on sending until the new one answers, and takes
     // the line from it.
     av_dict_set(dict, "close_first", "1", 0);
+    // Each connection read the whole list of trusted certificates and checked the server's.
+    av_dict_set(dict, "keep_ca", "1", 0);
+    av_dict_set(dict, "reuse_session", "1", 0);
     // The end of the TLS handshake and the request are small packets of their own. Without
     // this the request waited for the server to confirm the one before.
     av_dict_set(dict, "tcp_nodelay", "1", 0);

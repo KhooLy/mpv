@@ -1,0 +1,292 @@
+--- a/libavformat/tls_mbedtls.c	2026-12-24 12:56:36.057628100 -0800
++++ b/libavformat/tls_mbedtls.c	2026-12-24 12:56:36.078313700 -0800
+@@ -46,6 +46,8 @@
+ #include "libavutil/random_seed.h"
+ #include "libavutil/cpu.h"
+ #include "libavutil/thread.h"
++#include "libavutil/time.h"
++#include <sys/stat.h>
+ #if (ARCH_ARM || ARCH_AARCH64) && HAVE_GETAUXVAL
+ #include <sys/auxv.h>
+ #endif
+@@ -301,9 +303,35 @@
+     }
+ }
+ 
++/* What one connection leaves for the next, with keep_ca and reuse_session. */
++static AVMutex keep_lock = AV_MUTEX_INITIALIZER;
++
++/* The parsed list of trusted certificates. Reading it takes longer than the rest of
++ * the handshake where the processor is slow. Verifying writes to it, so only one
++ * connection has it at a time; another one reads the file as before. */
++static struct {
++    mbedtls_x509_crt *crt;
++    char *path;
++    int64_t size, mtime;
++} kept_ca;
++
++/* Sessions to resume: no certificates to check, and with TLS 1.2 one round trip less. */
++#define KEPT_SESSIONS 4
++static struct {
++    char *key;
++    mbedtls_ssl_session session;
++    int64_t used;
++} kept_sessions[KEPT_SESSIONS];
++
+ typedef struct TLSContext {
+     TLSShared tls_shared;
+     char *connection_info;
++    int keep_ca, reuse_session;
++    int offered;               /* a session, to resume it */
++    int full_handshake;        /* the server sent its certificate */
++    mbedtls_x509_crt *ca;      /* the list this handshake uses: ca_cert or the kept one */
++    int64_t ca_size, ca_mtime;
++    char *session_key;
+     mbedtls_ssl_context ssl_context;
+     mbedtls_ssl_config ssl_config;
+     mbedtls_entropy_context entropy_context;
+@@ -381,11 +409,133 @@
+ 
+ #define OFFSET(x) offsetof(TLSContext, x)
+ 
++static void free_ca(mbedtls_x509_crt **crt)
++{
++    if (*crt)
++        mbedtls_x509_crt_free(*crt);
++    av_freep(crt);
++}
++
++static int load_ca(TLSContext *c, const char *path)
++{
++    struct stat st;
++    int ret;
++
++    if (!c->keep_ca || stat(path, &st) < 0) {
++        c->ca = &c->ca_cert;
++        return mbedtls_x509_crt_parse_file(&c->ca_cert, path);
++    }
++    c->ca_size  = st.st_size;
++    c->ca_mtime = st.st_mtime;
++
++    ff_mutex_lock(&keep_lock);
++    if (kept_ca.crt && !strcmp(kept_ca.path, path) &&
++        kept_ca.size == c->ca_size && kept_ca.mtime == c->ca_mtime)
++        FFSWAP(mbedtls_x509_crt *, c->ca, kept_ca.crt);
++    ff_mutex_unlock(&keep_lock);
++    if (c->ca)
++        return 0;
++
++    c->ca = av_mallocz(sizeof(*c->ca));
++    if (!c->ca)
++        return MBEDTLS_ERR_X509_ALLOC_FAILED;
++    mbedtls_x509_crt_init(c->ca);
++    ret = mbedtls_x509_crt_parse_file(c->ca, path);
++    if (ret)
++        free_ca(&c->ca);
++    return ret;
++}
++
++/* The handshake is over: nothing reads the list any more. */
++static void give_ca_back(TLSContext *c, const char *path)
++{
++    char *copy;
++
++    if (!c->ca || c->ca == &c->ca_cert)
++        return;
++    mbedtls_ssl_conf_ca_chain(&c->ssl_config, NULL, NULL);
++    copy = av_strdup(path);
++    if (copy) {
++        ff_mutex_lock(&keep_lock);
++        FFSWAP(mbedtls_x509_crt *, c->ca, kept_ca.crt);
++        FFSWAP(char *, copy, kept_ca.path);
++        kept_ca.size  = c->ca_size;
++        kept_ca.mtime = c->ca_mtime;
++        ff_mutex_unlock(&keep_lock);
++    }
++    av_free(copy);
++    free_ca(&c->ca);
++}
++
++static void keep_session(URLContext *h)
++{
++    TLSContext *c = h->priv_data;
++    mbedtls_ssl_session session;
++    int at = 0;
++
++    if (!c->session_key || mbedtls_ssl_get_verify_result(&c->ssl_context) &&
++        c->tls_shared.verify)
++        return;
++    mbedtls_ssl_session_init(&session);
++    if (mbedtls_ssl_get_session(&c->ssl_context, &session)) {
++        mbedtls_ssl_session_free(&session);
++        return;
++    }
++    ff_mutex_lock(&keep_lock);
++    for (int n = 0; n < KEPT_SESSIONS; n++) {
++        if (kept_sessions[n].key && !strcmp(kept_sessions[n].key, c->session_key)) {
++            at = n;
++            break;
++        }
++        if (kept_sessions[n].used < kept_sessions[at].used)
++            at = n;
++    }
++    if (!kept_sessions[at].key || strcmp(kept_sessions[at].key, c->session_key)) {
++        av_free(kept_sessions[at].key);
++        kept_sessions[at].key = av_strdup(c->session_key);
++    }
++    mbedtls_ssl_session_free(&kept_sessions[at].session);
++    kept_sessions[at].session = session;    /* now owns what it points to */
++    kept_sessions[at].used = av_gettime_relative();
++    ff_mutex_unlock(&keep_lock);
++}
++
++static void resume_session(URLContext *h)
++{
++    TLSContext *c = h->priv_data;
++
++    ff_mutex_lock(&keep_lock);
++    for (int n = 0; n < KEPT_SESSIONS; n++) {
++        if (kept_sessions[n].key && !strcmp(kept_sessions[n].key, c->session_key)) {
++            c->offered = !mbedtls_ssl_set_session(&c->ssl_context, &kept_sessions[n].session);
++            break;
++        }
++    }
++    ff_mutex_unlock(&keep_lock);
++}
++
++/* The handshake with it failed: do not try it again. */
++static void forget_session(TLSContext *c)
++{
++    ff_mutex_lock(&keep_lock);
++    for (int n = 0; c->session_key && n < KEPT_SESSIONS; n++) {
++        if (kept_sessions[n].key && !strcmp(kept_sessions[n].key, c->session_key)) {
++            av_freep(&kept_sessions[n].key);
++            mbedtls_ssl_session_free(&kept_sessions[n].session);
++            kept_sessions[n].used = 0;
++        }
++    }
++    ff_mutex_unlock(&keep_lock);
++}
++
+ static int tls_close(URLContext *h)
+ {
+     TLSContext *tls_ctx = h->priv_data;
+     TLSShared *shr = &tls_ctx->tls_shared;
+ 
++    if (tls_ctx->ca && tls_ctx->ca != &tls_ctx->ca_cert)
++        free_ca(&tls_ctx->ca);
++    av_freep(&tls_ctx->session_key);
+     mbedtls_ssl_close_notify(&tls_ctx->ssl_context);
+     mbedtls_pk_free(&tls_ctx->priv_key);
+     mbedtls_x509_crt_free(&tls_ctx->ca_cert);
+@@ -534,7 +684,14 @@
+     uc->flags &= ~AVIO_FLAG_NONBLOCK;
+ 
+     while (1) {
+-        ret = mbedtls_ssl_handshake(&tls_ctx->ssl_context);
++        /* What mbedtls_ssl_handshake() does. With a session that the server accepts, no
++         * certificate comes, neither with TLS 1.2 nor with 1.3. */
++        ret = 0;
++        while (!ret && !mbedtls_ssl_is_handshake_over(&tls_ctx->ssl_context)) {
++            ret = mbedtls_ssl_handshake_step(&tls_ctx->ssl_context);
++            if (tls_ctx->ssl_context.MBEDTLS_PRIVATE(state) == MBEDTLS_SSL_SERVER_CERTIFICATE)
++                tls_ctx->full_handshake = 1;
++        }
+ 
+         if (!ret)
+             break;
+@@ -575,8 +732,10 @@
+               "in software, this processor has no AES instructions";
+ 
+     av_freep(&c->connection_info);
+-    c->connection_info = av_asprintf("%s, %s, %s", mbedtls_ssl_get_version(&c->ssl_context),
+-                                     suite ? suite : "?", how);
++    c->connection_info = av_asprintf("%s, %s, %s%s", mbedtls_ssl_get_version(&c->ssl_context),
++                                     suite ? suite : "?", how,
++                                     !c->offered ? "" : c->full_handshake ?
++                                     ", last session refused" : ", last session resumed");
+     av_log(h, AV_LOG_VERBOSE, "%s\n", c->connection_info ? c->connection_info : "");
+ }
+ 
+@@ -625,7 +784,7 @@
+ 
+     // load trusted CA
+     if (shr->ca_file) {
+-        if ((ret = mbedtls_x509_crt_parse_file(&tls_ctx->ca_cert, shr->ca_file)) != 0) {
++        if ((ret = load_ca(tls_ctx, shr->ca_file)) != 0) {
+             av_log(h, AV_LOG_ERROR, "mbedtls_x509_crt_parse_file for CA cert returned %d\n", ret);
+             goto fail;
+         }
+@@ -723,7 +882,12 @@
+     mbedtls_ssl_conf_authmode(&tls_ctx->ssl_config,
+                               shr->verify ? MBEDTLS_SSL_VERIFY_OPTIONAL : MBEDTLS_SSL_VERIFY_NONE);
+     mbedtls_ssl_conf_rng(&tls_ctx->ssl_config, mbedtls_ctr_drbg_random, &tls_ctx->ctr_drbg_context);
+-    mbedtls_ssl_conf_ca_chain(&tls_ctx->ssl_config, &tls_ctx->ca_cert, NULL);
++    mbedtls_ssl_conf_ca_chain(&tls_ctx->ssl_config, tls_ctx->ca ? tls_ctx->ca : &tls_ctx->ca_cert, NULL);
++#if defined(MBEDTLS_SSL_PROTO_TLS1_3) && defined(MBEDTLS_SSL_SESSION_TICKETS) && MBEDTLS_VERSION_NUMBER >= 0x03060100
++    if (tls_ctx->reuse_session)
++        mbedtls_ssl_conf_tls13_enable_signal_new_session_tickets(&tls_ctx->ssl_config,
++            MBEDTLS_SSL_TLS1_3_SIGNAL_NEW_SESSION_TICKETS_ENABLED);
++#endif
+ 
+     // set own certificate and private key
+     if ((ret = mbedtls_ssl_conf_own_cert(&tls_ctx->ssl_config, &tls_ctx->own_cert, &tls_ctx->priv_key)) != 0) {
+@@ -767,10 +931,21 @@
+         if (shr->mtu)
+             mbedtls_ssl_set_mtu(&tls_ctx->ssl_context, shr->mtu);
+     }
++    if (tls_ctx->reuse_session && !shr->is_dtls && !shr->listen && !shr->external_sock &&
++        !shr->cert_file && !shr->cert_buf) {
++        /* only for the same server, checked in the same way */
++        tls_ctx->session_key = av_asprintf("%s|%s|%d|%s", uri, shr->host, shr->verify,
++                                           shr->ca_file ? shr->ca_file : "");
++        if (tls_ctx->session_key)
++            resume_session(h);
++    }
++
+     if (!shr->external_sock) {
+         ret = tls_handshake(h);
+-        if (ret < 0)
++        if (ret < 0) {
++            forget_session(tls_ctx);
+             goto fail;
++        }
+     }
+ 
+     if (shr->verify) {
+@@ -786,6 +961,10 @@
+     }
+     if (!shr->external_sock)
+         describe_connection(h);
++    if (!shr->external_sock && shr->ca_file)
++        give_ca_back(tls_ctx, shr->ca_file);
++    if (mbedtls_ssl_get_version_number(&tls_ctx->ssl_context) == MBEDTLS_SSL_VERSION_TLS1_2)
++        keep_session(h);
+ 
+     return 0;
+ 
+@@ -833,7 +1012,14 @@
+ 
+     uc->flags &= ~AVIO_FLAG_NONBLOCK;
+     uc->flags |= h->flags & AVIO_FLAG_NONBLOCK;
+-    if ((ret = mbedtls_ssl_read(&tls_ctx->ssl_context, buf, size)) > 0) {
++    ret = mbedtls_ssl_read(&tls_ctx->ssl_context, buf, size);
++#ifdef MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET
++    while (ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
++        keep_session(h);
++        ret = mbedtls_ssl_read(&tls_ctx->ssl_context, buf, size);
++    }
++#endif
++    if (ret > 0) {
+         // return read length
+         return ret;
+     }
+@@ -873,6 +1059,8 @@
+ static const AVOption options[] = {
+     TLS_COMMON_OPTIONS(TLSContext, tls_shared), \
+     {"connection_info", "TLS version, cipher and what does the work", OFFSET(connection_info), AV_OPT_TYPE_STRING, .flags = AV_OPT_FLAG_DECODING_PARAM | AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY }, \
++    {"keep_ca", "keep the list of trusted certificates for the next connection", OFFSET(keep_ca), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, .flags = TLS_OPTFL }, \
++    {"reuse_session", "resume the last session with the same server", OFFSET(reuse_session), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, .flags = TLS_OPTFL }, \
+     {"key_password", "Password for the private key file", OFFSET(priv_key_pw),  AV_OPT_TYPE_STRING, .flags = TLS_OPTFL }, \
+     { NULL }
+ };
