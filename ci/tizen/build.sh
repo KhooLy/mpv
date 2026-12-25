@@ -102,8 +102,8 @@ if [ ! -f "$work/ffmpeg/.done" ]; then
             --enable-static --disable-shared --enable-pic --enable-neon \
             --disable-programs --disable-doc --disable-autodetect --disable-devices \
             --enable-version3 --enable-network --enable-mbedtls --enable-libxml2 \
-            --disable-encoders --enable-encoder=mjpeg,png \
-            --disable-muxers --enable-muxer=image2,mjpeg \
+            --disable-encoders --enable-encoder=mjpeg,png,ac3 \
+            --disable-muxers --enable-muxer=image2,mjpeg,spdif \
             --enable-swresample --enable-swscale --enable-avfilter &&
         make -j"$jobs" install)
     touch "$work/ffmpeg/.done"
