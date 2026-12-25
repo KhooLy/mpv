@@ -101,6 +101,8 @@ extern int esplus_test;
 
 // The TV plays only the sound; mpv decodes the video (Hi10P).
 bool esplus_sound_only(void);
+// The player's clock will start at this time of the video, whenever its sound begins.
+bool esplus_clock_starts_at(double pts);
 int64_t esplus_picture_due(double pts);  // mp_time_ns, 0: not known
 double esplus_time(struct esplus *e);
 double esplus_session_time(void);        // of the running player

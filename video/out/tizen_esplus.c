@@ -131,6 +131,7 @@ struct esplus {
     atomic_bool stopping;   // teardown: what the old player reports is void
     bool video_flushed;     // the video starts over at a keyframe
     double restart_at;      // mpv should jump here, or MP_NOPTS_VALUE
+    double sought_to;       // where the sound alone was sent to, or MP_NOPTS_VALUE
     double skip_to;         // the target of the jump the player was made for, or 0
     _Atomic(int64_t) seek_at;
     int64_t report_at;
@@ -400,7 +401,7 @@ struct esplus *esplus_get(struct mp_log *log)
     if (load(log)) {
         if (!session) {
             session = talloc_zero(NULL, struct esplus);
-            session->restart_at = MP_NOPTS_VALUE;
+            session->restart_at = session->sought_to = MP_NOPTS_VALUE;
             session->log = mp_log_new(session, log, "esplus");
             session->seek_target = MP_NOPTS_VALUE;
             mp_mutex_init(&session->submit_lock);
@@ -462,6 +463,7 @@ static void clear_player(struct esplus *e)
     atomic_store(&e->seek_at, 0);
     e->audio_kept = false;
     e->skip_to = 0;
+    e->sought_to = MP_NOPTS_VALUE;
     clear_reports(e);
     memset(e->applied_roi, 0, sizeof(e->applied_roi));
 }
@@ -1997,6 +1999,26 @@ bool esplus_video_active(struct esplus *e)
     bool active = e->configured[ESPLUS_VIDEO];
     mp_mutex_unlock(&lock);
     return active;
+}
+
+bool esplus_clock_starts_at(double pts)
+{
+    double at = MP_NOPTS_VALUE;
+    mp_mutex_lock(&lock);
+    struct esplus *e = session;
+    if (e && e->configured[ESPLUS_AUDIO] && !e->submitted[ESPLUS_AUDIO]) {
+        if (e->jump_busy)
+            at = e->jump_target;
+        else if (e->configured[ESPLUS_VIDEO] && !e->started && e->skip_to > 0)
+            at = e->skip_to;
+        else if (!e->configured[ESPLUS_VIDEO])
+            at = e->sought_to;
+    }
+    if (e && !e->jump_busy && e->seek_pending)
+        at = e->seek_target;
+    mp_mutex_unlock(&lock);
+    // The first picture is at the target or up to one picture after it.
+    return at != MP_NOPTS_VALUE && pts > at - 0.01 && pts < at + 0.05;
 }
 
 bool esplus_sound_only(void)
