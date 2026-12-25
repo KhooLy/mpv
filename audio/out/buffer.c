@@ -56,6 +56,7 @@ struct buffer_state {
     struct mp_filter *input;    // connected to queue
     struct mp_aframe *pending;  // last, not fully consumed output
     int written_size;           // write_frames AOs: longest frame written
+    int written_before;         // the same before the last reset
 
     bool streaming;             // AO streaming active
     bool playing;               // logically playing audio from buffer
@@ -293,6 +294,21 @@ int ao_control(struct ao *ao, enum aocontrol cmd, void *arg)
     return r;
 }
 
+// How much later than its sound a picture is due by ao_get_delay(), because the packet
+// written last is counted twice (see there). 0 for most outputs.
+double ao_get_ahead(struct ao *ao)
+{
+    struct buffer_state *p = ao->buffer_state;
+    if (!ao->driver->write_frames)
+        return 0;
+    mp_mutex_lock(&p->lock);
+    int held = MPMAX(p->written_size, p->written_before);
+    if (ao->cap_written)
+        held = MPMIN(held, (int)(ao->samplerate * 1024LL / 48000));
+    mp_mutex_unlock(&p->lock);
+    return held / (double)ao->samplerate;
+}
+
 double ao_get_delay(struct ao *ao)
 {
     struct buffer_state *p = ao->buffer_state;
@@ -361,6 +377,8 @@ void ao_reset(struct ao *ao)
     p->recover_pause = false;
     p->hw_paused = false;
     p->end_time_ns = 0;
+    if (p->written_size)
+        p->written_before = p->written_size;
     p->written_size = 0;
 
     mp_mutex_unlock(&p->lock);

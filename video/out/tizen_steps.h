@@ -23,6 +23,7 @@ struct mp_log;
 #define ESPLUS_FIX_ORDER 512 // the subtitle threads also make frames whose lines depend on earlier ones
 #define ESPLUS_FIX_AHEAD 1024 // the decoder's thread hands its pictures to the GPU, not the drawing one
 #define ESPLUS_FIX_MAKE  2048 // the decoder's thread makes its buffers, not the drawing one
+#define ESPLUS_FIX_OVERLAP 4096 // after a jump the sound starts while the last pictures of the lead are decoded
 #define ESPLUS_FIX_DEFAULT (ESPLUS_FIX_IMPORTS | ESPLUS_FIX_STORE | ESPLUS_FIX_DIRECT | \
                             ESPLUS_FIX_PACE | ESPLUS_FIX_JUMP_SUBS | \
                             ESPLUS_FIX_QUEUE | ESPLUS_FIX_ORDER | ESPLUS_FIX_AHEAD | \

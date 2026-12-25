@@ -29,6 +29,7 @@
 #endif
 #if HAVE_TIZEN_ESPLUS
 #include "video/out/tizen_esplus.h"
+#include "video/out/tizen_steps.h"
 #endif
 #include "core.h"
 #include "mpv_talloc.h"
@@ -1450,18 +1451,30 @@ static void handle_playback_restart(struct MPContext *mpctx)
     {
         const char *env = getenv("MPV_RESTART_LEAD");
         int lead = env ? atoi(env) : 0;
+        double due = 0; // from the start of the sound to the second picture
 #if HAVE_TIZEN_ESPLUS
-        if (esplus_sound_only())
+        if (esplus_sound_only()) {
             lead = MPMAX(lead, ESPLUS_JUMP_LEAD);
+            if ((atomic_load(&esplus_fix) & ESPLUS_FIX_OVERLAP) && mpctx->ao &&
+                mpctx->vo_chain->filter->container_fps > 0)
+                due = ao_get_ahead(mpctx->ao) + 1 / mpctx->vo_chain->filter->container_fps;
+        }
 #endif
         struct mp_decoder_wrapper *dec = mpctx->vo_chain->track->dec;
         int queued = lead > 0 ? mp_decoder_wrapper_get_queued_frames(dec) : -1;
         if (queued >= 0) {
             double now = mp_time_sec();
-            if (mpctx->restart_lead_since < 0)
+            if (mpctx->restart_lead_since < 0) {
                 mpctx->restart_lead_since = now;
+                mpctx->restart_lead_first = queued;
+            }
             double waited = now - mpctx->restart_lead_since;
-            if (queued < lead && waited < 1.0 &&
+            // The pictures only move once the second one is due. The rest of the lead can
+            // be decoded until then, if it comes in half of that time at the speed so far.
+            int more = queued - mpctx->restart_lead_first;
+            double rest = more >= 2 && waited > 0.015 ? (lead - queued) * waited / more : 1e9;
+            bool overlap = queued >= lead / 2 && rest < due / 2;
+            if (queued < lead && !overlap && waited < 1.0 &&
                 !mp_decoder_wrapper_queue_full(dec))
             {
                 mp_set_timeout(mpctx, 0.005);
@@ -1469,6 +1482,10 @@ static void handle_playback_restart(struct MPContext *mpctx)
             }
             MP_INFO(mpctx, "restart lead: %d decoded frames after %.0f ms\n",
                     queued, waited * 1000);
+            if (queued < lead && overlap)
+                MP_INFO(mpctx, "the sound starts already: the rest takes %.0f ms, the second "
+                        "picture is due in %.0f\n", rest * 1e3, due * 1e3);
+            mpctx->restart_lead_check = 3;
             mpctx->restart_lead_since = -1;
         }
     }

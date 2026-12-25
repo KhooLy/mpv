@@ -1545,6 +1545,10 @@ void write_video(struct MPContext *mpctx)
     trace_picture(mpctx, pts);
 #if HAVE_TIZEN_ESPLUS
     start_clock.snap = false;
+    if (mpctx->restart_lead_check > 0 && mpctx->video_pts != MP_NOPTS_VALUE &&
+        !--mpctx->restart_lead_check && mpctx->vo_chain->track && mpctx->vo_chain->track->dec)
+        MP_INFO(mpctx, "%d decoded frames left when the fourth picture went out\n",
+                mp_decoder_wrapper_get_queued_frames(mpctx->vo_chain->track->dec));
 #endif
 
     // In encoding mode, wait for the ao to finish initializing.
