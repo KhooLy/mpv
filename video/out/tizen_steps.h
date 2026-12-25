@@ -3,6 +3,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "config.h"
 
@@ -30,6 +31,8 @@ struct mp_log;
 //
 // esplus_memory_for(): an amount of memory that suits a TV with 1.7 GB, for this one: less if
 // it has less, never more. esplus_memory_low(): under a sixteenth of the TV's is free.
+// esplus_memory_spare(): how many bytes more than an eighth of the TV's memory are free,
+// negative if fewer. Both read a file of the system: not under a lock.
 #if HAVE_TIZEN_ESPLUS
 extern _Atomic int esplus_fix;
 // Test: ms that a decoder on the CPU rests once it has enough pictures after a jump, and
@@ -37,11 +40,13 @@ extern _Atomic int esplus_fix;
 extern _Atomic int esplus_rest;
 size_t esplus_memory_for(size_t bytes);
 bool esplus_memory_low(void);
+int64_t esplus_memory_spare(void);
 void esplus_steps_begin(struct mp_log *log, const char *what);
 void esplus_step(const char *name);
 void esplus_steps_end(void);
 #else
 static inline size_t esplus_memory_for(size_t bytes) { return bytes; }
+static inline int64_t esplus_memory_spare(void) { return INT64_C(1) << 40; }
 static inline void esplus_steps_begin(struct mp_log *log, const char *what) {}
 static inline void esplus_step(const char *name) {}
 static inline void esplus_steps_end(void) {}

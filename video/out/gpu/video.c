@@ -4563,6 +4563,20 @@ done:
                 p->yuv.subs ? 100 * p->yuv.area / p->yuv.subs : 0, p->yuv.redrawn,
                 p->yuv.kept, p->yuv.prepared,
                 p->yuv.prepared ? p->yuv.head_start / 1e6 / p->yuv.prepared : 0);
+#if HAVE_TIZEN_ESPLUS
+        size_t bytes = 0;
+        int num = 0, held = 0;
+        for (int n = 0; n < p->num_dr_buffers; n++) {
+            struct tbm_dr *zc = p->dr_buffers[n].tbm;
+            bytes += zc ? zc->size : 0;
+            num += !!zc;
+            held += zc && p->dr_buffers[n].mpi;
+        }
+        if (num) {
+            MP_INFO(p, "decoder's pictures: %d, %.0f MB, %d of them held for the GPU\n",
+                    num, bytes / 1048576.0, held);
+        }
+#endif
         memset(&p->yuv, 0, sizeof(p->yuv));
         p->yuv.since = now;
     }

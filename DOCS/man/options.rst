@@ -4540,6 +4540,11 @@ Demuxer
 
     See ``--list-options`` for defaults and value range.
 
+``--demuxer-spare-back-secs=<seconds>``
+    Keep more than this many seconds of past data only while the system has
+    memory to spare, which is an eighth of all memory (default: 0, always keep
+    what ``--demuxer-max-back-bytes`` allows). Only known on Tizen TVs.
+
 ``--demuxer-donate-buffer=<yes|no>``
     Whether to let the back buffer use part of the forward buffer (default: yes).
     If set to ``yes``, the "donation" behavior described in the option

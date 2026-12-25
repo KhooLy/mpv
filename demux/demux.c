@@ -48,6 +48,7 @@
 #include "timeline.h"
 #include "stheader.h"
 #include "cue.h"
+#include "video/out/tizen_steps.h"
 
 // Demuxer list
 extern const demuxer_desc_t demuxer_desc_mpv;
@@ -97,6 +98,11 @@ static const demuxer_desc_t *const demuxer_list[] = {
 
 #define OPT_BASE_STRUCT struct demux_opts
 
+// demuxer-spare-back-secs: how often to look at the free memory, and how much of what was
+// played goes at once.
+#define SPARE_LOOK_NS MP_TIME_MS_TO_NS(500)
+#define SPARE_STEP (INT64_C(4) << 20)
+
 static bool get_demux_sub_opts(int index, const struct m_sub_options **sub);
 
 const struct m_sub_options demux_conf = {
@@ -112,6 +118,7 @@ const struct m_sub_options demux_conf = {
             M_RANGE(0, M_MAX_MEM_BYTES)},
         {"demuxer-max-back-bytes", OPT_BYTE_SIZE(max_bytes_bw),
             M_RANGE(0, M_MAX_MEM_BYTES)},
+        {"demuxer-spare-back-secs", OPT_DOUBLE(spare_secs_bw), M_RANGE(0, DBL_MAX)},
         {"demuxer-donate-buffer", OPT_BOOL(donate_fw)},
         {"demuxer-hold-subs", OPT_BOOL(hold_subs)},
         {"force-seekable", OPT_BOOL(force_seekable)},
@@ -218,6 +225,12 @@ struct demux_internal {
     bool nav_pump;              // one-shot request to force a single read
     size_t max_bytes;
     size_t max_bytes_bw;
+    double spare_secs_bw;       // more than this behind only while there is memory
+    double back_rate;           // bytes per second of the file, 0: not known yet
+    int64_t back_most;          // bytes to keep behind as the free memory has it
+    int64_t spare, spare_time;  // the last look at the free memory
+    bool spare_new;
+    int64_t log_time;
     bool seekable_cache;
     bool using_network_cache_opts;
     char *record_filename;
@@ -2593,8 +2606,11 @@ static bool read_packet(struct demux_internal *in)
     in->nav_pump = false;
     in->after_seek = false;
     in->after_seek_to_start = false;
+    int64_t now = mp_time_ns();
+    bool look = in->spare_secs_bw > 0 && now - in->spare_time > SPARE_LOOK_NS;
     mp_mutex_unlock(&in->lock);
 
+    int64_t spare = look ? esplus_memory_spare() : 0;
     struct demuxer *demux = in->d_thread;
     struct demux_packet *pkt = NULL;
 
@@ -2604,6 +2620,11 @@ static bool read_packet(struct demux_internal *in)
 
     mp_mutex_lock(&in->lock);
     update_cache(in);
+    if (look) {
+        in->spare = spare;
+        in->spare_time = now;
+        in->spare_new = true;
+    }
 
     if (pkt) {
         mp_assert(pkt->stream >= 0 && pkt->stream < in->num_streams);
@@ -2629,6 +2650,47 @@ static bool read_packet(struct demux_internal *in)
     return true;
 }
 
+// How much to keep behind, at most max_avail. What was played stays loaded as long as the
+// TV has memory to spare. If it has not, the oldest goes, but the last spare_secs_bw
+// seconds stay in any case. By size alone it was 90 s and more of a video with a low
+// bitrate, while the TV pushed out other parts of the program for it.
+static uint64_t back_limit(struct demux_internal *in, uint64_t back, uint64_t max_avail)
+{
+    if (in->spare_secs_bw <= 0)
+        return max_avail;
+
+    if (in->spare_new) {
+        in->spare_new = false;
+        // Little at a time: the lock is held while it is freed.
+        in->back_most = back + MPMAX(in->spare, -SPARE_STEP);
+
+        struct demux_cached_range *range = in->current_range;
+        double secs = 0;
+        if (range->seek_start != MP_NOPTS_VALUE && range->seek_end != MP_NOPTS_VALUE)
+            secs = range->seek_end - range->seek_start;
+        uint64_t bytes = 0;
+        for (int n = 0; n < range->num_streams; n++) {
+            struct demux_queue *queue = range->streams[n];
+            if (queue->head)
+                bytes += queue->tail_cum_pos - queue->head->cum_pos;
+        }
+        if (secs >= 5)
+            in->back_rate = bytes / secs;
+
+        if (in->spare_time - in->log_time > MP_TIME_S_TO_NS(10)) {
+            in->log_time = in->spare_time;
+            MP_INFO(in, "loaded: %.0f MB behind and in other places, %.0f MB ahead | this "
+                    "place %.0f s, %.1f Mbit/s | TV %.0f MB from its eighth\n",
+                    back / 1048576.0, (in->total_bytes - back) / 1048576.0, secs,
+                    in->back_rate * 8 / 1e6, in->spare / 1048576.0);
+        }
+    }
+    if (!in->back_rate || !in->spare_time)
+        return max_avail;
+    uint64_t least = in->back_rate * in->spare_secs_bw;
+    return MPMIN(max_avail, MPMAX(least, (uint64_t)MPMAX(in->back_most, 0)));
+}
+
 static void prune_old_packets(struct demux_internal *in)
 {
     mp_assert(in->current_range == in->ranges[in->num_ranges - 1]);
@@ -2647,6 +2709,7 @@ static void prune_old_packets(struct demux_internal *in)
         // Still leave 1 byte free, so the read_packet logic doesn't get stuck.
         if (max_avail && in->max_bytes > (fw_bytes + 1) && in->d_user->opts->donate_fw)
             max_avail += in->max_bytes - (fw_bytes + 1);
+        max_avail = back_limit(in, in->total_bytes - fw_bytes, max_avail);
         if (in->total_bytes - fw_bytes <= max_avail)
             break;
 
@@ -2824,6 +2887,7 @@ static void update_opts(struct demuxer *demuxer)
     in->hyst_bytes = opts->hyst_bytes;
     in->max_bytes = opts->max_bytes;
     in->max_bytes_bw = opts->max_bytes_bw;
+    in->spare_secs_bw = opts->spare_secs_bw;
 
     int seekable = opts->seekable_cache;
     bool is_streaming = in->d_thread->is_streaming;

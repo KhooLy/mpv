@@ -47,16 +47,29 @@ size_t esplus_memory_for(size_t bytes)
     return bytes / 1700 * MPCLAMP(memory_mb(), 400, 1700);
 }
 
-bool esplus_memory_low(void)
+// In kB, -1 if the system does not say.
+static int memory_free(void)
 {
     char buf[512], *at;
     FILE *f = fopen("/proc/meminfo", "r");
     if (!f)
-        return false;
+        return -1;
     buf[fread(buf, 1, sizeof(buf) - 1, f)] = 0;
     fclose(f);
     at = strstr(buf, "MemAvailable:"); // not in kernels before 3.14
-    return at && atoi(at + 13) / 1024 < memory_mb() / 16;
+    return at ? atoi(at + 13) : -1;
+}
+
+bool esplus_memory_low(void)
+{
+    int kb = memory_free();
+    return kb >= 0 && kb / 1024 < memory_mb() / 16;
+}
+
+int64_t esplus_memory_spare(void)
+{
+    int kb = memory_free();
+    return kb < 0 ? INT64_C(1) << 40 : (kb - memory_mb() * INT64_C(1024) / 8) * 1024;
 }
 
 #define SLOW_NS MP_TIME_MS_TO_NS(25)

@@ -68,6 +68,7 @@ struct demux_opts {
     bool disk_cache;
     int64_t max_bytes;
     int64_t max_bytes_bw;
+    double spare_secs_bw;
     bool donate_fw;
     bool hold_subs;
     double min_secs;
