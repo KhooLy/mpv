@@ -19,9 +19,10 @@ struct mp_log;
 #define ESPLUS_FIX_NICE   64 // test: its threads get what others leave, until the next video
 #define ESPLUS_FIX_JUMP_SUBS 128 // after a jump the subtitle threads start at the target
 #define ESPLUS_FIX_QUEUE 256 // decoded pictures kept ahead: as many as suit the TV's memory
+#define ESPLUS_FIX_ORDER 512 // the subtitle threads also make frames whose lines depend on earlier ones
 #define ESPLUS_FIX_DEFAULT (ESPLUS_FIX_IMPORTS | ESPLUS_FIX_STORE | ESPLUS_FIX_DIRECT | \
                             ESPLUS_FIX_PACE | ESPLUS_FIX_JUMP_SUBS | \
-                            ESPLUS_FIX_QUEUE)
+                            ESPLUS_FIX_QUEUE | ESPLUS_FIX_ORDER)
 
 // What the drawing thread does for one picture, step by step. If all of it takes over
 // 25 ms, one log line names the step that took longest. Steps outside of begin and

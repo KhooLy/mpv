@@ -507,7 +507,7 @@ static OPT_STRING_VALIDATE_FUNC(validate_target_gamut);
 const struct m_sub_options gl_video_conf = {
     .opts = (const m_option_t[]) {
         {"esplus-test", OPT_INT(esplus_test), M_RANGE(0, 240)},
-        {"esplus-fix", OPT_INT(esplus_fix), M_RANGE(0, 511)},
+        {"esplus-fix", OPT_INT(esplus_fix), M_RANGE(0, 1023)},
         {"gpu-dumb-mode", OPT_CHOICE(dumb_mode,
             {"auto", 0}, {"yes", 1}, {"no", -1})},
         {"gamma-factor", OPT_FLOAT(gamma), M_RANGE(0.1, 2.0)},

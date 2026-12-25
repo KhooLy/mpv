@@ -110,6 +110,17 @@ struct async_cfg {
     unsigned nv_events; // the track's events flushed
 };
 
+#ifdef ASS_PLACEMENTS_API
+// Where a frame has its lines that must not overlap, for each renderer of a split.
+struct placements {
+    double pts;
+    unsigned gen;
+    bool valid, dep;
+    int num[2];
+    ASS_Placement *list[2];
+};
+#endif
+
 struct sub_worker {
     struct sd *sd;
     mp_thread thread;
@@ -124,6 +135,11 @@ struct sub_worker {
     struct sub_bitmap_copy_cache *cache;
     struct async_cfg cfg;
     bool cfg_valid;
+    double making;              // the frame it works on, while is_making
+    bool is_making;
+#ifdef ASS_PLACEMENTS_API
+    struct placements places;   // its own copy
+#endif
 };
 
 struct pending_chunk {
@@ -182,6 +198,9 @@ struct sd_ass_priv {
     int64_t req_time;
     struct render_entry still[4]; // of the pictures from before a jump that are still drawn
     int num_still;
+#ifdef ASS_PLACEMENTS_API
+    struct placements places[8]; // of the frames made last
+#endif
     bool prepared;              // req_pts is the first picture after a jump, not drawn yet
     double step;
     double sync_ema;
@@ -1253,6 +1272,10 @@ static void queue_clear(struct sd_ass_priv *ctx)
     while (ctx->num_queue)
         queue_drop(ctx, ctx->num_queue - 1);
     ctx->sched = 0; // nothing is ready: begin at the picture again
+#ifdef ASS_PLACEMENTS_API
+    for (int n = 0; n < MP_ARRAY_SIZE(ctx->places); n++)
+        ctx->places[n].valid = false;
+#endif
     talloc_free(ctx->hold);
     ctx->hold = NULL;
     ctx->hold_valid = false;
@@ -1323,6 +1346,102 @@ static double thread_sec(struct timeval t)
 {
     return t.tv_sec + t.tv_usec / 1e6;
 }
+
+#ifdef ASS_PLACEMENTS_API
+static void copy_places(struct placements *to, const struct placements *from)
+{
+    struct placements old = *to;
+    *to = *from;
+    for (int i = 0; i < 2; i++) {
+        to->list[i] = old.list[i];
+        MP_TARRAY_GROW(NULL, to->list[i], from->num[i]);
+        if (from->num[i])
+            memcpy(to->list[i], from->list[i], from->num[i] * sizeof(ASS_Placement));
+    }
+}
+
+// The frame before this one, as far as it is made. ctx->mu is held.
+static struct placements *places_before(struct sd_ass_priv *ctx, double pts, unsigned gen)
+{
+    struct placements *best = NULL;
+    for (int n = 0; n < MP_ARRAY_SIZE(ctx->places); n++) {
+        struct placements *p = &ctx->places[n];
+        if (p->valid && p->gen == gen && p->pts < pts - ctx->step / 2 &&
+            p->pts > pts - 0.5 && (!best || p->pts > best->pts))
+            best = p;
+    }
+    return best;
+}
+
+// Lines that share the screen are placed in the order in which they came, so such a
+// frame needs to know where the one before had them. Waits until all earlier ones are
+// made, and gives their places to the renderers. Returns false if nobody wants the
+// frame any more; *given: whether there were any.
+static bool take_turn(struct sd_ass_priv *ctx, struct sub_worker *w, double pts,
+                      unsigned gen, unsigned epoch, ASS_Renderer *rb, bool *given)
+{
+    *given = false;
+    mp_mutex_lock(&ctx->mu);
+    while (1) {
+        bool wait = false;
+        for (int n = 0; n < ctx->num_workers; n++) {
+            struct sub_worker *o = &ctx->workers[n];
+            wait |= o != w && o->is_making && o->making < pts - ctx->step / 2;
+        }
+        if (!wait || ctx->epoch != epoch || ctx->paused || ctx->stop)
+            break;
+        mp_cond_wait(&ctx->cv, &ctx->mu);
+    }
+    bool wanted = ctx->epoch == epoch && !ctx->paused && !ctx->stop;
+    struct placements *p = places_before(ctx, pts, gen);
+    if (wanted && p) {
+        copy_places(&w->places, p);
+        *given = p->num[0] || p->num[1];
+    }
+    mp_mutex_unlock(&ctx->mu);
+    if (*given) {
+        ass_set_placements(w->renderer, w->places.list[0], w->places.num[0]);
+        if (rb)
+            ass_set_placements(rb, w->places.list[1], w->places.num[1]);
+    }
+    return wanted;
+}
+
+static void read_places(struct sub_worker *w, double pts, unsigned gen, bool dep,
+                        ASS_Renderer *rb)
+{
+    struct placements *p = &w->places;
+    p->pts = pts;
+    p->gen = gen;
+    p->dep = dep;
+    p->valid = true;
+    for (int i = 0; i < 2; i++) {
+        ASS_Renderer *r = i ? rb : w->renderer;
+        p->num[i] = r ? ass_get_placements(r, NULL, 0) : 0;
+        MP_TARRAY_GROW(NULL, p->list[i], p->num[i]);
+        if (p->num[i])
+            ass_get_placements(r, p->list[i], p->num[i]);
+    }
+}
+
+// ctx->mu is held.
+static void keep_places(struct sd_ass_priv *ctx, struct sub_worker *w)
+{
+    struct placements *to = &ctx->places[0];
+    for (int n = 0; n < MP_ARRAY_SIZE(ctx->places); n++) {
+        struct placements *p = &ctx->places[n];
+        if (!p->valid || p->gen != w->places.gen ||
+            fabs(p->pts - w->places.pts) < ctx->step / 2)
+        {
+            to = p;
+            break;
+        }
+        if (p->pts < to->pts)
+            to = p;
+    }
+    copy_places(to, &w->places);
+}
+#endif
 
 static MP_THREAD_VOID worker_main(void *arg)
 {
@@ -1433,6 +1552,14 @@ static MP_THREAD_VOID worker_main(void *arg)
         unsigned epoch = ctx->epoch;
         bool converted = cfg.converted;
         ctx->busy++;
+        w->making = pts;
+        w->is_making = true;
+#ifdef ASS_PLACEMENTS_API
+        // Then the next one is likely the same: in turn from the start, not made twice.
+        struct placements *prev = places_before(ctx, pts, cfg.gen);
+        bool in_order = prev && prev->dep;
+        w->places.valid = false;
+#endif
         mp_mutex_unlock(&ctx->mu);
 
         if (!yields) {
@@ -1474,11 +1601,33 @@ static MP_THREAD_VOID worker_main(void *arg)
         }
 #endif
         if (!done) {
+#ifdef ASS_PLACEMENTS_API
+            bool ordered = true, given = false;
+#if HAVE_TIZEN_ESPLUS
+            ordered = atomic_load(&esplus_fix) & ESPLUS_FIX_ORDER;
+#endif
+            in_order &= ordered;
+            if (in_order)
+                take_turn(ctx, w, pts, cfg.gen, epoch, rb, &given);
+#endif
             ASS_Image *imgs = ass_render_frame(w->renderer, track, ts, &changed);
             ASS_Image *imgs_b = rb ? ass_render_frame(rb, track, ts, &changed) : NULL;
 #if HAVE_ASS_RENDER_AHEAD
             dep = ass_frame_history_dependent(w->renderer) ||
                   (rb && ass_frame_history_dependent(rb));
+#endif
+#ifdef ASS_PLACEMENTS_API
+            if (ordered) {
+                bool was_dep = dep;
+                if (dep && !in_order &&
+                    take_turn(ctx, w, pts, cfg.gen, epoch, rb, &given) && given)
+                {
+                    imgs = ass_render_frame(w->renderer, track, ts, &changed);
+                    imgs_b = rb ? ass_render_frame(rb, track, ts, &changed) : NULL;
+                }
+                read_places(w, pts, cfg.gen, was_dep, rb);
+                dep = false;
+            }
 #endif
             if (!dep) {
                 struct sub_bitmaps res = {0};
@@ -1499,6 +1648,7 @@ static MP_THREAD_VOID worker_main(void *arg)
 
         mp_mutex_lock(&ctx->mu);
         ctx->busy--;
+        w->is_making = false;
         ctx->stat_user += thread_sec(after.ru_utime) - thread_sec(before.ru_utime);
         ctx->stat_sys += thread_sec(after.ru_stime) - thread_sec(before.ru_stime);
         ctx->stat_faults += after.ru_minflt - before.ru_minflt;
@@ -1506,6 +1656,10 @@ static MP_THREAD_VOID worker_main(void *arg)
         ctx->stat_frames++;
         ctx->stat_lost += mp_sub_packer_take_lost(w->packer);
         if (ctx->epoch == epoch && !ctx->paused) {
+#ifdef ASS_PLACEMENTS_API
+            if (w->places.valid)
+                keep_places(ctx, w);
+#endif
             ctx->async_ema = ctx->async_ema > 0 ? ctx->async_ema * 0.9 + took * 0.1 : took;
             ctx->async_peak = MPMAX(took, ctx->async_peak * 0.9);
             for (int n = ctx->num_queue - 1; n >= 0; n--) {
@@ -1524,6 +1678,10 @@ static MP_THREAD_VOID worker_main(void *arg)
     }
     mp_mutex_unlock(&ctx->mu);
 
+#ifdef ASS_PLACEMENTS_API
+    talloc_free(w->places.list[0]);
+    talloc_free(w->places.list[1]);
+#endif
     talloc_free(w->cache);
     talloc_free(w->packer);
 #ifdef HAVE_NV_ENGINE
@@ -1557,6 +1715,12 @@ static void workers_stop(struct sd *sd)
     apply_pending(sd, LLONG_MAX);
     queue_clear(ctx);
     still_drop(ctx);
+#ifdef ASS_PLACEMENTS_API
+    for (int n = 0; n < MP_ARRAY_SIZE(ctx->places); n++) {
+        TA_FREEP(&ctx->places[n].list[0]);
+        TA_FREEP(&ctx->places[n].list[1]);
+    }
+#endif
     ctx->async_ema = 0;
     ctx->cfg_valid = false;
 }
