@@ -460,7 +460,6 @@ static void clear_player(struct esplus *e)
     e->seek_target = MP_NOPTS_VALUE;
     e->seek_deadline = 0;
     atomic_store(&e->seek_at, 0);
-    e->configured[0] = e->configured[1] = false;
     e->audio_kept = false;
     e->skip_to = 0;
     clear_reports(e);
@@ -479,6 +478,7 @@ static void teardown(struct esplus *e)
     log_teardown(e);
     stop_player(e);
     clear_player(e);
+    e->configured[0] = e->configured[1] = false;
 }
 
 static mp_cond jump_wake, jump_done;    // with the session lock
@@ -1457,6 +1457,7 @@ static MP_THREAD_VOID jump_thread(void *arg)
         stop_player(e);
         mp_mutex_lock(&lock);
         clear_reports(e);   // what the old one still said
+        atomic_store(&e->stopping, false);
         int64_t stopped = mp_time_ns();
         // A jump that came meanwhile only changes the target.
         open_for_jump(e, e->jump_target);
@@ -1482,10 +1483,9 @@ static bool start_jump(struct esplus *e, double target)
         jump_ready = true;
     }
     log_teardown(e);
-    bool video = e->configured[ESPLUS_VIDEO], audio = e->configured[ESPLUS_AUDIO];
+    // From here on, not only once the thread stops it, the old player's reports are void.
+    atomic_store(&e->stopping, true);
     clear_player(e);
-    e->configured[ESPLUS_VIDEO] = video;
-    e->configured[ESPLUS_AUDIO] = audio;
     e->video_flushed = false;
     e->submitted[0] = e->submitted[1] = 0;
     e->streak[0] = e->streak[1] = 0;
@@ -1962,7 +1962,8 @@ bool esplus_check_playback(double *timeout, double *retry_target)
             }
         }
     }
-    bool ok = !e || !atomic_load(&e->failed);
+    // During a jump only a report of the old player can have set it.
+    bool ok = !e || e->jump_busy || !atomic_load(&e->failed);
     mp_mutex_unlock(&lock);
     return ok;
 }
