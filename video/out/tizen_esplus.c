@@ -1854,6 +1854,13 @@ void esplus_seek(double target, bool retry)
 {
     mp_mutex_lock(&lock);
     struct esplus *e = session;
+    // A jump resets the sound first, then the video. A packet that the decoder thread
+    // sent in between looked like a reset of the sound alone, and mpv was asked to go
+    // back to that packet right after the jump. This seek starts both over anyway.
+    if (e && e->restart_at != MP_NOPTS_VALUE) {
+        MP_INFO(e, "not going back to %.3f, a seek came\n", e->restart_at);
+        e->restart_at = MP_NOPTS_VALUE;
+    }
     if (e && e->jump_busy) {
         if (!retry && target != MP_NOPTS_VALUE) {
             MP_INFO(e, "seek request %.3f instead of %.3f, before its player is there\n",
