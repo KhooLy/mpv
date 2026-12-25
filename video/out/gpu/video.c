@@ -3577,8 +3577,13 @@ void gl_video_render_frame(struct gl_video *p, struct vo_frame *frame,
                                                 &p->src_rect, &p->dst_rect,
                                                 frame->frame_id != p->image.id);
 
-        if (frame->current)
+        if (frame->current) {
             p->osd_pts = frame->current->pts;
+            if (p->hwdec_overlay->driver->overlay_pts && p->osd_pts != MP_NOPTS_VALUE) {
+                p->osd_pts = p->hwdec_overlay->driver->overlay_pts(p->hwdec_overlay,
+                                                                  p->osd_pts);
+            }
+        }
 
         // Disable GL rendering
         has_frame = false;

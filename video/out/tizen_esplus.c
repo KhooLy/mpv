@@ -1004,6 +1004,14 @@ bool esplus_started(struct esplus *e)
     return r;
 }
 
+double esplus_rolling_time(struct esplus *e)
+{
+    mp_mutex_lock(&lock);
+    bool paused = e->paused;
+    mp_mutex_unlock(&lock);
+    return paused ? MP_NOPTS_VALUE : esplus_time(e);
+}
+
 double esplus_time(struct esplus *e)
 {
     double t = MP_NOPTS_VALUE;

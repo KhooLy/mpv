@@ -136,6 +136,7 @@ struct ra_hwdec_driver {
     // hw_image==src==dst==NULL is passed to clear the overlay.
     int (*overlay_frame)(struct ra_hwdec *hw, struct mp_image *hw_image,
                          struct mp_rect *src, struct mp_rect *dst, bool newframe);
+    double (*overlay_pts)(struct ra_hwdec *hw, double pts);
 };
 
 extern const struct ra_hwdec_driver *const ra_hwdec_drivers[];

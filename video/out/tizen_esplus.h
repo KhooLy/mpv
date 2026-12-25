@@ -62,3 +62,4 @@ void esplus_pause(struct esplus *e, bool paused);
 void esplus_poll(struct esplus *e);
 bool esplus_started(struct esplus *e);
 double esplus_time(struct esplus *e);
+double esplus_rolling_time(struct esplus *e);
