@@ -178,6 +178,7 @@ typedef struct mkv_index {
     int tnum;
     int64_t timecode, duration;
     uint64_t filepos; // position of the cluster which contains the packet
+    int64_t relpos;   // of the block, after the cluster's header; -1: not known
 } mkv_index_t;
 
 struct block_info {
@@ -1059,6 +1060,7 @@ static void cue_index_add(demuxer_t *demuxer, int track_id, uint64_t filepos,
         .filepos = filepos,
         .timecode = timecode,
         .duration = duration,
+        .relpos = -1,
     };
 
     mkv_d->num_indexes++;
@@ -1175,6 +1177,9 @@ static int demux_mkv_read_cues(demuxer_t *demuxer)
             uint64_t pos = mkv_d->segment_start + trackpos->cue_cluster_position;
             cue_index_add(demuxer, trackpos->cue_track, pos,
                           time, trackpos->cue_duration);
+            if (trackpos->n_cue_relative_position &&
+                trackpos->cue_relative_position < INT32_MAX)
+                mkv_d->indexes[mkv_d->num_indexes - 1].relpos = trackpos->cue_relative_position;
             mkv_d->index_has_durations |= trackpos->n_cue_duration > 0;
             MP_TRACE(demuxer, "|+ found cue point for track %"PRIu64": "
                      "timecode %"PRIu64", filepos: %"PRIu64" "
@@ -3608,6 +3613,137 @@ static bool is_selected_sub(struct mkv_demuxer *mkv_d, int tnum)
     return false;
 }
 
+static int by_position(const void *a, const void *b)
+{
+    const struct mkv_index *x = a, *y = b;
+    uint64_t px = x->filepos + x->relpos, py = y->filepos + y->relpos;
+    return px < py ? -1 : px > py;
+}
+
+// Reads the one block of an index entry, and nothing else.
+static bool read_indexed_line(struct demuxer *demuxer, const struct mkv_index *cur)
+{
+    struct mkv_demuxer *mkv_d = demuxer->priv;
+    stream_t *s = demuxer->stream;
+
+    // The cluster's header is its ID and a size of 1 to 8 bytes. How many is not in the
+    // index, so find the group: a block of this track must be the first thing in it.
+    uint64_t pos = cur->filepos + 4 + 1 + cur->relpos;
+    uint8_t buf[40];
+    if (!stream_seek(s, pos) || stream_read_peek(s, buf, sizeof(buf)) != sizeof(buf))
+        return false;
+    int at = -1;
+    for (int n = 0; n < 8 && at < 0; n++) {
+        const uint8_t *p = buf + n;
+        if (p[0] != MATROSKA_ID_BLOCKGROUP || !p[1])
+            continue;
+        p += 1 + (8 - mp_log2(p[1]));       // the group's size
+        if (p[0] != MATROSKA_ID_BLOCK || !p[1])
+            continue;
+        p += 1 + (8 - mp_log2(p[1]));       // the block's size
+        if (cur->tnum < 0x7F ? p[0] == (0x80 | cur->tnum) :
+            cur->tnum < 0x3FFF && p[0] == (0x40 | cur->tnum >> 8) && p[1] == (cur->tnum & 0xFF))
+            at = n;
+    }
+    if (at < 0 || !stream_seek(s, pos + at) || ebml_read_id(s) != MATROSKA_ID_BLOCKGROUP)
+        return false;
+
+    struct block_info block = {0};
+    uint64_t len = ebml_read_length(s);
+    if (len > 10000000)
+        return false;
+    // The index says when it is and how long: both must be what it has.
+    bool ok = read_block_group(demuxer, stream_tell(s) + len, &block) == 1 &&
+              block.track && block.track->tnum == cur->tnum && block.duration_known &&
+              block.duration == cur->duration * mkv_d->tc_scale;
+    if (ok) {
+        block.timecode = cur->timecode * mkv_d->tc_scale;
+        ok = handle_block(demuxer, &block) == 1;
+    }
+    free_block(&block);
+    return ok;
+}
+
+// The lines on screen at the video's entry point that start before it. Reading the file
+// from the first of them on meant up to 10 s of video, and the jump waited for it. The
+// index knows where each line is: read just these, however long ago they started.
+static bool read_lines_on_screen(struct demuxer *demuxer, const struct mkv_index *index)
+{
+    struct mkv_demuxer *mkv_d = demuxer->priv;
+    const int gap = 100000;
+    int64_t start = mp_time_ns();
+    struct mkv_index *lines = NULL;
+    int num = 0, places = 0;
+    bool ok = true;
+
+    for (size_t i = 0; i < mkv_d->num_indexes; i++) {
+        struct mkv_index *cur = &mkv_d->indexes[i];
+        if (cur->timecode <= index->timecode && cur->filepos < index->filepos &&
+            cur->timecode + cur->duration > index->timecode &&
+            is_selected_sub(mkv_d, cur->tnum))
+        {
+            MP_TARRAY_APPEND(NULL, lines, num, *cur);
+            ok &= cur->relpos >= 0;
+        }
+    }
+    if (!num)
+        return true;
+    if (ok) {
+        qsort(lines, num, sizeof(lines[0]), by_position);
+        for (int n = 0; n < num; n++) {
+            places += !n || lines[n].filepos + lines[n].relpos >
+                            lines[n - 1].filepos + lines[n - 1].relpos + gap;
+        }
+        // On the network each place is a request of its own. Read on from the first line
+        // instead where that is quicker, unless reading on would leave lines out.
+        struct stream_cost cost = {0};
+        double back = index->filepos - lines[0].filepos;
+        double secs = (index->timecode - lines[0].timecode) * mkv_d->tc_scale / 1e9;
+        bool known = stream_control(demuxer->stream, STREAM_CTRL_GET_COST, &cost) == 1;
+        bool worth = known ? places * cost.request < back / cost.speed :
+                     !demuxer->is_network || back > places * 1000000.0;
+        ok = num < NUM_SUB_PREROLL_PACKETS &&
+             (worth || secs > mkv_d->opts->subtitle_preroll_secs_index);
+        MP_INFO(demuxer, "jump: %d lines on screen in %d places, the first %.1f MB and %.1f s "
+                "before the video: %s (a request takes %.0f ms, reading %.1f MB/s)\n", num, places,
+                back / 1e6, secs, ok ? "reading just these" : "reading on from there",
+                cost.request * 1e3, cost.speed / 1e6);
+    }
+    if (!ok) {
+        talloc_free(lines);
+        return false;
+    }
+
+    for (int n = 0, end = 0; ok && n < num; n++) {
+        if (n == end) {
+            for (end = n + 1; end < num; end++) {
+                if (lines[end].filepos + lines[end].relpos >
+                    lines[end - 1].filepos + lines[end - 1].relpos + gap)
+                    break;
+            }
+            int64_t size = lines[end - 1].filepos + lines[end - 1].relpos -
+                           (lines[n].filepos + lines[n].relpos) + 32768;
+            stream_control(demuxer->stream, STREAM_CTRL_SET_REQUEST_SIZE, &size);
+        }
+        ok = read_indexed_line(demuxer, &lines[n]);
+    }
+    stream_control(demuxer->stream, STREAM_CTRL_SET_REQUEST_SIZE, &(int64_t){0});
+
+    if (ok) {
+        MP_INFO(demuxer, "jump: %d lines on screen read from %d places in %.0f ms\n",
+                num, places, (mp_time_ns() - start) / 1e6);
+    } else {
+        MP_WARN(demuxer, "jump: the lines on screen are not where the index says, "
+                "reading the file from there\n");
+        for (int n = 0; n < mkv_d->num_packets; n++)
+            talloc_free(mkv_d->packets[n]);
+        mkv_d->num_packets = 0;
+        mkv_d->subtitle_preroll = NUM_SUB_PREROLL_PACKETS;
+    }
+    talloc_free(lines);
+    return ok;
+}
+
 static struct mkv_index *seek_with_cues(struct demuxer *demuxer, int seek_id,
                                         int64_t target_timecode, int flags)
 {
@@ -3664,7 +3800,9 @@ static struct mkv_index *seek_with_cues(struct demuxer *demuxer, int seek_id,
                     }
                 }
             }
-            if (mkv_d->index_has_durations) {
+            if (mkv_d->index_has_durations && read_lines_on_screen(demuxer, index)) {
+                prev_target = seek_pos;
+            } else if (mkv_d->index_has_durations) {
                 // Find the earliest cluster that is not before prev_target,
                 // but contains subtitle packets overlapping with the cluster
                 // at seek_pos. Only of the tracks that are shown: all video from

@@ -35,6 +35,7 @@
 #endif
 
 #include "misc/bstr.h"
+#include "osdep/timer.h"
 #include "mpv_talloc.h"
 
 #define OPT_BASE_STRUCT struct stream_lavf_opts
@@ -51,13 +52,21 @@ const struct m_sub_options stream_lavf_conf = {
     .size = sizeof(struct stream_lavf_opts),
 };
 
+#define SPARSE_REQUEST_SIZE 262144
+
 static const char *const http_like[] =
     {"http", "https", "mmsh", "mmshttp", "httproxy", NULL};
 
 struct priv {
     AVIOContext *avio;
     int64_t connections;    // how many of them were logged
+    // Speed at the start of each reading, where nothing else holds it back.
+    int64_t bytes, read_ns;
+    double speed;
 };
+
+#define SPEED_MIN_BYTES (256 * 1024)
+#define SPEED_MAX_BYTES (4 * 1024 * 1024)
 
 static int open_f(stream_t *stream);
 static struct mp_tags *read_icy(stream_t *stream);
@@ -66,7 +75,14 @@ static int fill_buffer(stream_t *s, void *buffer, int max_len)
 {
     struct priv *p = s->priv;
     AVIOContext *avio = p->avio;
+    int64_t start = mp_time_ns();
     int r = avio_read_partial(avio, buffer, max_len);
+    if (r > 0 && p->bytes < SPEED_MAX_BYTES) {
+        p->bytes += r;
+        p->read_ns += mp_time_ns() - start;
+        if (p->bytes >= SPEED_MIN_BYTES)
+            p->speed = p->bytes / MPMAX(p->read_ns / 1e9, 1e-6);
+    }
     return (r <= 0) ? -1 : r;
 }
 
@@ -105,6 +121,7 @@ static int seek(stream_t *s, int64_t newpos)
         return 0;
     }
     log_connection(s);
+    p->bytes = p->read_ns = 0;
     return 1;
 }
 
@@ -166,6 +183,23 @@ static int control(stream_t *s, int cmd, void *arg)
                 return 1;
         }
         break;
+    }
+    case STREAM_CTRL_SET_REQUEST_SIZE: {
+        // Once such a piece is read, the same connection can ask for another place.
+        int64_t size = *(int64_t *)arg;
+        if (!size && s->sparse_reads)
+            size = SPARSE_REQUEST_SIZE;
+        if (av_opt_set_int(avio, "request_size", size, AV_OPT_SEARCH_CHILDREN) < 0)
+            break;
+        return 1;
+    }
+    case STREAM_CTRL_GET_COST: {
+        struct stream_cost *cost = arg;
+        int64_t us = 0;
+        if (!p->speed || av_opt_get_int(avio, "reply_time", AV_OPT_SEARCH_CHILDREN, &us) < 0 || !us)
+            break;
+        *cost = (struct stream_cost){.request = us / 1e6, .speed = p->speed};
+        return 1;
     }
     case STREAM_CTRL_GET_METADATA: {
         *(struct mp_tags **)arg = read_icy(s);
@@ -478,7 +512,7 @@ static int open_f(stream_t *stream)
 
     av_dict_set(&dict, "multiple_requests", "1", 0);
     if (stream->sparse_reads)
-        av_dict_set(&dict, "request_size", "262144", 0);
+        av_dict_set_int(&dict, "request_size", SPARSE_REQUEST_SIZE, 0);
 
     mp_setup_av_network_options(&dict, NULL, stream->global, stream->log);
     if (is_local_host(filename)) {
