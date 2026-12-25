@@ -43,6 +43,9 @@
 #include "config.h"
 
 #include "video/fmt-conversion.h"
+#if HAVE_TIZEN_ESPLUS
+#include "video/out/opengl/tbm_dr.h"
+#endif
 
 #include "filters/f_decoder_wrapper.h"
 #include "filters/filter_internal.h"
@@ -1903,6 +1906,11 @@ static int decode_frame(struct mp_filter *vd)
     mpi->pkt_duration = mp_pts_from_av(ctx->pic->duration, &ctx->codec_timebase);
 
     av_frame_unref(ctx->pic);
+
+#if HAVE_TIZEN_ESPLUS
+    if (!ctx->use_hwdec && mpi->planes[0])
+        tbm_dr_hand_over(mpi->planes[0], vd->log);
+#endif
 
     MP_TARRAY_APPEND(ctx, ctx->delay_queue, ctx->num_delay_queue, mpi);
     return ret;

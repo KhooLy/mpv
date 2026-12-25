@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -21,6 +22,7 @@ struct tbm_dr {
     GLuint gl_texture;
     struct ra_tex *planes[4]; // wrappers with each plane's sample size
     void *fence;              // GLsync after the last drawing that read it
+    atomic_bool handed_over;  // tbm_dr_hand_over() did it for the picture in it now
 };
 
 bool tbm_dr_enabled(void);
@@ -31,6 +33,9 @@ struct tbm_dr *tbm_dr_alloc(void *ta_parent, struct mp_log *log,
                             int row_texels, int rows);
 // Makes the CPU's writes visible to the GPU (after decoding finished).
 bool tbm_dr_flush(struct tbm_dr *dr, struct mp_log *log);
+// The same as soon as a picture is decoded, on the decoder's thread; data is anywhere in
+// it. The caller holds a reference to the picture. No-op for other memory.
+void tbm_dr_hand_over(const void *data, struct mp_log *log);
 // Puts a GPU fence after the drawing just issued that read this buffer (GL
 // thread, once the frame is drawn). Replaces the previous one.
 void tbm_dr_fence(struct tbm_dr *dr, struct ra *ra);

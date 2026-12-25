@@ -507,7 +507,7 @@ static OPT_STRING_VALIDATE_FUNC(validate_target_gamut);
 const struct m_sub_options gl_video_conf = {
     .opts = (const m_option_t[]) {
         {"esplus-test", OPT_INT(esplus_test), M_RANGE(0, 240)},
-        {"esplus-fix", OPT_INT(esplus_fix), M_RANGE(0, 1023)},
+        {"esplus-fix", OPT_INT(esplus_fix), M_RANGE(0, 2047)},
         {"esplus-rest", OPT_INT(esplus_rest), M_RANGE(0, 350)},
         {"gpu-dumb-mode", OPT_CHOICE(dumb_mode,
             {"auto", 0}, {"yes", 1}, {"no", -1})},
@@ -4837,7 +4837,10 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
             }
             if (zc->flushed_id != id) {
                 esplus_step("handing the decoder's buffer to the GPU");
-                if (!tbm_dr_flush(zc->tbm, p->log)) {
+                // Switched off in between: a mark may be from an earlier picture.
+                bool ahead = atomic_exchange(&zc->tbm->handed_over, false) &&
+                             (atomic_load(&esplus_fix) & ESPLUS_FIX_AHEAD);
+                if (!ahead && !tbm_dr_flush(zc->tbm, p->log)) {
                     timer_pool_stop(p->upload_timer);
                     goto error;
                 }

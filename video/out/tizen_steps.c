@@ -88,6 +88,8 @@ static struct {
 // For the watching thread: since when, 0: nothing is being drawn.
 static atomic_llong watch_since;
 static atomic_int watch_tid;
+static atomic_llong hand_since;     // the same for esplus_hand_over_watch()
+static atomic_int hand_tid;
 static _Atomic(const char *) watch_step;
 
 // Test: a fence after the picture, watched from outside. Whether the GPU was busy all
@@ -227,11 +229,11 @@ static void read_others(char *out, size_t size)
         closedir(dir);
 }
 
-static void note_threads(int64_t since, const char *step, const long long vm[NUM_VM])
+static void note_threads(int64_t since, const char *step, const long long vm[NUM_VM],
+                         int drawing)
 {
     char line[1800] = "";
     size_t len = 0;
-    int drawing = atomic_load(&watch_tid);
     DIR *dir = opendir("/proc/self/task");
     for (struct dirent *d; dir && (d = readdir(dir));) {
         int tid = atoi(d->d_name);
@@ -290,7 +292,7 @@ static MP_THREAD_VOID watch_thread(void *arg)
 {
     mp_thread_set_name("stall-watch");
     long long vm[NUM_VM] = {0};
-    int64_t vm_at = 0, told = 0, told_at = 0, gpu_told_at = 0;
+    int64_t vm_at = 0, told = 0, told_at = 0, gpu_told_at = 0, hand_told_at = 0;
     for (;;) {
         if (!(atomic_load(&esplus_fix) & ESPLUS_FIX_WATCH)) {
             mp_sleep_ns(MP_TIME_MS_TO_NS(500));
@@ -299,6 +301,12 @@ static MP_THREAD_VOID watch_thread(void *arg)
         }
         mp_sleep_ns(MP_TIME_MS_TO_NS(8));
         int64_t since = atomic_load(&watch_since), now = mp_time_ns();
+        int64_t hand = atomic_load(&hand_since);
+        if (hand && now - hand > SLOW_NS && now - hand_told_at > MP_TIME_MS_TO_NS(40)) {
+            hand_told_at = now;
+            note_threads(hand, "handing a picture over ahead (DRAWING is the decoder here)", vm,
+                         atomic_load(&hand_tid));
+        }
         void *fence = atomic_load(&gpu.fence);
         if (fence) {
             int64_t drawn = atomic_load(&gpu.since);
@@ -307,7 +315,8 @@ static MP_THREAD_VOID watch_thread(void *arg)
                 now - gpu_told_at > MP_TIME_MS_TO_NS(40))
             {
                 gpu_told_at = now;
-                note_threads(drawn, "the GPU after the picture", vm);
+                note_threads(drawn, "the GPU after the picture", vm,
+                             atomic_load(&watch_tid));
             }
             if (done || now - drawn > MP_TIME_S_TO_NS(2)) {
                 if (now - drawn > MP_TIME_MS_TO_NS(50))
@@ -328,9 +337,18 @@ static MP_THREAD_VOID watch_thread(void *arg)
             continue;
         told = since;
         told_at = now;
-        note_threads(since, atomic_load(&watch_step), vm);
+        note_threads(since, atomic_load(&watch_step), vm, atomic_load(&watch_tid));
     }
     MP_THREAD_RETURN();
+}
+
+void esplus_hand_over_watch(bool on)
+{
+    if (!(atomic_load(&esplus_fix) & ESPLUS_FIX_WATCH))
+        on = false;
+    else
+        atomic_store(&hand_tid, (int)syscall(SYS_gettid));
+    atomic_store(&hand_since, on ? mp_time_ns() : 0);
 }
 
 void esplus_steps_begin(struct mp_log *log, const char *what)

@@ -27,9 +27,11 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "common/common.h"
 #include "common/msg.h"
 #include "mpv_talloc.h"
 #include "osdep/threads.h"
+#include "osdep/timer.h"
 #include "video/out/gpu/ra.h"
 #include "ra_gl.h"
 #include "tbm_dr.h"
@@ -124,6 +126,24 @@ static bool load(struct mp_log *log)
     return ok;
 }
 
+// All buffers, to find the one of a picture from the decoder's thread.
+static struct {
+    mp_static_mutex lock;
+    struct tbm_dr *list[128];
+} all = {.lock = MP_STATIC_MUTEX_INITIALIZER};
+
+static void list_buffer(struct tbm_dr *old, struct tbm_dr *new)
+{
+    mp_mutex_lock(&all.lock);
+    for (int n = 0; n < 128; n++) {
+        if (all.list[n] == old) {
+            all.list[n] = new;
+            break;
+        }
+    }
+    mp_mutex_unlock(&all.lock);
+}
+
 bool tbm_dr_enabled(void)
 {
     const char *env = getenv("MPV_TBM_DR");
@@ -180,6 +200,7 @@ struct tbm_dr *tbm_dr_alloc(void *ta_parent, struct mp_log *log,
     dr->size = (size_t)info.planes[0].stride * rows;
     dr->row_texels = info.planes[0].stride / 4;
     dr->rows = rows;
+    list_buffer(NULL, dr);
     return dr;
 }
 
@@ -243,6 +264,60 @@ static void probe_16bit(struct tbm_dr *dr, struct ra *ra, struct mp_log *log)
     }
     if (fd >= 0)
         close(fd);
+}
+
+// Making a picture visible to the GPU goes through locks of libtbm and of the TV's display
+// driver, which others use too. The drawing thread did it in the last moment and once slept
+// 136 ms in it (which lock is not known). The picture is decoded up to a second before that,
+// so a wait here is not seen. unmap cleans the processor's cache and lets the buffer go, map
+// takes it back: the memory stays mapped (libtbm unmaps it only when it frees the buffer),
+// so other decoder threads can go on reading the picture.
+void tbm_dr_hand_over(const void *data, struct mp_log *log)
+{
+    if (!(atomic_load(&esplus_fix) & ESPLUS_FIX_AHEAD) ||
+        !(atomic_load(&esplus_fix) & ESPLUS_FIX_DIRECT))
+        return;
+    struct tbm_dr *dr = NULL;
+    mp_mutex_lock(&all.lock);
+    for (int n = 0; n < 128 && !dr; n++) {
+        struct tbm_dr *b = all.list[n];
+        if (b && (const unsigned char *)data >= b->data &&
+            (const unsigned char *)data < b->data + b->size)
+            dr = b;
+    }
+    mp_mutex_unlock(&all.lock);
+    if (!dr)
+        return;
+    tbm_info info = {0};
+    esplus_hand_over_watch(true);
+    int64_t start = mp_time_ns();
+    fn.unmap(dr->surface);
+    int64_t between = mp_time_ns();
+    bool ok = !fn.map(dr->surface, 3, &info) && info.planes[0].ptr == dr->data;
+    int64_t end = mp_time_ns();
+    esplus_hand_over_watch(false);
+    atomic_store(&dr->handed_over, ok); // if not, the drawing thread tries again
+
+    static struct { int64_t since, sum, worst; int num, slow; } s;
+    mp_mutex_lock(&all.lock);
+    if (!s.since)
+        s.since = start;
+    s.sum += end - start;
+    s.worst = MPMAX(s.worst, end - start);
+    s.num++;
+    if (end - start > MP_TIME_MS_TO_NS(25)) {
+        s.slow++;
+        mp_info(log, "handing a picture over ahead waited %.0f ms: %.0f to clean the cache and "
+                "let go, %.0f to take it back\n", (end - start) / 1e6,
+                (between - start) / 1e6, (end - between) / 1e6);
+    }
+    if (end - s.since > MP_TIME_S_TO_NS(10)) {
+        mp_info(log, "pictures handed to the GPU ahead 10s: %d, %.2f ms each, worst %.1f, "
+                "%d over 25\n", s.num, s.sum / 1e6 / s.num, s.worst / 1e6, s.slow);
+        s.sum = s.worst = s.num = s.slow = 0;
+        s.since = end;
+    }
+    mp_mutex_unlock(&all.lock);
 }
 
 bool tbm_dr_texture(struct tbm_dr *dr, struct ra *ra, struct mp_log *log)
@@ -327,6 +402,7 @@ void tbm_dr_free(struct tbm_dr *dr, struct ra *ra)
 {
     if (!dr)
         return;
+    list_buffer(dr, NULL);
     // Never destroy the surface under a drawing the GPU has not done yet.
     tbm_dr_poll(dr, ra, true);
     for (int n = 0; n < 4; n++)
