@@ -508,6 +508,7 @@ const struct m_sub_options gl_video_conf = {
     .opts = (const m_option_t[]) {
         {"esplus-test", OPT_INT(esplus_test), M_RANGE(0, 240)},
         {"esplus-fix", OPT_INT(esplus_fix), M_RANGE(0, 1023)},
+        {"esplus-rest", OPT_INT(esplus_rest), M_RANGE(0, 350)},
         {"gpu-dumb-mode", OPT_CHOICE(dumb_mode,
             {"auto", 0}, {"yes", 1}, {"no", -1})},
         {"gamma-factor", OPT_FLOAT(gamma), M_RANGE(0.1, 2.0)},
@@ -4487,6 +4488,7 @@ bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
 #if HAVE_TIZEN_ESPLUS
     // Not p->opts: in dumb mode, the usual one here, that has only a few options.
     atomic_store(&esplus_fix, ((struct gl_video_opts *)p->opts_cache->opts)->esplus_fix);
+    atomic_store(&esplus_rest, ((struct gl_video_opts *)p->opts_cache->opts)->esplus_rest);
 #endif
     esplus_steps_begin(p->log, "a picture");
     p->yuv_target = true;

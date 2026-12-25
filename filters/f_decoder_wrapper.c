@@ -269,6 +269,11 @@ struct priv {
     int64_t refill_next;     // see calm_refill()
     int refill_num;
     bool refill_rested;
+    struct {                // of the first 1.4 s from then on, for the log
+        int64_t from, at;
+        double self, tv;
+        char ready[120], cores[120], all[120];
+    } refill_log;
     int64_t framedrop_logged; // last log of mpv's own decoder framedrop
     int dropped_frames; // total frames _probably_ dropped
     int extra_hw_frames; // extra surfaces retained outside the decoder
@@ -388,6 +393,7 @@ static void decf_reset(struct mp_filter *f)
 
     p->refill_next = p->refill_num = 0;
     p->refill_rested = false;
+    p->refill_log.from = 0;
 
     p->coverart_returned = 0;
     p->eof_output = false;
@@ -1204,6 +1210,45 @@ static void lower_decoder(struct priv *p)
 // holds a second or so. Not when it runs empty: then every picture counts.
 static void update_queue_config(struct priv *p);
 
+// Every 0.1 s after enough pictures were ready: how many are, and how many cores this
+// app and the whole TV used since. The GPU's work waits when all are taken.
+static void log_refill(struct priv *p, int64_t now, int queued)
+{
+    if (!p->refill_log.from ||
+        (p->refill_log.self && now - p->refill_log.at < MP_TIME_MS_TO_NS(100)))
+        return;
+    struct rusage u = {0};
+    getrusage(RUSAGE_SELF, &u);
+    double self = u.ru_utime.tv_sec + u.ru_stime.tv_sec +
+                  (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6, tv = 0;
+    FILE *f = fopen("/proc/stat", "r");
+    long long t[8] = {0};
+    if (f && fscanf(f, "cpu %lld %lld %lld %lld %lld %lld %lld %lld", &t[0], &t[1], &t[2],
+                    &t[3], &t[4], &t[5], &t[6], &t[7]) == 8)
+        tv = (t[0] + t[1] + t[2] + t[5] + t[6] + t[7]) / (double)sysconf(_SC_CLK_TCK);
+    if (f)
+        fclose(f);
+    double step = MPMAX(now - p->refill_log.at, 1) / 1e9;
+    size_t a = strlen(p->refill_log.ready), b = strlen(p->refill_log.cores), c = strlen(p->refill_log.all);
+    if (p->refill_log.self) {
+        snprintf(p->refill_log.ready + a, sizeof(p->refill_log.ready) - a, " %.2f:%d",
+                 (now - p->refill_log.from) / 1e9, queued);
+        snprintf(p->refill_log.cores + b, sizeof(p->refill_log.cores) - b, " %.1f",
+                 (self - p->refill_log.self) / step);
+        snprintf(p->refill_log.all + c, sizeof(p->refill_log.all) - c, " %.1f",
+                 (tv - p->refill_log.tv) / step);
+    }
+    p->refill_log.self = self;
+    p->refill_log.tv = tv;
+    p->refill_log.at = now;
+    if (now - p->refill_log.from > MP_TIME_MS_TO_NS(1400)) {
+        MP_INFO(p, "refill after a jump, rest %d ms: pictures ready%s | cores, Fluxa%s | cores, "
+                "TV%s\n", atomic_load(&esplus_rest), p->refill_log.ready, p->refill_log.cores,
+                p->refill_log.all);
+        p->refill_log.from = 0;
+    }
+}
+
 static void calm_refill(struct priv *p)
 {
     double fps = p->fps > 0 ? p->fps : 24;
@@ -1218,22 +1263,28 @@ static void calm_refill(struct priv *p)
     int64_t now = mp_time_ns();
     p->refill_num++;
     int queued = mp_async_queue_get_frames(p->queue);
-    // At full speed up to what playback starts with, then hardly faster than it plays
-    // until the queue is full: every burst makes the GPU's own work wait for a core.
-    // The first pictures are drawn before that already, so twice as fast as it plays
-    // is enough once there are a few.
+    // At full speed for the first few, then twice as fast as it plays, up to what playback
+    // starts with. From then on hardly faster than it plays until the queue is full:
+    // whenever the decoder takes every core, the GPU's own work waits, 100 ms at a time.
+    // It used to rest for 0.2 s there, so that the first pictures got through. By then
+    // half of them were used up, and it filled up again at twice the speed: the holds
+    // only came 0.2 s later. At an even speed there is no peak at all.
     int calm = fix & ESPLUS_FIX_PACE ? 4 : ESPLUS_JUMP_LEAD;
+    int rest = atomic_load(&esplus_rest);
     if (queued < calm || p->refill_next < now - MP_TIME_MS_TO_NS(200))
         p->refill_next = now;
-    // The first pictures are drawn right now, and with the decoder on every core the GPU's
-    // own work waited 100 ms for one. What is ready lasts for this rest.
     if (queued >= ESPLUS_JUMP_LEAD && !p->refill_rested) {
         p->refill_rested = true;
-        p->refill_next = now + MP_TIME_MS_TO_NS(200);
+        p->refill_next = now + MP_TIME_MS_TO_NS(rest);
+        p->refill_log.from = p->refill_log.at = now;
+        p->refill_log.self = p->refill_log.tv = 0;
+        p->refill_log.ready[0] = p->refill_log.cores[0] = p->refill_log.all[0] = 0;
     }
+    log_refill(p, now, queued);
     if (p->refill_next > now && queued >= calm)
-        mp_sleep_ns(MPMIN(p->refill_next - now, MP_TIME_MS_TO_NS(200)));
-    p->refill_next += (int64_t)(1e9 / ((queued < ESPLUS_JUMP_LEAD ? 2.0 : 1.1) * fps));
+        mp_sleep_ns(MPMIN(p->refill_next - now, MP_TIME_MS_TO_NS(MPMAX(rest, 200))));
+    bool hurry = queued < ESPLUS_JUMP_LEAD && (rest || !p->refill_rested);
+    p->refill_next += (int64_t)(1e9 / ((hurry ? 2.0 : 1.1) * fps));
 }
 #endif
 

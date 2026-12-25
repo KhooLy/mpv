@@ -32,6 +32,9 @@ struct mp_log;
 // it has less, never more. esplus_memory_low(): under a sixteenth of the TV's is free.
 #if HAVE_TIZEN_ESPLUS
 extern _Atomic int esplus_fix;
+// Test: ms that a decoder on the CPU rests once it has enough pictures after a jump, and
+// then fills up again at twice the speed (200 was the rule). 0: no rest and no hurry.
+extern _Atomic int esplus_rest;
 size_t esplus_memory_for(size_t bytes);
 bool esplus_memory_low(void);
 void esplus_steps_begin(struct mp_log *log, const char *what);

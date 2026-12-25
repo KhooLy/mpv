@@ -30,6 +30,7 @@
 #include "tizen_steps.h"
 
 _Atomic int esplus_fix = ESPLUS_FIX_DEFAULT;
+_Atomic int esplus_rest;
 
 static int memory_mb(void)
 {
@@ -186,6 +187,33 @@ static void read_place(const char *call, char *out, size_t size)
         fclose(f);
 }
 
+// What else on the TV wants a core or sleeps deeply right now, the kernel's own threads
+// among it: they finish the GPU's jobs. Test only, it reads a few hundred files.
+static void read_others(char *out, size_t size)
+{
+    size_t len = 0;
+    out[0] = 0;
+    DIR *dir = opendir("/proc");
+    for (struct dirent *d; dir && (d = readdir(dir));) {
+        int pid = atoi(d->d_name);
+        if (!pid || pid == getpid())
+            continue;
+        char path[32], stat[256];
+        snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+        read_file(path, stat, sizeof(stat));
+        char *name = strchr(stat, '('), *end = strrchr(stat, ')');
+        if (!name || !end || !end[1] || (end[2] != 'R' && end[2] != 'D'))
+            continue;
+        *end = 0;
+        int more = snprintf(out + len, size - len, " %s %c,", name + 1, end[2]);
+        if (more < 0 || len + more >= size)
+            break;
+        len += more;
+    }
+    if (dir)
+        closedir(dir);
+}
+
 static void note_threads(int64_t since, const char *step, const long long vm[NUM_VM])
 {
     char line[1800] = "";
@@ -228,6 +256,8 @@ static void note_threads(int64_t since, const char *step, const long long vm[NUM
     }
     if (dir)
         closedir(dir);
+    char others[400];
+    read_others(others, sizeof(others));
     long long now[NUM_VM];
     read_vm(now);
     // Busy percent of the GPU in its last 20 ms or less.
@@ -235,9 +265,9 @@ static void note_threads(int64_t since, const char *step, const long long vm[NUM
     read_file("/sys/class/misc/mali0/device/dvfs_usage", load, sizeof(load));
     load[strcspn(load, "\n")] = 0;
     // Not through mpv's log, which can go away while this thread runs.
-    fprintf(stderr, "stall: %.0f ms so far in \"%s\" | GPU busy %s%% |%s | in the last second: %lld waits for "
+    fprintf(stderr, "stall: %.0f ms so far in \"%s\" | GPU busy %s%% |%s | rest of the TV:%s | in the last second: %lld waits for "
             "free memory, %lld pages looked at for it, %lld from swap, %lld to swap, "
-            "%lld read from disk\n", (mp_time_ns() - since) / 1e6, step ? step : "", load, line,
+            "%lld read from disk\n", (mp_time_ns() - since) / 1e6, step ? step : "", load, line, others,
             now[STALLS] - vm[STALLS], now[SCANNED] - vm[SCANNED],
             now[SWAP_IN] - vm[SWAP_IN], now[SWAP_OUT] - vm[SWAP_OUT],
             now[MAJOR] - vm[MAJOR]);
