@@ -140,11 +140,14 @@ jobs:
         with:
           environment-name: mpv
           create-args: >-
-            meson ninja pkg-config ffmpeg libass xxhash dav1d lcms2
+            pkg-config ffmpeg libass xxhash dav1d lcms2
             moltenvk libvulkan-loader libvulkan-headers shaderc
 
-      - name: Install dylibbundler
-        run: brew install dylibbundler
+      - name: Install build tools
+        run: |
+          brew install dylibbundler
+          pipx install meson
+          pipx install ninja
 
       - name: Build patched libplacebo
         run: |
