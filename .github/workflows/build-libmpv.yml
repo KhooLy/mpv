@@ -283,31 +283,40 @@ jobs:
           name: libmpv-windows-x86_64
           path: out/
 
-  apple-xcframework:
-    runs-on: macos-15-intel
+  apple-sdk:
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: [iphoneos, iphonesimulator, appletvos, appletvsimulator]
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
         run: brew install -q meson nasm pkgconf
 
-      - uses: actions/cache@v4
-        with:
-          path: ios-build
-          key: deps-apple-${{ hashFiles('ci/apple-native/build-ios.sh') }}
+      - name: Build libmpv
+        run: ci/apple-native/build-ios.sh ${{ matrix.sdk }}
 
-      - name: Build libmpv for every Apple SDK
-        run: |
-          for sdk in iphoneos iphonesimulator appletvos appletvsimulator; do
-            rm -rf "ios-build/$sdk/mpv"
-            ci/apple-native/build-ios.sh "$sdk"
-          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apple-${{ matrix.sdk }}
+          path: ios-build/${{ matrix.sdk }}/out/
+
+  apple-xcframework:
+    needs: apple-sdk
+    runs-on: macos-15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: apple-*
+          path: slices
 
       - name: Create xcframework
         run: |
           args=""
-          for sdk in iphoneos iphonesimulator appletvos appletvsimulator; do
-            args="$args -library ios-build/$sdk/out/libmpv.a -headers ios-build/$sdk/out/include"
+          for slice in slices/apple-*; do
+            args="$args -library $slice/libmpv.a -headers $slice/include"
           done
           mkdir -p out-xcframework
           xcodebuild -create-xcframework $args -output out-xcframework/Libmpv.xcframework
