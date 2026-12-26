@@ -64,7 +64,6 @@ jobs:
           cd /tmp/libplacebo
           git checkout "$LIBPLACEBO_REV"
           git submodule update --init --depth 1
-          git apply "$GITHUB_WORKSPACE/third_party/libplacebo-sampler-rect.patch"
           meson setup build -Dtests=true -Dvulkan=enabled -Ddemos=false --prefix=/tmp/libplacebo-install
           ninja -C build
           meson test -C build --print-errorlogs
@@ -150,7 +149,6 @@ jobs:
           cd /tmp/libplacebo
           git checkout "$LIBPLACEBO_REV"
           git submodule update --init --depth 1
-          git apply "$GITHUB_WORKSPACE/third_party/libplacebo-sampler-rect.patch"
           meson setup build -Dtests=true -Ddemos=false -Dopengl=enabled -Dvulkan=enabled -Dprefix=/tmp/libplacebo-install
           meson compile -C build
           meson install -C build
@@ -340,7 +338,6 @@ jobs:
           cd /tmp/libplacebo
           git checkout "$LIBPLACEBO_REV"
           git submodule update --init --depth 1
-          git apply "$GITHUB_WORKSPACE/third_party/libplacebo-sampler-rect.patch"
           meson setup build -Dtests=true -Ddemos=false -Dopengl=enabled -Dvulkan=enabled -Dprefix=/tmp/libplacebo-install
           meson compile -C build
           meson install -C build
