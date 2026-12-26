@@ -130,21 +130,28 @@ jobs:
           - runner: macos-15-intel
             architecture: x86_64
     runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash -el {0}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build dependencies
-        run: |
-          brew install meson ninja pkg-config ffmpeg libass xxhash dav1d dylibbundler ccache molten-vk vulkan-loader vulkan-headers
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: mpv
+          create-args: >-
+            meson ninja pkg-config ffmpeg libass xxhash dav1d lcms2
+            moltenvk libvulkan-loader libvulkan-headers shaderc
+
+      - name: Install dylibbundler
+        run: brew install dylibbundler
 
       - name: Build patched libplacebo
         run: |
-          export XXHASH_PREFIX="$(brew --prefix xxhash)"
-          export DAV1D_PREFIX="$(brew --prefix dav1d)"
-          export CPPFLAGS="-I${XXHASH_PREFIX}/include -I${DAV1D_PREFIX}/include ${CPPFLAGS:-}"
-          export LDFLAGS="-L${XXHASH_PREFIX}/lib -L${DAV1D_PREFIX}/lib ${LDFLAGS:-}"
-          echo "Using xxhash from ${XXHASH_PREFIX}"
-          echo "Using dav1d from ${DAV1D_PREFIX}"
+          export PATH="$CONDA_PREFIX/bin:$PATH"
+          export PKG_CONFIG_PATH="$CONDA_PREFIX/lib/pkgconfig"
+          export CPPFLAGS="-I$CONDA_PREFIX/include"
+          export LDFLAGS="-L$CONDA_PREFIX/lib -Wl,-rpath,$CONDA_PREFIX/lib"
           git clone --filter=blob:none https://github.com/haasn/libplacebo.git /tmp/libplacebo
           cd /tmp/libplacebo
           git checkout "$LIBPLACEBO_REV"
@@ -152,23 +159,18 @@ jobs:
           meson setup build -Dtests=true -Ddemos=false -Dopengl=enabled -Dvulkan=enabled -Dprefix=/tmp/libplacebo-install
           meson compile -C build
           meson install -C build
-          export PKG_CONFIG_PATH="/tmp/libplacebo-install/lib/pkgconfig:$(brew --prefix)/lib/pkgconfig"
+          export PKG_CONFIG_PATH="/tmp/libplacebo-install/lib/pkgconfig:$CONDA_PREFIX/lib/pkgconfig"
           test "$(pkg-config --variable=prefix libplacebo)" = /tmp/libplacebo-install
           tests="$(meson test -C build --list | grep -Ev '^libplacebo:(vulkan|compositor)\.c$')"
           meson test -C build --print-errorlogs $tests
-          echo "PKG_CONFIG_PATH=/tmp/libplacebo-install/lib/pkgconfig:$(brew --prefix)/lib/pkgconfig" >> "$GITHUB_ENV"
-          echo "LDFLAGS=-L/tmp/libplacebo-install/lib" >> "$GITHUB_ENV"
-          echo "CPPFLAGS=-I/tmp/libplacebo-install/include" >> "$GITHUB_ENV"
-
-      - name: Setup ccache
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: mpv-macos
-          create-symlink: true
+          echo "PKG_CONFIG_PATH=/tmp/libplacebo-install/lib/pkgconfig:$CONDA_PREFIX/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LDFLAGS=-L/tmp/libplacebo-install/lib -L$CONDA_PREFIX/lib -Wl,-rpath,$CONDA_PREFIX/lib" >> "$GITHUB_ENV"
+          echo "CPPFLAGS=-I/tmp/libplacebo-install/include -I$CONDA_PREFIX/include" >> "$GITHUB_ENV"
 
       - name: Build mpv
         run: |
-          export PKG_CONFIG_PATH="/tmp/libplacebo-install/lib/pkgconfig:$(brew --prefix)/lib/pkgconfig"
+          export PATH="$CONDA_PREFIX/bin:$PATH"
+          export PKG_CONFIG_PATH="/tmp/libplacebo-install/lib/pkgconfig:$CONDA_PREFIX/lib/pkgconfig"
           test "$(pkg-config --variable=prefix libplacebo)" = /tmp/libplacebo-install
           meson setup build -Dlibmpv=true -Dgpl=false -Dvideotoolbox-gl=enabled
           meson introspect --dependencies build
@@ -183,8 +185,9 @@ jobs:
           mkdir -p out
           cp -L build/libmpv.2.dylib out/libmpv.dylib
           dylibbundler --bundle-deps --fix-file out/libmpv.dylib \
-            --dest-dir out/ --install-path @loader_path/ --overwrite-files
-          cp -L "$(brew --prefix molten-vk)/lib/libMoltenVK.dylib" out/
+            --dest-dir out/ --install-path @loader_path/ --overwrite-files \
+            --search-path "$CONDA_PREFIX/lib" --search-path /tmp/libplacebo-install/lib
+          cp -L "$CONDA_PREFIX/lib/libMoltenVK.dylib" out/
           ls out/libplacebo*.dylib
 
       - name: Verify portable libraries
@@ -197,7 +200,7 @@ jobs:
             architectures="$(lipo -archs "$dylib")"
             echo "$dylib: $architectures"
             echo "$architectures" | grep -qw "${{ matrix.architecture }}"
-            if otool -arch "${{ matrix.architecture }}" -L "$dylib" | tail -n +3 | grep -Eq '(/opt/homebrew/|/usr/local/|/tmp/libplacebo-install/)'; then
+            if otool -arch "${{ matrix.architecture }}" -L "$dylib" | tail -n +3 | grep -Eq '(/opt/homebrew/|/usr/local/|/tmp/libplacebo-install/|/micromamba/)'; then
               echo "non-portable dependency found in $dylib" >&2
               exit 1
             fi
