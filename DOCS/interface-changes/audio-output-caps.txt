@@ -1,2 +1,3 @@
 make `--audio-spdif=auto` and `--audio-ac3-transcode=auto` detect what the audio output supports on all platforms
 make the `platform-caps` property available outside of Android
+change the defaults of `--audio-spdif` and `--audio-ac3-transcode` to `auto` on Linux, Windows and macOS

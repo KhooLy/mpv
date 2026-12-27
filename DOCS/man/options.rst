@@ -2197,14 +2197,20 @@ Audio
 
     ``auto`` selects the codecs the current audio output accepts. If DTS-HD is
     not supported but DTS is, the DTS core is sent. This is the default on
-    Android, where it is based on the HDMI audio plug state and ``AudioTrack``
-    direct playback queries. With ``--ao=pipewire`` and ``--ao=pulse`` it uses
+    Android, Linux, Windows and macOS. On Android it is based on the HDMI audio
+    plug state and ``AudioTrack`` direct playback queries. With ``--ao=pipewire`` and ``--ao=pulse`` it uses
     the codecs enabled for the sink, and with ``--ao=alsa`` the capabilities
     (ELD) reported by the HDMI device, which requires selecting an ``hdmi``,
     ``hw`` or ``plughw`` device with ``--audio-device``. With ``--ao=wasapi``
     the device is asked for each format. ``--ao=coreaudio`` can only detect
     AC3. If the output cannot be
     queried, nothing is passed through.
+
+    Except on Android, ``auto`` decodes to PCM while something needs decoded
+    audio: a volume other than 100, mute, ReplayGain, a playback speed or pitch
+    other than 1, ``--af``, ``--audio-downmix``, ``--audio-night-mode``,
+    ``--audio-stable-volume`` or an explicit ``--audio-channels`` layout.
+    Set ``--audio-spdif=`` to never pass through audio.
     With ``--ao=avfoundation``, ``auto`` selects ``ac3,eac3``: the system
     decodes them itself when the output cannot take them, and keeps Dolby
     Atmos for AirPods spatial audio and HDMI receivers.
@@ -2251,7 +2257,10 @@ Audio
     PCM to stereo even when its EDID claims more channels. ``eac3`` encodes to E-AC3 instead, for
     outputs that take E-AC3 but not AC3 or multichannel PCM. If the output
     rejects the encoded audio, PCM is used instead. Requires FFmpeg's
-    ``ac3`` or ``eac3`` encoder (default: auto on Android, no elsewhere).
+    ``ac3`` or ``eac3`` encoder Like
+    ``--audio-spdif=auto``, ``auto`` sends PCM instead while the volume is
+    changed or a channel layout is set (default: auto on Android, Linux,
+    Windows and macOS, no elsewhere).
 
 ``--ad=<decoder1,decoder2,...[-]>``
     Specify a priority list of audio decoders to be used, according to their

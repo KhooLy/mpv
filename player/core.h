@@ -200,6 +200,8 @@ struct ao_chain {
     const char *transcode;
     bool transcode_failed;
     struct ao_caps caps;
+    bool auto_output;
+    bool needs_pcm, needs_decoding;
 
     struct mp_output_chain *filter;
 

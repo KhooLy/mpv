@@ -906,6 +906,8 @@ static const char *audio_reason(struct MPContext *mpctx, const char *mode,
     }
     if (ao_c->spdif_failed || ao_c->transcode_failed)
         return "output rejected passthrough";
+    if (ao_c->needs_decoding)
+        return "volume, speed or filters need decoded audio";
     if (src_channels <= 2)
         return "stereo source";
     if (ao_c->caps.max_channels && !ao_c->caps.ac3)
