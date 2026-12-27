@@ -25,7 +25,7 @@ struct mppl_ass {
     bool has_thread;
     atomic_int state;
 
-    double cost;
+    double cost, behind;
     int frames;
     int64_t resume_at, pause;
 };
@@ -69,7 +69,7 @@ static void take_break(struct mppl_ass *a, const char *why)
     a->resume_at = mp_time_ns() + a->pause;
     a->pause = MPMIN(a->pause * 2, LONGEST_BREAK);
     a->frames = 0;
-    a->cost = 0;
+    a->cost = a->behind = 0;
 }
 
 bool mppl_ass_wanted(struct mppl_ass *a, enum mppl_ass_mode mode)
@@ -87,7 +87,7 @@ bool mppl_ass_wanted(struct mppl_ass *a, enum mppl_ass_mode mode)
     }
     if (state != READY || mp_time_ns() < a->resume_at)
         return false;
-    if (mode == MPPL_ASS_AUTO && a->frames >= BUSY_FRAMES && a->cost > BUSY_NS) {
+    if (mode == MPPL_ASS_AUTO && a->frames >= BUSY_FRAMES && (a->cost > BUSY_NS || a->behind > 0.5)) {
         take_break(a, "GPU is busy");
         return false;
     }
@@ -98,8 +98,12 @@ bool mppl_ass_draw(struct mppl_ass *a, struct sub_bitmaps *subs, pl_tex *atlas)
 {
     double took = ass_gpu_elapsed(a->painter);
     a->cost += (took - a->cost) / 16;
+    a->behind += (ass_gpu_behind(a->painter) - a->behind) / 16;
     if (++a->frames > 2000)
         a->pause = FIRST_BREAK;
+    if (a->frames % 100 == 0)
+        MP_VERBOSE(a, "subtitles on the GPU: %.2f ms per frame, %.0f%% late\n",
+                   a->cost / 1e6, a->behind * 100);
 
     MP_TARRAY_GROW(a, a->places, subs->num_parts);
     if (!ass_gpu_draw(a->painter, subs->scene, atlas, a->places)) {

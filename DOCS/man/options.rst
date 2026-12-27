@@ -2834,6 +2834,18 @@ Subtitles
     :1:     render each frame on one thread.
     :2-16:  use this many threads per renderer.
 
+``--sub-ass-gpu=<no|yes|auto>``
+    Draw the shapes and blur of ASS subtitles with GPU compute shaders. Needs
+    ``--vo=gpu-next`` and an mpv built with ``-Dass-renderer=betterass``.
+
+    :no:    draw them on the CPU.
+    :yes:   draw them on the GPU, and use the CPU when the GPU can't.
+    :auto:  like ``yes``, but go back to the CPU for a while when the GPU is too
+            busy to keep up (default).
+
+    The CPU is always used for secondary subtitles, and with ``--blend-subs`` or
+    a subtitle render scale below 1.
+
 ``--sub-ass-adaptive-scale=<yes|no>``
     Render ASS subtitles at a lower resolution while rendering is too slow to
     keep up with the video, and scale the result up. Text and effects get
