@@ -651,7 +651,8 @@ int init_audio_decoder(struct MPContext *mpctx, struct track *track)
         goto init_error;
 
     if (track->ao_c) {
-        track->ao_c->spdif_passthrough =
+        bool retimed = track->ts_rate > 0 && track->ts_rate != 1.0;
+        track->ao_c->spdif_passthrough = !retimed &&
             mp_decoder_wrapper_should_try_passthrough(track->dec);
         mp_decoder_wrapper_set_spdif_flag(
             track->dec, track->ao_c->spdif_passthrough);
