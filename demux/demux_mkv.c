@@ -73,6 +73,8 @@ static const unsigned char sipr_swaps[38][2] = {
     {77,80}
 };
 
+#define PACKED_SUB_SIZE (64 << 10)
+
 // Map flavour to bytes per second
 #define SIPR_FLAVORS 4
 #define ATRC_FLAVORS 8
@@ -315,6 +317,18 @@ static int aac_get_sample_rate_index(uint32_t sample_rate)
     while (sample_rate < srates[i])
         i++;
     return i;
+}
+
+static bool keep_packed(mkv_track_t *track, bstr data)
+{
+#if HAVE_ASS_PICTURES && HAVE_ZLIB
+    return track->type == MATROSKA_TRACK_SUBTITLE && track->num_encodings == 1 &&
+           track->encodings[0].comp_algo == 0 && (track->encodings[0].scope & 1) &&
+           data.len >= PACKED_SUB_SIZE && track->codec_id &&
+           strcmp(track->codec_id, "S_TEXT/ASS") == 0;
+#else
+    return false;
+#endif
 }
 
 // Returns the decoded data, or data itself if no encoding applies. The decoded
@@ -3185,7 +3199,8 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
             demux_packet_t *dp = NULL;
 
             bstr block = {data->data, data->size};
-            bstr nblock = demux_mkv_decode(demuxer, track, block, 1);
+            bool packed = keep_packed(track, block);
+            bstr nblock = packed ? block : demux_mkv_decode(demuxer, track, block, 1);
             if (!nblock.len)
                 break;
 
@@ -3198,6 +3213,7 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
             if (!dp)
                 break;
 
+            dp->is_packed = packed;
             dp->pos = filepos;
             /* If default_duration is 0, assume no pts value is known
              * for packets after the first one (rather than all pts

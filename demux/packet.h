@@ -22,6 +22,8 @@
 #include <stddef.h>
 #include <inttypes.h>
 
+#include "misc/bstr.h"
+
 // Holds one packet/frame/whatever
 typedef struct demux_packet {
     double pts;
@@ -56,6 +58,8 @@ typedef struct demux_packet {
     // If true, this is a wrapped AVFrame
     bool is_wrapped_avframe : 1;
 
+    bool is_packed : 1;
+
     // segmentation (ordered chapters, EDL)
     bool segmented;
     struct mp_codec_params *codec;  // set to non-NULL iff segmented is set
@@ -86,6 +90,7 @@ struct demux_packet *new_demux_packet_from_buf(struct demux_packet_pool *pool,
 void demux_packet_shorten(struct demux_packet *dp, size_t len);
 void free_demux_packet(struct demux_packet *dp);
 struct demux_packet *demux_copy_packet(struct demux_packet_pool *pool, struct demux_packet *dp);
+bstr demux_packet_inflate(void *ta_parent, struct demux_packet *dp);
 size_t demux_packet_estimate_total_size(struct demux_packet *dp);
 
 void demux_packet_copy_attribs(struct demux_packet *dst, struct demux_packet *src);

@@ -70,6 +70,7 @@ struct pkt_header {
     uint32_t data_len;
     uint32_t av_flags;
     uint32_t num_sd;
+    uint32_t is_packed;
 };
 
 struct sd_header {
@@ -232,6 +233,7 @@ int64_t demux_cache_write(struct demux_cache *cache, struct demux_packet *dp)
         .data_len  = dp->len,
         .av_flags = dp->avpacket->flags,
         .num_sd = dp->avpacket->side_data_elems,
+        .is_packed = dp->is_packed,
     };
 
     if (!write_raw(cache, &hd, sizeof(hd)))
@@ -305,6 +307,7 @@ struct demux_packet *demux_cache_read(struct demux_cache *cache, uint64_t pos)
         goto fail;
 
     dp->avpacket->flags = hd.av_flags;
+    dp->is_packed = hd.is_packed;
 
     for (uint32_t n = 0; n < hd.num_sd; n++) {
         struct sd_header sd_hd;

@@ -53,6 +53,7 @@
 #define LATE_AUTO_SEC 0.25
 #define MAX_PENDING 4096
 #define PENDING_URGENT_MS 100
+#define PACKED_AHEAD_SEC 1.5
 #define PENDING_DUE_MS 600
 
 struct render_entry {
@@ -111,6 +112,8 @@ struct sd_ass_priv {
     int *seen_table;
     int seen_table_size;
     bool check_animated;
+    bool has_pictures, had_pictures;
+    double packed_pts;
 
     mp_mutex mu;
     mp_cond cv;
@@ -411,6 +414,9 @@ static void enable_output(struct sd *sd, bool enable)
     } else {
         ctx->ass_renderer = ass_renderer_init(ctx->ass_library);
         set_frame_threads(ctx->ass_renderer, sd, true);
+#if HAVE_ASS_PICTURES
+        ass_set_pictures(ctx->ass_renderer, 1);
+#endif
 
         mp_ass_configure_fonts(ctx->ass_renderer, sd->opts->sub_style,
                                sd->global, sd->log);
@@ -480,6 +486,7 @@ static int init(struct sd *sd)
     mp_mutex_init(&ctx->mu);
     mp_cond_init(&ctx->cv);
     ctx->step = 1.0 / 24;
+    ctx->packed_pts = MP_NOPTS_VALUE;
     ctx->render_scale = 1.0;
 
     // Note: accept "null" as alias for "ass", so EDL delay_open subtitle
@@ -720,12 +727,52 @@ static bool check_packet_seen(struct sd *sd, struct demux_packet *packet)
 
 #define UNKNOWN_DURATION (INT_MAX / 1000)
 
+static bool decode_packed(struct sd *sd, struct demux_packet *packet)
+{
+#if HAVE_ASS_PICTURES
+    struct sd_ass_priv *ctx = sd->priv;
+    if (ctx->converter || ctx->num_filters)
+        return false;
+    if (!ctx->has_pictures) {
+        workers_stop(sd);
+        ctx->has_pictures = true;
+    }
+    if (!ass_process_packed_chunk(ctx->ass_track, packet->buffer, packet->len,
+                                  floor(packet->pts * 1000 + 1e-6),
+                                  floor(packet->duration * 1000 + 1e-6)))
+        return false;
+    ctx->packed_pts = packet->pts;
+    packet->animated = -1;
+    return true;
+#else
+    return false;
+#endif
+}
+
 static void decode_inner(struct sd *sd, struct demux_packet *packet)
 {
     struct sd_ass_priv *ctx = sd->priv;
     ASS_Track *track = ctx->ass_track;
 
     packet->sub_duration = packet->duration;
+
+    if (packet->is_packed) {
+        if (decode_packed(sd, packet))
+            return;
+        bstr data = demux_packet_inflate(NULL, packet);
+        struct demux_packet full = {
+            .pts = packet->pts, .duration = packet->duration, .pos = packet->pos,
+            .buffer = data.start, .len = data.len,
+        };
+        full.seen = check_packet_seen(sd, &full);
+        if (data.len)
+            filter_and_add(sd, &full);
+        packet->animated = full.animated;
+        packet->seen = full.seen;
+        packet->seen_pos = full.seen_pos;
+        talloc_free(data.start);
+        return;
+    }
 
     if (ctx->converter) {
         if (!sd->opts->sub_clear_on_seek && check_packet_seen(sd, packet))
@@ -1415,7 +1462,7 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
     }
     ass_set_storage_size(renderer, storage_w, storage_h);
 
-    bool async_ok = !no_ass && opts->ass_prune_delay < 0 && opts->ass_render_threads != 0 &&
+    bool async_ok = !no_ass && !ctx->has_pictures && opts->ass_prune_delay < 0 && opts->ass_render_threads != 0 &&
                     (ctx->num_workers || opts->ass_render_threads > 0 ||
                      !converted || ctx->sync_ema > ASYNC_ENABLE_SEC);
     if (async_ok && !ctx->num_workers)
@@ -1445,7 +1492,19 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
     int changed;
     int64_t t0 = mp_time_ns();
     ASS_Image *imgs = ass_render_frame(renderer, track, ts, &changed);
+#if HAVE_ASS_PICTURES
+    ASS_Picture *pictures = ass_get_pictures(renderer);
+    if (pictures) {
+        mp_sub_packer_pack_pictures(ctx->packer, pictures, imgs,
+                                    changed || !ctx->had_pictures, !converted, res);
+    } else {
+        changed |= ctx->had_pictures;
+        mp_sub_packer_pack_ass(ctx->packer, &imgs, 1, changed, !converted, format, res);
+    }
+    ctx->had_pictures = pictures;
+#else
     mp_sub_packer_pack_ass(ctx->packer, &imgs, 1, changed, !converted, format, res);
+#endif
     double took = (mp_time_ns() - t0) / 1e9;
     ctx->sync_ema = ctx->sync_ema > 0 ? ctx->sync_ema * 0.9 + took * 0.1 : took;
     if (ctx->last_kind != 2)
@@ -1688,6 +1747,7 @@ static void fill_plaintext(struct sd *sd, double pts)
 static void reset_inner(struct sd *sd)
 {
     struct sd_ass_priv *ctx = sd->priv;
+    ctx->packed_pts = MP_NOPTS_VALUE;
     if (sd->opts->sub_clear_on_seek || ctx->clear_once) {
         ass_flush_events(ctx->ass_track);
         ctx->num_seen_packets = 0;
@@ -1698,6 +1758,13 @@ static void reset_inner(struct sd *sd)
     }
     if (ctx->converter)
         lavc_conv_reset(ctx->converter);
+}
+
+static bool accepts_packet(struct sd *sd, double min_pts)
+{
+    struct sd_ass_priv *ctx = sd->priv;
+    return ctx->packed_pts == MP_NOPTS_VALUE || min_pts == MP_NOPTS_VALUE ||
+           ctx->packed_pts < min_pts + PACKED_AHEAD_SEC;
 }
 
 static void reset(struct sd *sd)
@@ -1819,6 +1886,7 @@ const struct sd_functions sd_ass = {
     .get_text = get_text,
     .get_times = get_times,
     .get_lines = get_lines,
+    .accepts_packet = accepts_packet,
     .control = control,
     .reset = reset,
     .select = enable_output,

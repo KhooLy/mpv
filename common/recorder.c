@@ -418,7 +418,19 @@ void mp_recorder_feed_packet(struct mp_recorder_sink *rst,
         return;
     }
 
-    pkt = demux_copy_packet(rst->owner->packet_pool, pkt);
+    if (pkt->is_packed) {
+        bstr data = demux_packet_inflate(NULL, pkt);
+        struct demux_packet *full =
+            new_demux_packet_from(rst->owner->packet_pool, data.start, data.len);
+        talloc_free(data.start);
+        if (full)
+            demux_packet_copy_attribs(full, pkt);
+        pkt = full;
+        if (pkt)
+            pkt->is_packed = false;
+    } else {
+        pkt = demux_copy_packet(rst->owner->packet_pool, pkt);
+    }
     if (!pkt)
         return;
     MP_TARRAY_APPEND(rst, rst->packets, rst->num_packets, pkt);
