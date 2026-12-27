@@ -2391,7 +2391,8 @@ Property list
 
 ``platform-caps``
     What the device can play, for choosing between streams before loading
-    one. Only available on Android. Map with these entries:
+    one. Unavailable if the audio output cannot be queried. ``hdr`` and
+    ``hwdec`` are only present on Android. Map with these entries:
 
     ``passthrough``
         Map of ``ac3``, ``eac3``, ``dts``, ``dts-hd`` and ``truehd`` flags for

@@ -2195,10 +2195,14 @@ Audio
     accepts DoP at the resulting PCM rate (176.4 kHz for DSD64, 352.8 kHz for
     DSD128, and so on).
 
-    On Android, ``auto`` selects the codecs the current audio output accepts,
-    based on the HDMI audio plug state and ``AudioTrack`` direct playback
-    queries. If DTS-HD is not supported but DTS is, the DTS core is sent.
-    This is the default on Android.
+    ``auto`` selects the codecs the current audio output accepts. If DTS-HD is
+    not supported but DTS is, the DTS core is sent. This is the default on
+    Android, where it is based on the HDMI audio plug state and ``AudioTrack``
+    direct playback queries. With ``--ao=pipewire`` and ``--ao=pulse`` it uses
+    the codecs enabled for the sink, and with ``--ao=alsa`` the capabilities
+    (ELD) reported by the HDMI device, which requires selecting an ``hdmi``,
+    ``hw`` or ``plughw`` device with ``--audio-device``. If the output cannot be
+    queried, nothing is passed through.
     With ``--ao=avfoundation``, ``auto`` selects ``ac3,eac3``: the system
     decodes them itself when the output cannot take them, and keeps Dolby
     Atmos for AirPods spatial audio and HDMI receivers.
@@ -2238,8 +2242,9 @@ Audio
     Encode multichannel PCM to AC3 at 640 kbps and send it as compressed
     passthrough. This is useful for S/PDIF or HDMI ARC receivers that accept
     AC3 but not multichannel PCM. Audio that is already passed through is not
-    affected. ``auto`` enables it on Android when the output accepts AC3 but
-    reports at most 2 PCM channels, or reports no DTS support. The latter
+    affected. ``auto`` enables it when the output accepts AC3 but reports at
+    most 2 PCM channels (see ``--audio-spdif=auto`` for how this is detected),
+    or, on Android, reports no DTS support. The latter
     usually means a TV forwarding audio over ARC, which downmixes multichannel
     PCM to stereo even when its EDID claims more channels. ``eac3`` encodes to E-AC3 instead, for
     outputs that take E-AC3 but not AC3 or multichannel PCM. If the output

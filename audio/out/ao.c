@@ -35,6 +35,10 @@
 #include "common/common.h"
 #include "common/global.h"
 
+#if HAVE_ANDROID
+#include "misc/jni.h"
+#endif
+
 extern const struct ao_driver audio_out_oss;
 extern const struct ao_driver audio_out_audiotrack;
 extern const struct ao_driver audio_out_audiounit;
@@ -298,37 +302,34 @@ static void split_ao_device(void *tmp, char *opt, char **out_ao, char **out_dev)
     *out_ao = bstrto0(tmp, b_ao);
 }
 
-struct ao *ao_init_best(struct mpv_global *global,
-                        int init_flags,
-                        void (*wakeup_cb)(void *ctx), void *wakeup_ctx,
-                        struct encode_lavc_context *encode_lavc_ctx,
-                        int samplerate, int format, struct mp_chmap channels)
+struct ao_candidates {
+    struct m_obj_settings *list;
+    int num;
+    char *pref_ao, *pref_dev;
+    bool forced_dev;
+};
+
+static struct ao_candidates find_candidates(void *tmp, struct mpv_global *global)
 {
-    void *tmp = talloc_new(NULL);
+    struct ao_candidates c = {0};
     struct ao_opts *opts = mp_get_config_group(tmp, global, &ao_conf);
-    struct mp_log *log = mp_log_new(tmp, global->log, "ao");
-    struct ao *ao = NULL;
-    struct m_obj_settings *ao_list = NULL;
-    int ao_num = 0;
 
     for (int n = 0; opts->audio_driver_list && opts->audio_driver_list[n].name; n++)
-        MP_TARRAY_APPEND(tmp, ao_list, ao_num, opts->audio_driver_list[n]);
+        MP_TARRAY_APPEND(tmp, c.list, c.num, opts->audio_driver_list[n]);
 
-    bool forced_dev = false;
-    char *pref_ao, *pref_dev;
-    split_ao_device(tmp, opts->audio_device, &pref_ao, &pref_dev);
-    if (!ao_num && pref_ao) {
+    split_ao_device(tmp, opts->audio_device, &c.pref_ao, &c.pref_dev);
+    if (!c.num && c.pref_ao) {
         // Reuse the autoselection code
-        MP_TARRAY_APPEND(tmp, ao_list, ao_num,
-            (struct m_obj_settings){.name = pref_ao});
-        forced_dev = true;
+        MP_TARRAY_APPEND(tmp, c.list, c.num,
+            (struct m_obj_settings){.name = c.pref_ao});
+        c.forced_dev = true;
     }
 
-    bool autoprobe = ao_num == 0;
+    bool autoprobe = c.num == 0;
 
     // Something like "--ao=a,b," means do autoprobing after a and b fail.
-    if (ao_num && strlen(ao_list[ao_num - 1].name) == 0) {
-        ao_num -= 1;
+    if (c.num && strlen(c.list[c.num - 1].name) == 0) {
+        c.num -= 1;
         autoprobe = true;
     }
 
@@ -337,32 +338,50 @@ struct ao *ao_init_best(struct mpv_global *global,
             const struct ao_driver *driver = audio_out_drivers[n];
             if (driver == &audio_out_null)
                 break;
-            MP_TARRAY_APPEND(tmp, ao_list, ao_num,
+            MP_TARRAY_APPEND(tmp, c.list, c.num,
                 (struct m_obj_settings){.name = (char *)driver->name});
         }
     }
 
+    return c;
+}
+
+static char *candidate_device(struct ao_candidates *c, const char *name)
+{
+    bool match = c->pref_ao && c->pref_dev && strcmp(name, c->pref_ao) == 0;
+    return match ? c->pref_dev : NULL;
+}
+
+struct ao *ao_init_best(struct mpv_global *global,
+                        int init_flags,
+                        void (*wakeup_cb)(void *ctx), void *wakeup_ctx,
+                        struct encode_lavc_context *encode_lavc_ctx,
+                        int samplerate, int format, struct mp_chmap channels)
+{
+    void *tmp = talloc_new(NULL);
+    struct mp_log *log = mp_log_new(tmp, global->log, "ao");
+    struct ao *ao = NULL;
+    struct ao_candidates c = find_candidates(tmp, global);
+
     if (init_flags & AO_INIT_NULL_FALLBACK) {
-        MP_TARRAY_APPEND(tmp, ao_list, ao_num,
+        MP_TARRAY_APPEND(tmp, c.list, c.num,
             (struct m_obj_settings){.name = "null"});
     }
 
-    for (int n = 0; n < ao_num; n++) {
-        struct m_obj_settings *entry = &ao_list[n];
-        bool probing = n + 1 != ao_num;
+    for (int n = 0; n < c.num; n++) {
+        struct m_obj_settings *entry = &c.list[n];
+        bool probing = n + 1 != c.num;
         mp_verbose(log, "Trying audio driver '%s'\n", entry->name);
-        char *dev = NULL;
-        if (pref_ao && pref_dev && strcmp(entry->name, pref_ao) == 0) {
-            dev = pref_dev;
+        char *dev = candidate_device(&c, entry->name);
+        if (dev)
             mp_verbose(log, "Using preferred device '%s'\n", dev);
-        }
         ao = ao_init(probing, global, wakeup_cb, wakeup_ctx, encode_lavc_ctx,
                      init_flags, samplerate, format, channels, dev, entry->name);
         if (ao)
             break;
         if (!probing)
             mp_err(log, "Failed to initialize audio driver '%s'\n", entry->name);
-        if (dev && forced_dev) {
+        if (dev && c.forced_dev) {
             mp_err(log, "This audio driver/device was forced with the "
                         "--audio-device option.\nTry unsetting it.\n");
         }
@@ -370,6 +389,69 @@ struct ao *ao_init_best(struct mpv_global *global,
 
     talloc_free(tmp);
     return ao;
+}
+
+#if HAVE_ANDROID
+static bool query_caps(struct mpv_global *global, struct ao_caps *caps)
+{
+    struct mp_log *log = mp_log_new(NULL, global->log, "ao");
+    struct mp_jni_audio_caps jni;
+    mp_jni_audio_caps(log, &jni);
+    talloc_free(log);
+    *caps = (struct ao_caps){
+        .ac3 = jni.ac3,
+        .eac3 = jni.eac3,
+        .dts = jni.dts,
+        .dtshd = jni.dtshd,
+        .truehd = jni.truehd,
+        .spatial = jni.spatial,
+        .pcm_downmixed = jni.ac3 && !jni.dts && !jni.dtshd,
+        .max_channels = jni.max_channels,
+    };
+    return true;
+}
+#else
+static void ignore_wakeup(void *ctx)
+{
+}
+
+static bool query_caps(struct mpv_global *global, struct ao_caps *caps)
+{
+    void *tmp = talloc_new(NULL);
+    struct ao_candidates c = find_candidates(tmp, global);
+    struct MPOpts *opts = mp_get_config_group(tmp, global, &mp_opt_root);
+
+    bool ok = false;
+    for (int n = 0; n < c.num && !ok; n++) {
+        struct ao *ao = ao_alloc(true, global, ignore_wakeup, NULL, c.list[n].name);
+        if (!ao)
+            continue;
+        ao->device = talloc_strdup(ao, candidate_device(&c, c.list[n].name));
+        ao->init_flags = opts->audio_exclusive ? AO_INIT_EXCLUSIVE : 0;
+        bool can_query = ao->driver->get_caps;
+        *caps = (struct ao_caps){.max_channels = 2};
+        ok = can_query && ao->driver->get_caps(ao, caps);
+        if (ok) {
+            MP_VERBOSE(ao, "Output caps: ac3=%d eac3=%d dts=%d dts-hd=%d "
+                       "truehd=%d channels=%d\n", caps->ac3, caps->eac3,
+                       caps->dts, caps->dtshd, caps->truehd, caps->max_channels);
+        }
+        talloc_free(ao);
+        if (!can_query)
+            break;
+    }
+
+    talloc_free(tmp);
+    return ok;
+}
+#endif
+
+bool ao_query_caps(struct mpv_global *global, struct ao_caps *caps)
+{
+    if (query_caps(global, caps))
+        return true;
+    *caps = (struct ao_caps){0};
+    return false;
 }
 
 // Query the AO_EVENT_*s as requested by the events parameter, and return them.

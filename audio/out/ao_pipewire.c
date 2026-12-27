@@ -30,8 +30,10 @@
 
 #include <pipewire/pipewire.h>
 #include <pipewire/global.h>
+#include <pipewire/extensions/metadata.h>
 #include <spa/param/audio/format-utils.h>
 #include <spa/param/props.h>
+#include <spa/utils/json.h>
 #include <spa/utils/result.h>
 #include <math.h>
 
@@ -890,6 +892,200 @@ static void list_devs(struct ao *ao, struct ao_device_list *list)
         MP_WARN(ao, "Could not list devices, list may be incomplete\n");
 }
 
+struct caps_query {
+    struct ao *ao;
+    struct pw_registry *registry;
+    struct pw_proxy *metadata;
+    struct spa_hook metadata_listener;
+    char default_sink[256];
+    struct caps_sink **sinks;
+    int num_sinks;
+    int pending;
+    bool done;
+};
+
+struct caps_sink {
+    struct pw_proxy *node;
+    struct spa_hook listener;
+    char *name;
+    struct ao_caps caps;
+};
+
+static void parse_iec958_codecs(struct ao_caps *caps, const char *codecs)
+{
+    struct spa_json it[2];
+    char name[32];
+
+    spa_json_init(&it[0], codecs, strlen(codecs));
+    if (spa_json_enter_array(&it[0], &it[1]) <= 0)
+        spa_json_init(&it[1], codecs, strlen(codecs));
+    while (spa_json_get_string(&it[1], name, sizeof(name)) > 0) {
+        caps->ac3 |= !strcmp(name, "AC3");
+        caps->eac3 |= !strcmp(name, "EAC3");
+        caps->dts |= !strcmp(name, "DTS");
+        caps->dtshd |= !strcmp(name, "DTS-HD");
+        caps->truehd |= !strcmp(name, "TrueHD");
+    }
+}
+
+static void caps_node_info(void *data, const struct pw_node_info *info)
+{
+    struct caps_sink *sink = data;
+    if (!info->props)
+        return;
+
+    const char *name = spa_dict_lookup(info->props, PW_KEY_NODE_NAME);
+    const char *channels = spa_dict_lookup(info->props, PW_KEY_AUDIO_CHANNELS);
+    const char *codecs = spa_dict_lookup(info->props, "iec958.codecs");
+    talloc_free(sink->name);
+    sink->name = talloc_strdup(sink, name);
+    sink->caps = (struct ao_caps){.max_channels = channels ? atoi(channels) : 2};
+    if (codecs)
+        parse_iec958_codecs(&sink->caps, codecs);
+}
+
+static const struct pw_node_events caps_node_events = {
+    .version = PW_VERSION_NODE_EVENTS,
+    .info = caps_node_info,
+};
+
+static int caps_metadata_property(void *data, uint32_t subject, const char *key,
+                                  const char *type, const char *value)
+{
+    struct caps_query *q = data;
+    if (subject != 0 || !key || !value || strcmp(key, "default.audio.sink") != 0)
+        return 0;
+
+    struct spa_json it[2];
+    char k[32], v[sizeof(q->default_sink)];
+    spa_json_init(&it[0], value, strlen(value));
+    if (spa_json_enter_object(&it[0], &it[1]) <= 0)
+        return 0;
+    while (spa_json_get_string(&it[1], k, sizeof(k)) > 0 &&
+           spa_json_get_string(&it[1], v, sizeof(v)) > 0)
+    {
+        if (!strcmp(k, "name"))
+            snprintf(q->default_sink, sizeof(q->default_sink), "%s", v);
+    }
+    return 0;
+}
+
+static const struct pw_metadata_events caps_metadata_events = {
+    .version = PW_VERSION_METADATA_EVENTS,
+    .property = caps_metadata_property,
+};
+
+static void caps_registry_global(void *data, uint32_t id, uint32_t permissions,
+                                 const char *type, uint32_t version,
+                                 const struct spa_dict *props)
+{
+    struct caps_query *q = data;
+
+    if (is_sink_node(type, props)) {
+        struct pw_proxy *node = pw_registry_bind(q->registry, id, type,
+                                                 PW_VERSION_NODE, 0);
+        if (!node)
+            return;
+        struct caps_sink *sink = talloc_zero(q, struct caps_sink);
+        sink->node = node;
+        MP_TARRAY_APPEND(q, q->sinks, q->num_sinks, sink);
+        pw_node_add_listener((struct pw_node *)node, &sink->listener,
+                             &caps_node_events, sink);
+    } else if (!q->metadata && props && !strcmp(type, PW_TYPE_INTERFACE_Metadata)) {
+        const char *name = spa_dict_lookup(props, PW_KEY_METADATA_NAME);
+        if (!name || strcmp(name, "default") != 0)
+            return;
+        q->metadata = pw_registry_bind(q->registry, id, type,
+                                       PW_VERSION_METADATA, 0);
+        if (q->metadata) {
+            pw_metadata_add_listener((struct pw_metadata *)q->metadata,
+                                     &q->metadata_listener,
+                                     &caps_metadata_events, q);
+        }
+    }
+}
+
+static const struct pw_registry_events caps_registry_events = {
+    .version = PW_VERSION_REGISTRY_EVENTS,
+    .global = caps_registry_global,
+};
+
+static void caps_core_done(void *data, uint32_t id, int seq)
+{
+    struct caps_query *q = data;
+    struct priv *p = q->ao->priv;
+    if (id == PW_ID_CORE && seq == q->pending) {
+        q->done = true;
+        pw_thread_loop_signal(p->loop, false);
+    }
+}
+
+static const struct pw_core_events caps_core_events = {
+    .version = PW_VERSION_CORE_EVENTS,
+    .done = caps_core_done,
+};
+
+static bool caps_roundtrip(struct caps_query *q)
+{
+    struct priv *p = q->ao->priv;
+    q->done = false;
+    q->pending = pw_core_sync(p->core, PW_ID_CORE, 0);
+    while (!q->done) {
+        if (pw_thread_loop_timed_wait(p->loop, 1) != 0)
+            return false;
+    }
+    return true;
+}
+
+static bool get_caps(struct ao *ao, struct ao_caps *caps)
+{
+    struct priv *p = ao->priv;
+    bool found = false;
+
+    if (pipewire_init_boilerplate(ao) < 0) {
+        uninit(ao);
+        return false;
+    }
+
+    struct caps_query *q = talloc_zero(NULL, struct caps_query);
+    q->ao = ao;
+    struct spa_hook core_listener = {0}, registry_listener = {0};
+
+    pw_thread_loop_lock(p->loop);
+    pw_core_add_listener(p->core, &core_listener, &caps_core_events, q);
+    q->registry = pw_core_get_registry(p->core, PW_VERSION_REGISTRY, 0);
+    if (q->registry) {
+        pw_registry_add_listener(q->registry, &registry_listener,
+                                 &caps_registry_events, q);
+        if (!caps_roundtrip(q) || !caps_roundtrip(q))
+            MP_WARN(ao, "Timed out querying sinks\n");
+
+        const char *target = ao->device && ao->device[0] ? ao->device
+                                                         : q->default_sink;
+        for (int n = 0; n < q->num_sinks; n++) {
+            struct caps_sink *sink = q->sinks[n];
+            if (sink->name && strcmp(sink->name, target) == 0) {
+                *caps = sink->caps;
+                found = true;
+            }
+            spa_hook_remove(&sink->listener);
+            pw_proxy_destroy(sink->node);
+        }
+        if (q->metadata) {
+            spa_hook_remove(&q->metadata_listener);
+            pw_proxy_destroy(q->metadata);
+        }
+        spa_hook_remove(&registry_listener);
+        pw_proxy_destroy((struct pw_proxy *)q->registry);
+    }
+    spa_hook_remove(&core_listener);
+    pw_thread_loop_unlock(p->loop);
+
+    talloc_free(q);
+    uninit(ao);
+    return found;
+}
+
 #define OPT_BASE_STRUCT struct priv
 
 const struct ao_driver audio_out_pipewire = {
@@ -897,6 +1093,7 @@ const struct ao_driver audio_out_pipewire = {
     .name        = "pipewire",
 
     .init        = init,
+    .get_caps    = get_caps,
     .uninit      = uninit,
     .reset       = reset,
     .start       = start,

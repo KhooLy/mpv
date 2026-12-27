@@ -841,6 +841,54 @@ static void list_devs(struct ao *ao, struct ao_device_list *list)
     waitop(priv, pa_context_get_sink_info_list(priv->context, sink_info_cb, &ctx));
 }
 
+struct caps_cb_ctx {
+    struct ao *ao;
+    struct ao_caps *caps;
+    bool found;
+};
+
+static void caps_cb(pa_context *c, const pa_sink_info *i, int eol, void *ud)
+{
+    struct caps_cb_ctx *ctx = ud;
+    struct priv *priv = ctx->ao->priv;
+
+    if (eol) {
+        pa_threaded_mainloop_signal(priv->mainloop, 0);
+        return;
+    }
+
+    ctx->found = true;
+    ctx->caps->max_channels = i->sample_spec.channels;
+    for (int n = 0; n < i->n_formats; n++) {
+        switch (i->formats[n]->encoding) {
+        case PA_ENCODING_AC3_IEC61937:  ctx->caps->ac3 = true; break;
+        case PA_ENCODING_EAC3_IEC61937: ctx->caps->eac3 = true; break;
+        case PA_ENCODING_DTS_IEC61937:  ctx->caps->dts = true; break;
+#ifdef PA_ENCODING_DTSHD_IEC61937
+        case PA_ENCODING_DTSHD_IEC61937: ctx->caps->dtshd = true; break;
+#endif
+#ifdef PA_ENCODING_TRUEHD_IEC61937
+        case PA_ENCODING_TRUEHD_IEC61937: ctx->caps->truehd = true; break;
+#endif
+        default: break;
+        }
+    }
+}
+
+static bool get_caps(struct ao *ao, struct ao_caps *caps)
+{
+    struct priv *priv = ao->priv;
+    if (pa_init_boilerplate(ao) < 0)
+        return false;
+
+    struct caps_cb_ctx ctx = {ao, caps};
+    const char *sink = ao->device && ao->device[0] ? ao->device : "@DEFAULT_SINK@";
+    pa_threaded_mainloop_lock(priv->mainloop);
+    waitop(priv, pa_context_get_sink_info_by_name(priv->context, sink, caps_cb, &ctx));
+    uninit(ao);
+    return ctx.found;
+}
+
 static void hotplug_uninit(struct ao *ao)
 {
     uninit(ao);
@@ -853,6 +901,7 @@ const struct ao_driver audio_out_pulse = {
     .name      = "pulse",
     .control   = control,
     .init      = init,
+    .get_caps  = get_caps,
     .uninit    = uninit,
     .reset     = reset,
     .get_state = audio_get_state,

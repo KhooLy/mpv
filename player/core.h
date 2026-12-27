@@ -23,6 +23,7 @@
 
 #include "audio/aframe.h"
 #include "clipboard/clipboard.h"
+#include "audio/out/ao.h"
 #include "common/common.h"
 #include "filters/f_output_chain.h"
 #include "filters/filter.h"
@@ -198,6 +199,7 @@ struct ao_chain {
     bool spdif_passthrough, spdif_failed, spdif_strict;
     const char *transcode;
     bool transcode_failed;
+    struct ao_caps caps;
 
     struct mp_output_chain *filter;
 

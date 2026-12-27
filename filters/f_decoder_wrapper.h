@@ -55,6 +55,7 @@ int mp_decoder_wrapper_get_frames_dropped(struct mp_decoder_wrapper *d);
 double mp_decoder_wrapper_get_container_fps(struct mp_decoder_wrapper *d);
 
 bool mp_audio_output_pcm_only(struct mpv_global *global);
+bool mp_audio_spdif_is_auto(struct mpv_global *global);
 
 // Whether to prefer spdif wrapper over real decoders on next reinit.
 void mp_decoder_wrapper_set_spdif_flag(struct mp_decoder_wrapper *d, bool spdif);

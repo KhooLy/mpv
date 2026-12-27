@@ -1159,10 +1159,115 @@ static void list_devs(struct ao *ao, struct ao_device_list *list)
     snd_device_name_free_hint(hints);
 }
 
+#define ELD_MAX_SIZE 128
+
+static void parse_eld(struct ao_caps *caps, const uint8_t *eld, int size)
+{
+    if (size < 20)
+        return;
+    int sad = 20 + (eld[4] & 0x1f);
+    int num_sads = eld[5] >> 4;
+    for (int n = 0; n < num_sads && sad + 3 <= size; n++, sad += 3) {
+        int channels = (eld[sad] & 7) + 1;
+        switch ((eld[sad] >> 3) & 15) {
+        case 1:  caps->max_channels = MPMAX(caps->max_channels, channels); break;
+        case 2:  caps->ac3 = true; break;
+        case 7:  caps->dts = true; break;
+        case 10: caps->eac3 = true; break;
+        case 11: caps->dtshd = true; break;
+        case 12: caps->truehd = true; break;
+        }
+    }
+}
+
+static bool split_hdmi_device(const char *device, bool *by_index,
+                              char card[32], int *dev)
+{
+    bstr type, args;
+    if (!bstr_split_tok(bstr0(device), ":", &type, &args))
+        return false;
+    *by_index = bstr_equals0(type, "hdmi");
+    if (!*by_index && !bstr_equals0(type, "hw") && !bstr_equals0(type, "plughw"))
+        return false;
+
+    snprintf(card, 32, "0");
+    *dev = 0;
+    for (int n = 0; args.len; n++) {
+        bstr arg;
+        bstr_split_tok(args, ",", &arg, &args);
+        if (bstr_eatstart0(&arg, "CARD=") || (n == 0 && bstr_find0(arg, "=") < 0)) {
+            snprintf(card, 32, "%.*s", BSTR_P(arg));
+        } else if (bstr_eatstart0(&arg, "DEV=") || (n == 1 && bstr_find0(arg, "=") < 0)) {
+            *dev = bstrtoll(arg, NULL, 10);
+        }
+    }
+    return true;
+}
+
+static bool get_caps(struct ao *ao, struct ao_caps *caps)
+{
+    bool by_index, found = false;
+    char card[32], ctl_name[32];
+    int dev;
+    if (!ao->device || !split_hdmi_device(ao->device, &by_index, card, &dev))
+        return false;
+
+    int index = snd_card_get_index(card);
+    if (index < 0)
+        return false;
+    snprintf(ctl_name, sizeof(ctl_name), "hw:%d", index);
+
+    snd_ctl_t *ctl;
+    if (snd_ctl_open(&ctl, ctl_name, SND_CTL_READONLY) < 0)
+        return false;
+
+    snd_ctl_elem_list_t *list;
+    snd_ctl_elem_value_t *value;
+    snd_ctl_elem_info_t *info;
+    snd_ctl_elem_id_t *id;
+    snd_ctl_elem_list_alloca(&list);
+    snd_ctl_elem_value_alloca(&value);
+    snd_ctl_elem_info_alloca(&info);
+    snd_ctl_elem_id_alloca(&id);
+
+    if (snd_ctl_elem_list(ctl, list) < 0 ||
+        snd_ctl_elem_list_alloc_space(list, snd_ctl_elem_list_get_count(list)) < 0)
+        goto done;
+    if (snd_ctl_elem_list(ctl, list) < 0)
+        goto free_list;
+
+    int nth = 0;
+    for (int n = 0; n < snd_ctl_elem_list_get_used(list); n++) {
+        if (snd_ctl_elem_list_get_interface(list, n) != SND_CTL_ELEM_IFACE_PCM ||
+            strcmp(snd_ctl_elem_list_get_name(list, n), "ELD") != 0)
+            continue;
+        int pcm = snd_ctl_elem_list_get_device(list, n);
+        if ((by_index ? nth++ : pcm) != dev)
+            continue;
+
+        snd_ctl_elem_list_get_id(list, n, id);
+        snd_ctl_elem_info_set_id(info, id);
+        snd_ctl_elem_value_set_id(value, id);
+        if (snd_ctl_elem_info(ctl, info) < 0 || snd_ctl_elem_read(ctl, value) < 0)
+            break;
+        int size = MPMIN(snd_ctl_elem_info_get_count(info), ELD_MAX_SIZE);
+        parse_eld(caps, snd_ctl_elem_value_get_bytes(value), size);
+        found = size > 0;
+        break;
+    }
+
+free_list:
+    snd_ctl_elem_list_free_space(list);
+done:
+    snd_ctl_close(ctl);
+    return found;
+}
+
 const struct ao_driver audio_out_alsa = {
     .description = "ALSA audio output",
     .name      = "alsa",
     .init      = init,
+    .get_caps  = get_caps,
     .uninit    = uninit,
     .control   = control,
     .get_state = audio_get_state,

@@ -117,15 +117,22 @@ static bool want_ac3_transcode(struct MPContext *mpctx)
     case 1:
     case 3:
         return true;
-    case 2: {
-#if HAVE_ANDROID
-        struct mp_jni_audio_caps caps;
-        mp_jni_audio_caps(mpctx->log, &caps);
-        return caps.ac3 && (caps.max_channels <= 2 || !(caps.dts || caps.dtshd));
-#endif
-    }
+    case 2:
+        return ao_c->caps.ac3 &&
+               (ao_c->caps.max_channels <= 2 || ao_c->caps.pcm_downmixed);
     }
     return false;
+}
+
+static bool update_output_caps(struct MPContext *mpctx)
+{
+    struct ao_chain *ao_c = mpctx->ao_chain;
+    struct ao_caps old = ao_c->caps;
+    if (mpctx->opts->audio_ac3_transcode == 2 || mp_audio_spdif_is_auto(mpctx->global))
+        ao_query_caps(mpctx->global, &ao_c->caps);
+    return old.ac3 != ao_c->caps.ac3 || old.eac3 != ao_c->caps.eac3 ||
+           old.dts != ao_c->caps.dts || old.dtshd != ao_c->caps.dtshd ||
+           old.truehd != ao_c->caps.truehd;
 }
 
 static int recreate_audio_filters(struct MPContext *mpctx)
@@ -740,6 +747,7 @@ void reinit_audio_chain_src(struct MPContext *mpctx, struct track *track)
     ao_c->log = mpctx->log;
     ao_c->filter =
         mp_output_chain_create(mpctx->filter_root, MP_OUTPUT_CHAIN_AUDIO);
+    update_output_caps(mpctx);
     ao_c->spdif_passthrough = true;
     ao_c->last_out_pts = MP_NOPTS_VALUE;
     ao_c->delay = mpctx->opts->audio_delay;
@@ -919,8 +927,11 @@ void reload_audio_output(struct MPContext *mpctx)
 
     ao_reset(mpctx->ao);
     uninit_audio_out(mpctx);
-    if (mpctx->ao_chain)
+    bool caps_changed = false;
+    if (mpctx->ao_chain) {
         mpctx->ao_chain->transcode_failed = false;
+        caps_changed = update_output_caps(mpctx);
+    }
     reinit_audio_filters(mpctx); // mostly to issue refresh seek
 
     struct ao_chain *ao_c = mpctx->ao_chain;
@@ -935,13 +946,16 @@ void reload_audio_output(struct MPContext *mpctx)
     // to PCM again if necessary).
     if (ao_c && ao_c->track) {
         struct mp_decoder_wrapper *dec = ao_c->track->dec;
-        if (dec && ao_c->spdif_failed) {
+        if (dec && (ao_c->spdif_failed ||
+                    (caps_changed && ao_c->spdif_passthrough))) {
             ao_c->spdif_passthrough = true;
             ao_c->spdif_failed = false;
             mp_decoder_wrapper_set_spdif_flag(ao_c->track->dec, true);
             if (!mp_decoder_wrapper_reinit(dec)) {
                 MP_ERR(mpctx, "Error reinitializing audio.\n");
                 error_on_track(mpctx, ao_c->track);
+            } else {
+                recreate_audio_filters(mpctx);
             }
         }
     }

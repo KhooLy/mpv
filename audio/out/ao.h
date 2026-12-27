@@ -69,6 +69,13 @@ struct ao_device_list {
     int num_devices;
 };
 
+struct ao_caps {
+    bool ac3, eac3, dts, dtshd, truehd;
+    bool spatial;
+    bool pcm_downmixed;
+    int max_channels;
+};
+
 struct ao;
 struct mpv_global;
 struct input_ctx;
@@ -87,6 +94,7 @@ struct ao *ao_init_best(struct mpv_global *global,
                         void (*wakeup_cb)(void *ctx), void *wakeup_ctx,
                         struct encode_lavc_context *encode_lavc_ctx,
                         int samplerate, int format, struct mp_chmap channels);
+bool ao_query_caps(struct mpv_global *global, struct ao_caps *caps);
 void ao_uninit(struct ao *ao);
 void ao_get_format(struct ao *ao,
                    int *samplerate, int *format, struct mp_chmap *channels);

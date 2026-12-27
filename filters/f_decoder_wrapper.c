@@ -457,24 +457,11 @@ struct mp_decoder_list *audio_decoder_list(void)
     return list;
 }
 
-#if HAVE_AVFOUNDATION
-extern const struct m_sub_options ao_conf;
-
-static bool uses_avfoundation(struct priv *p)
-{
-    struct ao_opts *opts = mp_get_config_group(NULL, p->decf->global, &ao_conf);
-    bool r = opts->audio_driver_list && opts->audio_driver_list[0].name &&
-             strcmp(opts->audio_driver_list[0].name, "avfoundation") == 0;
-    talloc_free(opts);
-    return r;
-}
-#endif
-
 static char *auto_spdif_codecs(struct priv *p)
 {
-#if HAVE_ANDROID
-    struct mp_jni_audio_caps caps;
-    mp_jni_audio_caps(p->log, &caps);
+    struct ao_caps caps;
+    if (!ao_query_caps(p->decf->global, &caps))
+        return NULL;
     char *list = talloc_strdup(NULL, "");
     if (caps.ac3)
         list = talloc_strdup_append(list, "ac3,");
@@ -485,11 +472,6 @@ static char *auto_spdif_codecs(struct priv *p)
     if (caps.truehd)
         list = talloc_strdup_append(list, "truehd,");
     return list;
-#elif HAVE_AVFOUNDATION
-    return uses_avfoundation(p) ? talloc_strdup(NULL, "ac3,eac3") : NULL;
-#else
-    return NULL;
-#endif
 }
 
 static void add_native_audio_decoders(struct mp_decoder_list *list)
@@ -746,6 +728,15 @@ bool mp_audio_output_pcm_only(struct mpv_global *global)
 {
     struct dec_wrapper_opts *opts = mp_get_config_group(NULL, global, &dec_wrapper_conf);
     bool r = opts->audio_output_mode == 2;
+    talloc_free(opts);
+    return r;
+}
+
+bool mp_audio_spdif_is_auto(struct mpv_global *global)
+{
+    struct dec_wrapper_opts *opts = mp_get_config_group(NULL, global, &dec_wrapper_conf);
+    bool r = opts->audio_output_mode != 2 && opts->audio_spdif &&
+             strcmp(opts->audio_spdif, "auto") == 0;
     talloc_free(opts);
     return r;
 }
