@@ -193,6 +193,9 @@ struct priv {
     struct mp_codec_params *codec;
     struct mp_decoder *decoder;
     bool video_plane;
+    bool native_audio;
+    char **failed_decoders;
+    int num_failed_decoders;
 
     // Demuxer output.
     struct mp_pin *demux;
@@ -228,7 +231,7 @@ struct priv {
     double start, end;
     struct demux_packet *new_segment;
     struct mp_frame packet;
-    bool packet_fed, preroll_discard;
+    bool packet_fed, eof_fed, preroll_discard;
 
     size_t reverse_queue_byte_size;
     struct mp_frame *reverse_queue;
@@ -349,6 +352,7 @@ static void reset_decoder(struct priv *p)
     p->packets_without_output = 0;
     mp_frame_unref(&p->packet);
     p->packet_fed = false;
+    p->eof_fed = false;
     p->preroll_discard = false;
     talloc_free(p->new_segment);
     p->new_segment = NULL;
@@ -498,12 +502,22 @@ static void add_native_audio_decoders(struct mp_decoder_list *list)
 #endif
 }
 
+static bool has_failed_before(struct priv *p, const char *decoder)
+{
+    for (int n = 0; n < p->num_failed_decoders; n++) {
+        if (strcmp(p->failed_decoders[n], decoder) == 0)
+            return true;
+    }
+    return false;
+}
+
 static bool reinit_decoder(struct priv *p)
 {
     if (p->decoder)
         talloc_free(p->decoder->f);
     p->decoder = NULL;
     p->video_plane = false;
+    p->native_audio = false;
 
     reset_decoder(p);
     p->has_broken_packet_pts = -10; // needs 10 packets to reach decision
@@ -642,6 +656,8 @@ static bool reinit_decoder(struct priv *p)
 
     for (int n = 0; n < list->num_entries; n++) {
         struct mp_decoder_entry *sel = &list->entries[n];
+        if (has_failed_before(p, sel->decoder))
+            continue;
         MP_VERBOSE(p, "Opening decoder %s\n", sel->decoder);
 
         const struct mp_decoder_fns *decoder_driver = driver;
@@ -657,6 +673,9 @@ static bool reinit_decoder(struct priv *p)
 #endif
         p->decoder = decoder_driver->create(p->decf, p->codec, sel->decoder);
         if (p->decoder) {
+            p->native_audio = decoder_driver != driver;
+            if (p->native_audio)
+                mp_filter_set_error_handler(p->decoder->f, p->decf);
             p->codec->decoder = talloc_strdup(p->codec, sel->decoder);
             p->codec->decoder_desc = talloc_strdup(p->codec, sel->desc && sel->desc[0] ? sel->desc : NULL);
             MP_VERBOSE(p, "Selected decoder: %s", sel->decoder);
@@ -1245,6 +1264,7 @@ static void feed_packet(struct priv *p)
 
     mp_pin_in_write(p->decoder->f->pins[0], p->packet);
     p->packet_fed = true;
+    p->eof_fed = !packet;
     p->packet = MP_NO_FRAME;
 
     p->packets_without_output += 1;
@@ -1400,6 +1420,23 @@ static void update_queue_config(struct priv *p)
     mp_async_queue_set_config(p->queue, cfg);
 }
 
+static void replace_failed_decoder(struct priv *p)
+{
+    MP_WARN(p, "Decoder %s failed, trying the next one.\n", p->codec->decoder);
+    MP_TARRAY_APPEND(p, p->failed_decoders, p->num_failed_decoders,
+                     talloc_strdup(p, p->codec->decoder));
+
+    struct demux_packet *segment = p->new_segment;
+    struct mp_frame packet = p->eof_fed ? MP_EOF_FRAME : p->packet;
+    p->new_segment = NULL;
+    p->packet = MP_NO_FRAME;
+
+    reinit_decoder(p);
+
+    p->new_segment = segment;
+    p->packet = packet;
+}
+
 static void decf_process(struct mp_filter *f)
 {
     struct priv *p = f->priv;
@@ -1407,6 +1444,9 @@ static void decf_process(struct mp_filter *f)
 
     if (m_config_cache_update(p->opt_cache))
         update_queue_config(p);
+
+    if (p->native_audio && mp_filter_has_failed(p->decoder->f))
+        replace_failed_decoder(p);
 
     feed_packet(p);
     read_frame(p);
