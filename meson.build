@@ -30,7 +30,11 @@ libswscale = dependency('libswscale', version: '>= 7.5.100')
 libplacebo = dependency('libplacebo', version: '>=7.387.0',
                 default_options: ['default_library=static', 'demos=false'])
 
-if meson.is_cross_build()
+if get_option('ass-renderer') == 'betterass'
+    libass = subproject('betterass', default_options: ['default_library=static']).get_variable('betterass_dep')
+    ass_render_ahead = true
+    ass_threads = true
+elif meson.is_cross_build()
     libass = dependency('libass', version: '>= 0.12.2')
     ass_render_ahead = meson.get_compiler('c').has_function('ass_set_stateless', dependencies: libass)
     ass_threads = meson.get_compiler('c').has_function('ass_set_threads', dependencies: libass)
