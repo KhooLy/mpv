@@ -1,2 +1,2 @@
-make `--audio-spdif=auto` and `--audio-ac3-transcode=auto` detect output support with `--ao=pipewire`, `pulse` and `alsa`
+make `--audio-spdif=auto` and `--audio-ac3-transcode=auto` detect what the audio output supports on all platforms
 make the `platform-caps` property available outside of Android

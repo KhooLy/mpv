@@ -40,6 +40,7 @@
 #include "osdep/timer.h"
 #include "osdep/io.h"
 #include "osdep/strnlen.h"
+#include "osdep/threads.h"
 #include "ao_wasapi.h"
 
 #ifdef _MSC_VER
@@ -1019,6 +1020,99 @@ exit_label:
     talloc_free(d);
     destroy_enumerator(enumerator);
     return deviceID;
+}
+
+static mp_static_mutex last_caps_mu = MP_STATIC_MUTEX_INITIALIZER;
+static struct {
+    wchar_t id[256];
+    struct ao_caps caps;
+} last_caps;
+
+static bool probe_exclusive(struct ao *ao, IAudioClient *client, int format,
+                            int samplerate, int channels, bool *in_use)
+{
+    struct wasapi_sample_fmt fmts[MP_ARRAY_SIZE(wasapi_formats)];
+    wasapi_get_best_sample_formats(format, fmts);
+    struct mp_chmap chmap;
+    mp_chmap_from_channels(&chmap, channels);
+    mp_chmap_reorder_to_waveext(&chmap);
+
+    WAVEFORMATEXTENSIBLE wformat;
+    set_waveformat(&wformat, &fmts[0], samplerate, &chmap);
+    HRESULT hr = IAudioClient_IsFormatSupported(client, AUDCLNT_SHAREMODE_EXCLUSIVE,
+                                                &wformat.Format, NULL);
+    MP_VERBOSE(ao, "Probing %s -> %s\n", waveformat_to_str(&wformat.Format),
+               mp_format_res_str(hr));
+    *in_use |= hr == AUDCLNT_E_DEVICE_IN_USE;
+    return hr == S_OK;
+}
+
+static int shared_channels(IAudioClient *client)
+{
+    WAVEFORMATEX *mix;
+    if (FAILED(IAudioClient_GetMixFormat(client, &mix)))
+        return 2;
+    int channels = mix->nChannels;
+    CoTaskMemFree(mix);
+    return channels;
+}
+
+bool wasapi_get_caps(struct ao *ao, struct ao_caps *caps)
+{
+#if HAVE_UWP
+    return false;
+#else
+    bool com = SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED));
+    bool ok = false, in_use = false;
+    IMMDevice *device = NULL;
+    IAudioClient *client = NULL;
+
+    LPWSTR id = wasapi_find_deviceID(ao);
+    if (!id || !load_device(ao->log, &device, id))
+        goto done;
+    HRESULT hr = IMMDeviceActivator_Activate(device, &IID_IAudioClient,
+                                             CLSCTX_INPROC_SERVER, NULL,
+                                             (void **)&client);
+    if (FAILED(hr)) {
+        MP_VERBOSE(ao, "Can't query device: %s\n", mp_HRESULT_to_str(hr));
+        goto done;
+    }
+
+    caps->ac3 = probe_exclusive(ao, client, AF_FORMAT_S_AC3, 48000, 2, &in_use);
+    caps->dts = probe_exclusive(ao, client, AF_FORMAT_S_DTS, 48000, 2, &in_use);
+    caps->eac3 = probe_exclusive(ao, client, AF_FORMAT_S_EAC3, 192000, 2, &in_use);
+    caps->dtshd = probe_exclusive(ao, client, AF_FORMAT_S_DTSHD, 192000, 8, &in_use);
+    caps->truehd = probe_exclusive(ao, client, AF_FORMAT_S_TRUEHD, 192000, 8, &in_use);
+    if (ao->init_flags & AO_INIT_EXCLUSIVE) {
+        if (probe_exclusive(ao, client, AF_FORMAT_S16, 48000, 8, &in_use)) {
+            caps->max_channels = 8;
+        } else if (probe_exclusive(ao, client, AF_FORMAT_S16, 48000, 6, &in_use)) {
+            caps->max_channels = 6;
+        }
+    } else {
+        caps->max_channels = shared_channels(client);
+    }
+
+    mp_mutex_lock(&last_caps_mu);
+    if (!in_use) {
+        ok = true;
+        _snwprintf(last_caps.id, MP_ARRAY_SIZE(last_caps.id) - 1, L"%ls", id);
+        last_caps.caps = *caps;
+    } else if (wcscmp(last_caps.id, id) == 0) {
+        MP_VERBOSE(ao, "Device in use, keeping previous caps.\n");
+        ok = true;
+        *caps = last_caps.caps;
+    }
+    mp_mutex_unlock(&last_caps_mu);
+
+done:
+    SAFE_RELEASE(client);
+    SAFE_RELEASE(device);
+    talloc_free(id);
+    if (com)
+        CoUninitialize();
+    return ok;
+#endif
 }
 
 bool wasapi_thread_init(struct ao *ao)

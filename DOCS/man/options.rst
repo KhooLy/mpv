@@ -2201,7 +2201,9 @@ Audio
     direct playback queries. With ``--ao=pipewire`` and ``--ao=pulse`` it uses
     the codecs enabled for the sink, and with ``--ao=alsa`` the capabilities
     (ELD) reported by the HDMI device, which requires selecting an ``hdmi``,
-    ``hw`` or ``plughw`` device with ``--audio-device``. If the output cannot be
+    ``hw`` or ``plughw`` device with ``--audio-device``. With ``--ao=wasapi``
+    the device is asked for each format. ``--ao=coreaudio`` can only detect
+    AC3. If the output cannot be
     queried, nothing is passed through.
     With ``--ao=avfoundation``, ``auto`` selects ``ac3,eac3``: the system
     decodes them itself when the output cannot take them, and keeps Dolby
