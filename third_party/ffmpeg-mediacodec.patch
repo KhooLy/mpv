@@ -91,10 +91,18 @@ index 5382302..76bce69 100644
   * Release a MediaCodec buffer and render it at the given time to the surface
   * that is associated with the decoder. The timestamp must be within one second
 diff --git a/libavcodec/mediacodec_wrapper.c b/libavcodec/mediacodec_wrapper.c
-index d0edce2..8431e02 100644
+index d0edce2..b6f7b05 100644
 --- a/libavcodec/mediacodec_wrapper.c
 +++ b/libavcodec/mediacodec_wrapper.c
-@@ -54,6 +54,10 @@ struct JNIAMediaCodecListFields {
+@@ -22,6 +22,7 @@
+ 
+ #include <dlfcn.h>
+ #include <jni.h>
++#include <math.h>
+ #include <stdbool.h>
+ #include <media/NdkMediaFormat.h>
+ #include <media/NdkMediaCodec.h>
+@@ -54,6 +55,13 @@ struct JNIAMediaCodecListFields {
      jclass codec_capabilities_class;
      jfieldID color_formats_id;
      jfieldID profile_levels_id;
@@ -102,10 +110,13 @@ index d0edce2..8431e02 100644
 +
 +    jclass video_capabilities_class;
 +    jmethodID are_size_and_rate_supported_id;
++    jmethodID is_size_supported_id;
++    jmethodID get_width_alignment_id;
++    jmethodID get_height_alignment_id;
  
      jclass codec_profile_level_class;
      jfieldID profile_id;
-@@ -79,6 +83,10 @@ static const struct FFJniField jni_amediacodeclist_mapping[] = {
+@@ -79,6 +87,13 @@ static const struct FFJniField jni_amediacodeclist_mapping[] = {
      { "android/media/MediaCodecInfo$CodecCapabilities", NULL, NULL, FF_JNI_CLASS, OFFSET(codec_capabilities_class), 1 },
          { "android/media/MediaCodecInfo$CodecCapabilities", "colorFormats", "[I", FF_JNI_FIELD, OFFSET(color_formats_id), 1 },
          { "android/media/MediaCodecInfo$CodecCapabilities", "profileLevels", "[Landroid/media/MediaCodecInfo$CodecProfileLevel;", FF_JNI_FIELD, OFFSET(profile_levels_id), 1 },
@@ -113,10 +124,13 @@ index d0edce2..8431e02 100644
 +
 +    { "android/media/MediaCodecInfo$VideoCapabilities", NULL, NULL, FF_JNI_CLASS, OFFSET(video_capabilities_class), 0 },
 +        { "android/media/MediaCodecInfo$VideoCapabilities", "areSizeAndRateSupported", "(IID)Z", FF_JNI_METHOD, OFFSET(are_size_and_rate_supported_id), 0 },
++        { "android/media/MediaCodecInfo$VideoCapabilities", "isSizeSupported", "(II)Z", FF_JNI_METHOD, OFFSET(is_size_supported_id), 0 },
++        { "android/media/MediaCodecInfo$VideoCapabilities", "getWidthAlignment", "()I", FF_JNI_METHOD, OFFSET(get_width_alignment_id), 0 },
++        { "android/media/MediaCodecInfo$VideoCapabilities", "getHeightAlignment", "()I", FF_JNI_METHOD, OFFSET(get_height_alignment_id), 0 },
  
      { "android/media/MediaCodecInfo$CodecProfileLevel", NULL, NULL, FF_JNI_CLASS, OFFSET(codec_profile_level_class), 1 },
          { "android/media/MediaCodecInfo$CodecProfileLevel", "profile", "I", FF_JNI_FIELD, OFFSET(profile_id), 1 },
-@@ -208,6 +216,11 @@ struct JNIAMediaCodecFields {
+@@ -208,6 +223,11 @@ struct JNIAMediaCodecFields {
  
      jmethodID set_input_surface_id;
      jmethodID signal_end_of_input_stream_id;
@@ -128,7 +142,7 @@ index d0edce2..8431e02 100644
  
      jclass mediainfo_class;
  
-@@ -261,6 +274,11 @@ static const struct FFJniField jni_amediacodec_mapping[] = {
+@@ -261,6 +281,11 @@ static const struct FFJniField jni_amediacodec_mapping[] = {
  
          { "android/media/MediaCodec", "setInputSurface", "(Landroid/view/Surface;)V", FF_JNI_METHOD, OFFSET(set_input_surface_id), 0 },
          { "android/media/MediaCodec", "signalEndOfInputStream", "()V", FF_JNI_METHOD, OFFSET(signal_end_of_input_stream_id), 0 },
@@ -140,17 +154,48 @@ index d0edce2..8431e02 100644
  
      { "android/media/MediaCodec$BufferInfo", NULL, NULL, FF_JNI_CLASS, OFFSET(mediainfo_class), 1 },
  
-@@ -481,7 +499,8 @@ int ff_AMediaCodecProfile_getProfileFromAVCodecContext(AVCodecContext *avctx)
+@@ -481,7 +506,39 @@ int ff_AMediaCodecProfile_getProfileFromAVCodecContext(AVCodecContext *avctx)
      return -1;
  }
  
 -char *ff_AMediaCodecList_getCodecNameByType(const char *mime, int profile, int encoder, void *log_ctx)
++static int size_and_rate_supported(JNIEnv *env, jobject caps,
++                                   const struct JNIAMediaCodecListFields *jfields,
++                                   int width, int height, double frame_rate,
++                                   void *log_ctx)
++{
++    int width_alignment, height_alignment, supported;
++
++    width_alignment = (*env)->CallIntMethod(env, caps, jfields->get_width_alignment_id);
++    if (ff_jni_exception_check(env, 1, log_ctx) < 0)
++        return AVERROR_EXTERNAL;
++    height_alignment = (*env)->CallIntMethod(env, caps, jfields->get_height_alignment_id);
++    if (ff_jni_exception_check(env, 1, log_ctx) < 0)
++        return AVERROR_EXTERNAL;
++
++    width_alignment = FFMAX(width_alignment, 1);
++    height_alignment = FFMAX(height_alignment, 1);
++    width = (width + width_alignment - 1) / width_alignment * width_alignment;
++    height = (height + height_alignment - 1) / height_alignment * height_alignment;
++
++    if (frame_rate < 1)
++        supported = (*env)->CallBooleanMethod(env, caps, jfields->is_size_supported_id,
++                                              width, height);
++    else
++        supported = (*env)->CallBooleanMethod(env, caps,
++                                              jfields->are_size_and_rate_supported_id,
++                                              width, height, floor(frame_rate));
++    if (ff_jni_exception_check(env, 1, log_ctx) < 0)
++        return AVERROR_EXTERNAL;
++    return supported;
++}
++
 +static char *find_codec_name(const char *mime, int profile, int encoder, int allow_sw,
 +                             AVCodecContext *avctx, void *log_ctx)
  {
      int ret;
      int i;
-@@ -503,6 +522,7 @@ char *ff_AMediaCodecList_getCodecNameByType(const char *mime, int profile, int e
+@@ -503,6 +560,7 @@ char *ff_AMediaCodecList_getCodecNameByType(const char *mime, int profile, int e
      jobject capabilities = NULL;
      jobject profile_level = NULL;
      jobjectArray profile_levels = NULL;
@@ -158,7 +203,7 @@ index d0edce2..8431e02 100644
  
      JNI_GET_ENV_OR_RETURN(env, log_ctx, NULL);
  
-@@ -549,7 +569,7 @@ char *ff_AMediaCodecList_getCodecNameByType(const char *mime, int profile, int e
+@@ -549,7 +607,7 @@ char *ff_AMediaCodecList_getCodecNameByType(const char *mime, int profile, int e
                  goto done;
              }
  
@@ -167,12 +212,15 @@ index d0edce2..8431e02 100644
                  goto done_with_info;
              }
          }
-@@ -637,6 +657,31 @@ char *ff_AMediaCodecList_getCodecNameByType(const char *mime, int profile, int e
+@@ -637,6 +695,38 @@ char *ff_AMediaCodecList_getCodecNameByType(const char *mime, int profile, int e
                  }
              }
  
 +            if (found_codec && jfields.get_video_capabilities_id &&
 +                jfields.are_size_and_rate_supported_id &&
++                jfields.is_size_supported_id &&
++                jfields.get_width_alignment_id &&
++                jfields.get_height_alignment_id &&
 +                avctx && avctx->codec_type == AVMEDIA_TYPE_VIDEO &&
 +                avctx->width > 0 && avctx->height > 0 &&
 +                avctx->framerate.num > 0 && avctx->framerate.den > 0)
@@ -185,12 +233,16 @@ index d0edce2..8431e02 100644
 +                if (video_capabilities) {
 +                    const double frame_rate =
 +                        (double)avctx->framerate.num / avctx->framerate.den;
-+                    found_codec = (*env)->CallBooleanMethod(
-+                        env, video_capabilities,
-+                        jfields.are_size_and_rate_supported_id,
-+                        avctx->width, avctx->height, frame_rate);
-+                    if (ff_jni_exception_check(env, 1, log_ctx) < 0)
++                    ret = size_and_rate_supported(env, video_capabilities, &jfields,
++                                                  avctx->width, avctx->height,
++                                                  frame_rate, log_ctx);
++                    if (!ret && avctx->width < avctx->height)
++                        ret = size_and_rate_supported(env, video_capabilities, &jfields,
++                                                      avctx->height, avctx->width,
++                                                      frame_rate, log_ctx);
++                    if (ret < 0)
 +                        goto done;
++                    found_codec = ret;
 +                    (*env)->DeleteLocalRef(env, video_capabilities);
 +                    video_capabilities = NULL;
 +                }
@@ -199,7 +251,7 @@ index d0edce2..8431e02 100644
  done_with_type:
              (*env)->DeleteLocalRef(env, profile_levels);
              profile_levels = NULL;
-@@ -676,6 +721,7 @@ done:
+@@ -676,6 +766,7 @@ done:
      (*env)->DeleteLocalRef(env, capabilities);
      (*env)->DeleteLocalRef(env, profile_level);
      (*env)->DeleteLocalRef(env, profile_levels);
@@ -207,7 +259,7 @@ index d0edce2..8431e02 100644
  
      av_freep(&supported_type);
  
-@@ -689,6 +735,15 @@ done:
+@@ -689,6 +780,15 @@ done:
      return name;
  }
  
@@ -223,7 +275,7 @@ index d0edce2..8431e02 100644
  static FFAMediaFormat *mediaformat_jni_new(void)
  {
      JNIEnv *env = NULL;
-@@ -1862,6 +1917,47 @@ static int mediacodec_jni_signalEndOfInputStream(FFAMediaCodec *ctx)
+@@ -1862,6 +1962,47 @@ static int mediacodec_jni_signalEndOfInputStream(FFAMediaCodec *ctx)
      return 0;
  }
  
@@ -271,7 +323,7 @@ index d0edce2..8431e02 100644
  static int mediacodec_jni_setAsyncNotifyCallback(FFAMediaCodec *codec,
                                                   const FFAMediaCodecOnAsyncNotifyCallback *callback,
                                                   void *userdata)
-@@ -1929,6 +2025,7 @@ static const FFAMediaCodec media_codec_jni = {
+@@ -1929,6 +2070,7 @@ static const FFAMediaCodec media_codec_jni = {
      .getConfigureFlagEncode = mediacodec_jni_getConfigureFlagEncode,
      .cleanOutputBuffers = mediacodec_jni_cleanOutputBuffers,
      .signalEndOfInputStream = mediacodec_jni_signalEndOfInputStream,
@@ -279,7 +331,7 @@ index d0edce2..8431e02 100644
      .setAsyncNotifyCallback = mediacodec_jni_setAsyncNotifyCallback,
  };
  
-@@ -1961,6 +2058,7 @@ typedef struct FFAMediaCodecNdk {
+@@ -1961,6 +2103,7 @@ typedef struct FFAMediaCodecNdk {
      // Available since API level 26.
      media_status_t (*setInputSurface)(AMediaCodec*, ANativeWindow *);
      media_status_t (*signalEndOfInputStream)(AMediaCodec *);
@@ -287,7 +339,7 @@ index d0edce2..8431e02 100644
      media_status_t (*setAsyncNotifyCallback)(AMediaCodec *,
              struct AMediaCodecOnAsyncNotifyCallback callback, void *userdata);
  } FFAMediaCodecNdk;
-@@ -2201,6 +2299,7 @@ static inline FFAMediaCodec *ndk_codec_create(int method, const char *arg) {
+@@ -2201,6 +2344,7 @@ static inline FFAMediaCodec *ndk_codec_create(int method, const char *arg) {
      GET_SYMBOL(setInputSurface)
      GET_SYMBOL(signalEndOfInputStream)
      GET_SYMBOL(setAsyncNotifyCallback)
@@ -295,7 +347,7 @@ index d0edce2..8431e02 100644
  
  #undef GET_SYMBOL
  
-@@ -2456,6 +2555,24 @@ static int mediacodec_ndk_cleanOutputBuffers(FFAMediaCodec *ctx)
+@@ -2456,6 +2600,24 @@ static int mediacodec_ndk_cleanOutputBuffers(FFAMediaCodec *ctx)
      return 0;
  }
  
@@ -320,7 +372,7 @@ index d0edce2..8431e02 100644
  static int mediacodec_ndk_signalEndOfInputStream(FFAMediaCodec *ctx)
  {
      FFAMediaCodecNdk *codec = (FFAMediaCodecNdk *)ctx;
-@@ -2625,6 +2742,7 @@ static const FFAMediaCodec media_codec_ndk = {
+@@ -2625,6 +2787,7 @@ static const FFAMediaCodec media_codec_ndk = {
      .getConfigureFlagEncode = mediacodec_ndk_getConfigureFlagEncode,
      .cleanOutputBuffers = mediacodec_ndk_cleanOutputBuffers,
      .signalEndOfInputStream = mediacodec_ndk_signalEndOfInputStream,

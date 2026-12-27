@@ -16,11 +16,12 @@ behavior:
   and `MediaCodecUtil.getAlternativeCodecMimeType()`: `video/dolby-vision`
   is tried first, with the Android DV profile in the `MediaFormat`. Only
   profiles 4 and 8 (HEVC), 9 (AVC) and 10 (AV1, except full-range PQ) have a
-  base-layer alternative. Profiles 5 and 7 never fall back, since their base
-  layer is not a displayable stream;
-- `prefer_base_layer` goes straight to that alternative decoder, as Media3
-  does when the display does not advertise Dolby Vision. mpv sets it
-  automatically on Android after querying the default display;
+  base-layer alternative. Unlike Media3, profile 7 also falls back to HEVC when
+  the stream signals a compatible base layer. Profile 5 never falls back on its
+  own, since its base layer is not a displayable stream;
+- `dovi_mode=base_layer` goes straight to that alternative decoder, as Media3
+  does when the display does not advertise Dolby Vision. mpv sets `dovi_mode`
+  from `--hwdec-dolby-vision` and the capabilities of the default display;
 - mastering display and content light level metadata are passed as
   `hdr-static-info`, together with `frame-rate` and `priority=0`, like
   Media3's `MediaFormatUtil.maybeSetColorInfo()`;
@@ -31,7 +32,9 @@ behavior:
   decoder handles the stream;
 - `tone_map_to_sdr` requests MediaCodec HDR-to-SDR output
   (`--vd-lavc-o=tone_map_to_sdr=1`);
-- codec selection also checks `VideoCapabilities.areSizeAndRateSupported()`;
+- codec selection also checks `VideoCapabilities.areSizeAndRateSupported()`,
+  with the size aligned, the frame rate rounded down and portrait sizes retried
+  as landscape;
 - H.264/HEVC streams without extradata (MPEG-TS, raw Annex B) are configured
   without `csd-*` buffers, so MediaCodec picks the parameter sets up in-band
   instead of failing to open.
