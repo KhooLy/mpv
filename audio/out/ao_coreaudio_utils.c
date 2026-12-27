@@ -351,6 +351,32 @@ coreaudio_error:
     return false;
 }
 
+bool ca_get_caps(struct ao *ao, struct ao_caps *caps)
+{
+    AudioDeviceID device;
+    if (ca_select_device(ao, ao->device, &device) != noErr)
+        return false;
+
+    AudioStreamID *streams;
+    size_t n_streams;
+    OSStatus err = CA_GET_ARY_O(device, kAudioDevicePropertyStreams,
+                                &streams, &n_streams);
+    CHECK_CA_ERROR("could not get streams");
+
+    for (int n = 0; n < n_streams; n++) {
+        AudioStreamBasicDescription asbd;
+        err = CA_GET(streams[n], kAudioStreamPropertyVirtualFormat, &asbd);
+        if (err == noErr)
+            caps->max_channels = MPMAX(caps->max_channels, (int)asbd.mChannelsPerFrame);
+        caps->ac3 |= ca_stream_supports_compressed(ao, streams[n]);
+    }
+    talloc_free(streams);
+    return true;
+
+coreaudio_error:
+    return false;
+}
+
 OSStatus ca_lock_device(AudioDeviceID device, pid_t *pid)
 {
     *pid = getpid();

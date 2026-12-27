@@ -583,6 +583,7 @@ const struct ao_driver audio_out_coreaudio = {
     .name           = "coreaudio",
     .uninit         = uninit,
     .init           = init,
+    .get_caps       = ca_get_caps,
     .control        = control,
     .reset          = reset,
     .start          = start,
