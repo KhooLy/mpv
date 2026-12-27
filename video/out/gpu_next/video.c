@@ -109,6 +109,9 @@ struct mppl_video {
     struct ra_hwdec_ctx hwdec_ctx;
     struct hwdec_slot hwdec;
     struct hwdec_slot el_hwdec;
+    struct ra_hwdec *hwdec_overlay;
+    uint64_t hwdec_overlay_id;
+    pl_tex hole;
     struct timer_pool *sw_upload_timer;
     struct mp_pass_perf sw_upload_perf;
 
@@ -550,6 +553,9 @@ static void update_overlays(struct mppl_video *p, struct mp_osd_res res,
     }
 
     double pts = src ? src->pts : 0;
+    if (src && pts != MP_NOPTS_VALUE && p->hwdec_overlay &&
+        p->hwdec_overlay->driver->overlay_pts)
+        pts = p->hwdec_overlay->driver->overlay_pts(p->hwdec_overlay, pts);
     int div[2];
     mp_get_3d_side_by_side(stereo_mode, div);
     res.w /= div[0];
@@ -1439,12 +1445,37 @@ static void reset_queue(struct mppl_video *p)
     p->flush_cache = true;
 }
 
+static void set_overlay(struct mppl_video *p, struct ra_hwdec *hwdec)
+{
+    if (p->hwdec_overlay == hwdec)
+        return;
+    if (p->hwdec_overlay)
+        p->hwdec_overlay->driver->overlay_frame(p->hwdec_overlay, NULL, NULL, NULL, true);
+    if (hwdec) {
+        MP_VERBOSE(p, "Video is shown by %s, only drawing subtitles and OSD\n",
+                   hwdec->driver->name);
+        reset_queue(p);
+    }
+    p->hwdec_overlay = hwdec;
+    p->hwdec_overlay_id = 0;
+}
+
+static struct ra_hwdec *find_overlay(struct mppl_video *p, struct mp_image *mpi)
+{
+    struct ra_hwdec *hwdec = mpi ? ra_hwdec_get(&p->hwdec_ctx, mpi->imgfmt) : NULL;
+    return hwdec && hwdec->driver->overlay_frame ? hwdec : NULL;
+}
+
 void mppl_video_begin_frame(struct mppl_video *p, struct vo_frame *frame,
                             struct pl_color_space display_csp, float display_ref_luma)
 {
     update_options(p);
     p->display_csp = display_csp;
     p->display_ref_luma = display_ref_luma;
+
+    set_overlay(p, find_overlay(p, frame->current));
+    if (p->hwdec_overlay)
+        return;
 
     struct frame_params fpar = get_frame_params(p, frame);
     bool can_interpolate = fpar.can_interpolate;
@@ -1562,6 +1593,9 @@ static struct pl_color_space get_target_csp(struct mppl_video *p, bool *unknown,
 enum mppl_video_hint mppl_video_get_target_hint(struct mppl_video *p, struct vo_frame *frame,
                                                 struct pl_color_space *out_hint)
 {
+    if (p->hwdec_overlay)
+        return MPPL_VIDEO_HINT_NONE;
+
     const struct gl_video_opts *opts = p->opts_cache->opts;
     bool target_unknown;
     float target_ref_luma;
@@ -1686,6 +1720,9 @@ bool mppl_video_get_hdr_metadata(struct mppl_video *p, struct pl_hdr_metadata *o
 
 void mppl_video_skip_frame(struct mppl_video *p, struct vo_frame *frame)
 {
+    if (p->hwdec_overlay)
+        return;
+
     struct frame_params fpar = get_frame_params(p, frame);
     if (frame->current) {
         // Advance the queue state to the current PTS to discard unused frames
@@ -1697,6 +1734,53 @@ void mppl_video_skip_frame(struct mppl_video *p, struct vo_frame *frame)
         );
         pl_queue_update(p->queue, NULL, &qparams);
     }
+}
+
+static void clear_around_overlay(struct mppl_video *p, const struct pl_swapchain_frame *swframe)
+{
+    pl_tex fbo = swframe->fbo;
+    int w = fbo->params.w, h = fbo->params.h;
+    struct mp_rect rc = p->dst;
+    const float hole[4] = {0};
+
+    if (!mp_rect_intersection(&rc, &(struct mp_rect){0, 0, w, h}))
+        rc = (struct mp_rect){0};
+    if (mp_rect_w(rc) == w && mp_rect_h(rc) == h) {
+        pl_tex_clear(p->gpu, fbo, hole);
+        return;
+    }
+
+    const struct gl_video_opts *opts = p->opts_cache->opts;
+    struct m_color c = opts->background_color;
+    float a = c.a / 255.0f;
+    pl_tex_clear(p->gpu, fbo, (float[4]){c.r / 255.0f * a, c.g / 255.0f * a, c.b / 255.0f * a, a});
+    if (!mp_rect_w(rc) || !mp_rect_h(rc))
+        return;
+
+    pl_fmt fmt = pl_find_fmt(p->gpu, PL_FMT_UNORM, 4, 8, 8, PL_FMT_CAP_BLITTABLE);
+    if (!fmt || !pl_tex_recreate(p->gpu, &p->hole, pl_tex_params(
+            .w = 1,
+            .h = 1,
+            .format = fmt,
+            .blit_src = true,
+            .blit_dst = true,
+        )))
+    {
+        MP_ERR(p, "Failed clearing the video area!\n");
+        return;
+    }
+    if (swframe->flipped) {
+        int y0 = rc.y0;
+        rc.y0 = h - rc.y1;
+        rc.y1 = h - y0;
+    }
+    pl_tex_clear(p->gpu, p->hole, hole);
+    pl_tex_blit(p->gpu, pl_tex_blit_params(
+        .src = p->hole,
+        .dst = fbo,
+        .src_rc = {0, 0, 0, 1, 1, 1},
+        .dst_rc = {rc.x0, rc.y0, 0, rc.x1, rc.y1, 1},
+    ));
 }
 
 // Render a frame to a target. hint is the color space requested for the
@@ -1779,7 +1863,7 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
     }
     stats_time_start(p->stats, "osd-update");
     update_overlays(p, p->osd_res,
-                    (frame->current && opts->blend_subs) ? OSD_DRAW_OSD_ONLY : 0,
+                    (frame->current && opts->blend_subs && !p->hwdec_overlay) ? OSD_DRAW_OSD_ONLY : 0,
                     PL_OVERLAY_COORDS_DST_FRAME, &p->osd_state, &target, frame->current,
                     frame->current ? frame->current->params.stereo3d : 0, get_ref_luma(p));
     stats_time_end(p->stats, "osd-update");
@@ -1787,7 +1871,14 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
     update_tm_viz(&pars->color_map_params, &target);
 
     struct pl_frame_mix mix = {0};
-    if (frame->current) {
+    if (p->hwdec_overlay) {
+        p->hwdec_overlay->driver->overlay_frame(p->hwdec_overlay, frame->current,
+                                                &p->src, &p->dst,
+                                                frame->frame_id != p->hwdec_overlay_id);
+        p->hwdec_overlay_id = frame->frame_id;
+        clear_around_overlay(p, swframe);
+        params.border = PL_CLEAR_SKIP;
+    } else if (frame->current) {
         // Update queue state
         double pts = frame_queue_pts(p, frame);
         struct pl_queue_params qparams = *pl_queue_params(
@@ -2290,6 +2381,7 @@ void mppl_video_reset(struct mppl_video *p)
 // Drop the queued frames and what was mapped for them.
 void mppl_video_flush(struct mppl_video *p)
 {
+    set_overlay(p, NULL);
     reset_queue(p);
     slot_uninit(p, &p->hwdec);
     slot_uninit(p, &p->el_hwdec);
@@ -2513,8 +2605,10 @@ void mppl_video_uninit(struct mppl_video *p)
     for (int i = 0; i < p->num_user_hooks; i++)
         pl_mpv_user_shader_destroy(&p->user_hooks[i].hook);
 
+    pl_tex_destroy(p->gpu, &p->hole);
     timer_pool_destroy(p->sw_upload_timer);
 
+    set_overlay(p, NULL);
     slot_uninit(p, &p->hwdec);
     slot_uninit(p, &p->el_hwdec);
     ra_hwdec_ctx_uninit(&p->hwdec_ctx);
