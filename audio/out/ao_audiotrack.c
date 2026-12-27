@@ -631,8 +631,9 @@ static int unpack_raw(struct ao *ao, int len)
             p->header_len = 0;
 
             int64_t size = AV_RL32(p->header);
-            int64_t burst = AV_RL32(p->header + 4) * (int64_t)ao->sstride;
-            if (size + 8 <= burst && burst <= INT_MAX) {
+            int64_t samples = AV_RL32(p->header + 4);
+            int64_t burst = samples * ao->sstride;
+            if (size && size + 8 <= burst && samples <= ao->samplerate) {
                 p->burst_left = burst - 8;
                 p->payload_left = size;
             } else if (ao->sstride < 8) {
