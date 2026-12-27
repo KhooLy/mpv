@@ -20,21 +20,25 @@ index dfa48f6..1f0fe2a 100644
          ADD(pre, "#extension GL_ARB_shader_storage_buffer_object : enable\n");
      if (has_texel)
          ADD(pre, "#extension GL_ARB_texture_buffer_object : enable\n");
-@@ -405,6 +405,11 @@ static void generate_shaders(pl_dispatch dp,
+@@ -405,6 +405,15 @@ static void generate_shaders(pl_dispatch dp,
          if (gpu->limits.max_tex_3d_dim && gpu->glsl.version > 100)
              ADD(pre, "precision highp sampler3D; \n");
  
 +        if (gpu->glsl.compute)
-+            ADD(pre, "precision highp image2D; \n");
++            ADD(pre, "precision highp image2D; \n"
++                     "precision highp iimage2D; \n"
++                     "precision highp uimage2D; \n");
 +        if (gpu->glsl.compute && gpu->limits.max_tex_3d_dim)
-+            ADD(pre, "precision highp image3D; \n");
++            ADD(pre, "precision highp image3D; \n"
++                     "precision highp iimage3D; \n"
++                     "precision highp uimage3D; \n");
 +
          // Integer math has a good chance of caring about precision
          ADD(pre, "precision highp int; \n");
      }
-@@ -520,7 +525,7 @@ static void generate_shaders(pl_dispatch dp,
-             pl_tex tex = sd->binding.object;
+@@ -521,7 +530,7 @@ static void generate_shaders(pl_dispatch dp,
              const char *format = tex->params.format->glsl_format;
+             char prefix = sampler_prefixes[tex->params.format->type];
              int dims = pl_tex_params_dimension(tex->params);
 -            if (gpu->glsl.vulkan) {
 +            if (gpu->glsl.vulkan || gpu->glsl.gles) {
