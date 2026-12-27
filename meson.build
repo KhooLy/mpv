@@ -36,11 +36,13 @@ if get_option('ass-renderer') == 'betterass'
     ass_render_ahead = true
     ass_threads = true
     ass_pictures = true
+    ass_fast = true
 elif meson.is_cross_build()
     libass = dependency('libass', version: '>= 0.12.2')
     ass_render_ahead = meson.get_compiler('c').has_function('ass_set_stateless', dependencies: libass)
     ass_pictures = false
     ass_gpu = false
+    ass_fast = false
     ass_threads = meson.get_compiler('c').has_function('ass_set_threads', dependencies: libass)
 else
     libass = subproject('libass').get_variable('libass_dep')
@@ -48,6 +50,7 @@ else
     ass_threads = false
     ass_gpu = false
     ass_pictures = false
+    ass_fast = false
 endif
 
 # the dependency order of libass -> ffmpeg is necessary due to
@@ -363,6 +366,7 @@ features += {'ass-render-ahead': ass_render_ahead}
 features += {'ass-threads': ass_threads}
 features += {'ass-pictures': ass_pictures}
 features += {'ass-gpu': ass_gpu}
+features += {'ass-fast': ass_fast}
 if features['ass-gpu']
     sources += files('video/out/gpu_next/ass.c')
 endif

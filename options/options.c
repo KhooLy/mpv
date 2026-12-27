@@ -349,6 +349,7 @@ const struct m_sub_options mp_subtitle_sub_opts = {
         {"sub-ass-prune-delay", OPT_DOUBLE(ass_prune_delay), M_RANGE(-1.0, 10000.0)},
         {"sub-ass-render-threads", OPT_INT(ass_render_threads), M_RANGE(-1, 4)},
         {"sub-ass-frame-threads", OPT_INT(ass_frame_threads), M_RANGE(-1, 16)},
+        {"sub-ass-fast", OPT_BOOL(ass_fast)},
         {"sub-ass-adaptive-scale", OPT_BOOL(ass_adaptive_scale)},
         {"sub-ass-render-scale", OPT_DOUBLE(ass_render_scale), M_RANGE(0.25, 1.0)},
         {"sub-ass-late-frames", OPT_DOUBLE(ass_late_frames), M_RANGE(-1, 2)},

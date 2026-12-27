@@ -2850,6 +2850,12 @@ Subtitles
     The CPU is always used for secondary subtitles, and with ``--blend-subs`` or
     a subtitle render scale below 1.
 
+``--sub-ass-fast=<yes|no>``
+    Draw moving ASS text from saved copies of its letters instead of drawing it
+    from scratch in every frame. Lighter on weak CPUs, and text can look slightly
+    different while it moves. Works with and without ``--sub-ass-gpu``. Has no
+    effect in builds that use libass instead of betterass. Default: no.
+
 ``--sub-ass-adaptive-scale=<yes|no>``
     Render ASS subtitles at a lower resolution while rendering is too slow to
     keep up with the video, and scale the result up. Text and effects get

@@ -132,6 +132,7 @@ struct mp_subtitle_opts {
     double ass_prune_delay;
     int ass_render_threads;
     int ass_frame_threads;
+    bool ass_fast;
     bool ass_adaptive_scale;
     double ass_render_scale;
     double ass_late_frames;
