@@ -33,6 +33,7 @@ enum sub_bitmap_format {
     SUBBITMAP_BGRA,     // IMGFMT_BGRA (MSB=A, LSB=B), scaled, premultiplied alpha
     SUBBITMAP_SUBRANDR, // contains `sbr_output_image`s, must be converted to
                         // SUBBITMAP_BGRA during packing
+    SUBBITMAP_ASS_GPU,
 
     SUBBITMAP_COUNT
 };
@@ -86,6 +87,8 @@ struct sub_bitmaps {
     //  SUBBITMAP_LIBASS: IMGFMT_Y8 (not the same, but compatible layout)
     // Other formats have this set to NULL.
     struct mp_image *packed;
+
+    struct ass_scene *scene;
 
     // Bounding box for the packed image. All parts will be within the bounding
     // box. (The origin of the box is at (0,0).)

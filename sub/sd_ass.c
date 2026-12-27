@@ -113,6 +113,8 @@ struct sd_ass_priv {
     int seen_table_size;
     bool check_animated;
     bool has_pictures, had_pictures;
+    bool had_scene;
+    struct sub_bitmap *scene_parts;
     double packed_pts;
 
     mp_mutex mu;
@@ -1396,6 +1398,32 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
     return res;
 }
 
+#if HAVE_ASS_GPU
+static void fill_scene(struct sd_ass_priv *ctx, ASS_Scene *scene, int changed,
+                       bool video_color_space, struct sub_bitmaps *res)
+{
+    const ASS_ScenePart *parts;
+    int n = scene ? ass_scene_parts(scene, &parts) : 0;
+    MP_TARRAY_GROW(ctx, ctx->scene_parts, n);
+    for (int i = 0; i < n; i++) {
+        ctx->scene_parts[i] = (struct sub_bitmap){
+            .x = parts[i].dst_x, .y = parts[i].dst_y,
+            .w = parts[i].w, .h = parts[i].h,
+            .dw = parts[i].w, .dh = parts[i].h,
+            .libass.color = parts[i].color,
+        };
+    }
+    *res = (struct sub_bitmaps){
+        .format = SUBBITMAP_ASS_GPU,
+        .parts = ctx->scene_parts,
+        .num_parts = n,
+        .scene = scene,
+        .change_id = changed,
+        .video_color_space = video_color_space,
+    };
+}
+#endif
+
 static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
                                        int format, double pts)
 {
@@ -1410,6 +1438,9 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
     struct sub_bitmaps *res = &(struct sub_bitmaps){0};
     double rs = 1.0;
     bool synced = false;
+#if HAVE_ASS_GPU
+    ASS_Scene *scene = NULL;
+#endif
 
     // Always update the osd_res
     struct mp_osd_res old_osd = ctx->osd;
@@ -1462,7 +1493,13 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
     }
     ass_set_storage_size(renderer, storage_w, storage_h);
 
-    bool async_ok = !no_ass && !ctx->has_pictures && opts->ass_prune_delay < 0 && opts->ass_render_threads != 0 &&
+    bool gpu = format == SUBBITMAP_ASS_GPU && !ctx->has_pictures && rs >= 1.0;
+    if (format == SUBBITMAP_ASS_GPU)
+        format = SUBBITMAP_LIBASS;
+    if (gpu)
+        workers_stop(sd);
+
+    bool async_ok = !gpu && !no_ass && !ctx->has_pictures && opts->ass_prune_delay < 0 && opts->ass_render_threads != 0 &&
                     (ctx->num_workers || opts->ass_render_threads > 0 ||
                      !converted || ctx->sync_ema > ASYNC_ENABLE_SEC);
     if (async_ok && !ctx->num_workers)
@@ -1491,9 +1528,27 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
 
     int changed;
     int64_t t0 = mp_time_ns();
+#if HAVE_ASS_GPU
+    ass_set_scenes(renderer, gpu);
+#endif
     ASS_Image *imgs = ass_render_frame(renderer, track, ts, &changed);
 #if HAVE_ASS_PICTURES
     ASS_Picture *pictures = ass_get_pictures(renderer);
+#if HAVE_ASS_GPU
+    if (gpu && pictures) {
+        gpu = false;
+        ctx->has_pictures = true;
+        ass_set_scenes(renderer, 0);
+        imgs = ass_render_frame(renderer, track, ts, &changed);
+        pictures = ass_get_pictures(renderer);
+    }
+    changed |= ctx->had_scene != gpu;
+    ctx->had_scene = gpu;
+    scene = gpu ? ass_get_scene(renderer) : NULL;
+    if (gpu) {
+        fill_scene(ctx, scene, changed, !converted, res);
+    } else
+#endif
     if (pictures) {
         mp_sub_packer_pack_pictures(ctx->packer, pictures, imgs,
                                     changed || !ctx->had_pictures, !converted, res);
@@ -1515,6 +1570,9 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
 done:
     // mangle_colors() modifies the color field, so copy the thing _before_.
     res = sub_bitmaps_copy(&ctx->copy_cache, res);
+#if HAVE_ASS_GPU
+    ass_scene_unref(scene);
+#endif
     upscale_parts(res, rs);
 
     if (synced && ctx->num_workers) {

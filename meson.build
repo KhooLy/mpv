@@ -32,6 +32,7 @@ libplacebo = dependency('libplacebo', version: '>=7.387.0',
 
 if get_option('ass-renderer') == 'betterass'
     libass = subproject('betterass', default_options: ['default_library=static']).get_variable('betterass_dep')
+    ass_gpu = subproject('betterass').get_variable('gpu')
     ass_render_ahead = true
     ass_threads = true
     ass_pictures = true
@@ -39,11 +40,13 @@ elif meson.is_cross_build()
     libass = dependency('libass', version: '>= 0.12.2')
     ass_render_ahead = meson.get_compiler('c').has_function('ass_set_stateless', dependencies: libass)
     ass_pictures = false
+    ass_gpu = false
     ass_threads = meson.get_compiler('c').has_function('ass_set_threads', dependencies: libass)
 else
     libass = subproject('libass').get_variable('libass_dep')
     ass_render_ahead = true
     ass_threads = false
+    ass_gpu = false
     ass_pictures = false
 endif
 
@@ -359,6 +362,10 @@ features += {'posix': posix}
 features += {'ass-render-ahead': ass_render_ahead}
 features += {'ass-threads': ass_threads}
 features += {'ass-pictures': ass_pictures}
+features += {'ass-gpu': ass_gpu}
+if features['ass-gpu']
+    sources += files('video/out/gpu_next/ass.c')
+endif
 features += {'dos-paths': win32, 'win32': win32}
 
 mswin_flags = ['-D_WIN32_WINNT=0x0A00', '-DWINVER=0x0A00', '-DUNICODE',

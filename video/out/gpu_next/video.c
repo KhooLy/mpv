@@ -29,6 +29,7 @@
 #include <libplacebo/utils/frame_queue.h>
 
 #include "video.h"
+#include "ass.h"
 #include "context.h"
 #include "config.h"
 #include "common/common.h"
@@ -103,6 +104,7 @@ struct mppl_video {
     struct mpv_global *global;
     struct stats_ctx *stats;
     struct osd_state *osd;
+    struct mppl_ass *ass;
     struct ra_ctx *ra_ctx;
     struct ra_hwdec_ctx hwdec_ctx;
     struct hwdec_slot hwdec;
@@ -204,6 +206,8 @@ const struct m_sub_options gl_next_conf = {
         {"image-subs-hdr-peak", OPT_CHOICE(image_subs_hdr_peak, {"sdr", PL_COLOR_SDR_WHITE},
             {"video", -1}, {"video-static", -2}, {"video-dynamic", -3}),  M_RANGE(10, 10000)},
         {"allow-delayed-peak-detect", OPT_BOOL(delayed_peak)},
+        {"sub-ass-gpu", OPT_CHOICE(ass_gpu,
+            {"no", MPPL_ASS_OFF}, {"yes", MPPL_ASS_ON}, {"auto", MPPL_ASS_AUTO})},
         {"border-background", OPT_CHOICE(border_background,
             {"none",  BACKGROUND_NONE},
             {"color", BACKGROUND_COLOR},
@@ -256,6 +260,7 @@ const struct m_sub_options gl_next_conf = {
     .defaults = &(struct gl_next_opts) {
         .tone_constants = { PL_TONE_MAP_CONSTANTS },
         .border_background = BACKGROUND_COLOR,
+        .ass_gpu = MPPL_ASS_AUTO,
         .background_blur_radius = 16.0f,
         .inter_preserve = true,
 #if PL_API_VER >= 418
@@ -494,7 +499,7 @@ static struct pl_color_space libass_overlay_color(struct mppl_video *p,
 }
 
 static void add_run_overlay(struct mppl_video *p, struct overlay_state *state,
-                            const struct osd_entry *entry,
+                            const struct osd_entry *entry, pl_tex tex,
                             const struct sub_bitmaps *item,
                             const struct pl_color_space *color, int start,
                             enum pl_overlay_coords coords)
@@ -502,7 +507,7 @@ static void add_run_overlay(struct mppl_video *p, struct overlay_state *state,
     MP_TARRAY_GROW(p, state->overlays, state->num_overlays);
     struct pl_overlay *ol = &state->overlays[state->num_overlays++];
     *ol = (struct pl_overlay) {
-        .tex = entry->tex,
+        .tex = tex,
         .parts = entry->parts + start,
         .num_parts = entry->num_parts - start,
         .color = *color,
@@ -514,11 +519,21 @@ static void add_run_overlay(struct mppl_video *p, struct overlay_state *state,
         ol->mode = PL_OVERLAY_NORMAL;
         ol->repr.alpha = PL_ALPHA_PREMULTIPLIED;
         break;
+    case SUBBITMAP_ASS_GPU:
     case SUBBITMAP_LIBASS:
         ol->mode = PL_OVERLAY_MONOCHROME;
         ol->repr.alpha = PL_ALPHA_INDEPENDENT;
         break;
     }
+}
+
+static bool wants_ass_gpu(struct mppl_video *p, const struct overlay_state *state)
+{
+#if HAVE_ASS_GPU
+    return state == &p->osd_state && mppl_ass_wanted(p->ass, p->next_opts->ass_gpu);
+#else
+    return false;
+#endif
 }
 
 static void update_overlays(struct mppl_video *p, struct mp_osd_res res,
@@ -536,17 +551,36 @@ static void update_overlays(struct mppl_video *p, struct mp_osd_res res,
     mp_get_3d_side_by_side(stereo_mode, div);
     res.w /= div[0];
     res.h /= div[1];
-    struct sub_bitmap_list *subs = osd_render(p->osd, res, pts, flags, mp_draw_sub_formats);
+    bool formats[SUBBITMAP_COUNT];
+    memcpy(formats, mp_draw_sub_formats, sizeof(formats));
+    formats[SUBBITMAP_ASS_GPU] = wants_ass_gpu(p, state);
+    struct sub_bitmap_list *subs = osd_render(p->osd, res, pts, flags, formats);
+
+    pl_tex atlas = NULL;
+#if HAVE_ASS_GPU
+    for (int n = 0; n < subs->num_items; n++) {
+        if (subs->items[n]->format == SUBBITMAP_ASS_GPU &&
+            !mppl_ass_draw(p->ass, subs->items[n], &atlas))
+        {
+            talloc_free(subs);
+            formats[SUBBITMAP_ASS_GPU] = false;
+            subs = osd_render(p->osd, res, pts, flags, formats);
+            break;
+        }
+    }
+#endif
 
     state->num_overlays = 0;
 
     for (int n = 0; n < subs->num_items; n++) {
         const struct sub_bitmaps *item = subs->items[n];
-        if (!item->num_parts || !item->packed)
+        bool on_gpu = item->format == SUBBITMAP_ASS_GPU;
+        if (!item->num_parts || (!item->packed && !on_gpu))
             continue;
         struct osd_entry *entry = &state->entries[item->render_index];
-        if (!upload_overlay_tex(p, entry, item))
+        if (!on_gpu && !upload_overlay_tex(p, entry, item))
             break;
+        pl_tex tex = on_gpu ? atlas : entry->tex;
 
         MP_TARRAY_GROW(p, entry->parts, item->num_parts * div[0] * div[1]);
         entry->num_parts = 0;
@@ -562,7 +596,7 @@ static void update_overlays(struct mppl_video *p, struct mp_osd_res res,
             // Emit pl_overlay per each distinct colorspace run
             if (start >= 0 && !pl_color_space_equal(&color, &part_color)) {
                 dup_stereo_parts(p, entry, start, res, div);
-                add_run_overlay(p, state, entry, item, &color, start, coords);
+                add_run_overlay(p, state, entry, tex, item, &color, start, coords);
                 start = -1;
             }
             if (start < 0) {
@@ -573,7 +607,7 @@ static void update_overlays(struct mppl_video *p, struct mp_osd_res res,
                 .src = { b->src_x, b->src_y, b->src_x + b->w, b->src_y + b->h },
                 .dst = { b->x, b->y, b->x + b->dw, b->y + b->dh },
             };
-            if (item->format == SUBBITMAP_LIBASS) {
+            if (item->format == SUBBITMAP_LIBASS || on_gpu) {
                 uint32_t c = b->libass.color;
                 part.color[0] = (c >> 24) / 255.0f;
                 part.color[1] = ((c >> 16) & 0xFF) / 255.0f;
@@ -584,7 +618,7 @@ static void update_overlays(struct mppl_video *p, struct mp_osd_res res,
         }
         if (start >= 0) {
             dup_stereo_parts(p, entry, start, res, div);
-            add_run_overlay(p, state, entry, item, &color, start, coords);
+            add_run_overlay(p, state, entry, tex, item, &color, start, coords);
         }
     }
 
@@ -2410,6 +2444,9 @@ void mppl_video_uninit(struct mppl_video *p)
     pl_gpu_finish(p->gpu);
 
     pl_queue_destroy(&p->queue); // destroy this first
+#if HAVE_ASS_GPU
+    mppl_ass_destroy(p->ass);
+#endif
     for (int i = 0; i < MP_ARRAY_SIZE(p->osd_state.entries); i++)
         pl_tex_destroy(p->gpu, &p->osd_state.entries[i].tex);
     for (int i = 0; i < p->num_sub_tex; i++)
@@ -2474,6 +2511,9 @@ struct mppl_video *mppl_video_init(struct mp_log *log, struct mpv_global *global
     p->osd_fmt[SUBBITMAP_LIBASS] = pl_find_named_fmt(p->gpu, "r8");
     p->osd_fmt[SUBBITMAP_BGRA] = pl_find_named_fmt(p->gpu, "bgra8");
     p->osd_sync = 1;
+#if HAVE_ASS_GPU
+    p->ass = mppl_ass_create(p->log, p->gpu);
+#endif
 
     p->pars = pl_options_alloc(p->pllog);
     update_render_options(p);
