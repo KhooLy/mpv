@@ -723,6 +723,14 @@ bool mp_decoder_wrapper_is_strict_passthrough(struct mp_decoder_wrapper *d)
     return p->opts->audio_output_mode == 1;
 }
 
+bool mp_audio_output_pcm_only(struct mpv_global *global)
+{
+    struct dec_wrapper_opts *opts = mp_get_config_group(NULL, global, &dec_wrapper_conf);
+    bool r = opts->audio_output_mode == 2;
+    talloc_free(opts);
+    return r;
+}
+
 bool mp_decoder_wrapper_should_try_passthrough(struct mp_decoder_wrapper *d)
 {
     struct priv *p = d->f->priv;

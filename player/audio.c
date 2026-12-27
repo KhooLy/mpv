@@ -103,7 +103,7 @@ static bool want_ac3_transcode(struct MPContext *mpctx)
                       ao_c->track->stream->codec->decoder : NULL;
     if (dec && strncmp(dec, "spdif_", 6) == 0)
         return false;
-    if (ao_c->transcode_failed)
+    if (ao_c->transcode_failed || mp_audio_output_pcm_only(mpctx->global))
         return false;
     bool eac3 = mpctx->opts->audio_ac3_transcode == 3;
     if (!avcodec_find_encoder(eac3 ? AV_CODEC_ID_EAC3 : AV_CODEC_ID_AC3)) {
