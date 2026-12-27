@@ -3199,6 +3199,16 @@ Subtitles
 
         Never applied to text subtitles.
 
+``--sub-brightness=<-100-100>``, ``--sub-contrast=<-100-100>``, ``--sub-gamma=<-100-100>``, ``--sub-saturation=<-100-100>``, ``--sub-temperature=<-100-100>``
+    Adjust the colors of subtitles only (default: 0, which changes nothing).
+    Meant for TVs that show the video on its own hardware plane and apply their
+    picture settings to that plane only, so that subtitles stop matching the
+    video. ``--sub-temperature`` makes subtitles warmer above 0 and cooler below.
+
+    Image subtitles pick up a change with the next subtitle. Has no effect on
+    ASS subtitles that contain color emoji or embedded pictures while one of
+    those is on screen.
+
 ``--sub-file-paths=<path-list>``
     Specify extra directories to search for subtitles matching the video.
     Multiple directories can be separated by ":" (";" on Windows).

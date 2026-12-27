@@ -1,0 +1,1 @@
+add `sub-brightness`, `sub-contrast`, `sub-gamma`, `sub-saturation` and `sub-temperature` options

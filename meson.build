@@ -245,6 +245,7 @@ sources = files(
     'sub/packer.c',
     'sub/sd_ass.c',
     'sub/sd_lavc.c',
+    'sub/tune.c',
 
     ## Video
     'video/csputils.c',

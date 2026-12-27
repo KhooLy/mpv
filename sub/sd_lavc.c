@@ -33,6 +33,7 @@
 #include "video/out/bitmap_packer.h"
 #include "img_convert.h"
 #include "sd.h"
+#include "tune.h"
 #include "dec_sub.h"
 
 #define MAX_QUEUE 4
@@ -179,16 +180,25 @@ static void alloc_sub(struct sd_lavc_priv *priv)
     priv->subs[0].id = priv->new_id++;
 }
 
-static void convert_pal(uint32_t *colors, size_t count, bool gray)
+static void convert_pal(uint32_t *colors, size_t count,
+                        const struct mp_subtitle_opts *opts)
 {
+    struct sub_tune tune = sub_tune_get(opts);
     for (int n = 0; n < count; n++) {
         uint32_t c = colors[n];
         uint32_t b = c & 0xFF;
         uint32_t g = (c >> 8) & 0xFF;
         uint32_t r = (c >> 16) & 0xFF;
         uint32_t a = (c >> 24) & 0xFF;
-        if (gray)
+        if (opts->sub_gray)
             r = g = b = (r + g + b) / 3;
+        if (tune.on) {
+            int rgb[3] = {r, g, b};
+            sub_tune_apply(&tune, rgb);
+            r = rgb[0];
+            g = rgb[1];
+            b = rgb[2];
+        }
         // from straight to pre-multiplied alpha
         b = b * a / 255;
         g = g * a / 255;
@@ -298,7 +308,7 @@ static void read_sub_bitmaps(struct sd *sd, struct sub *sub)
         mp_assert(r->nb_colors <= 256);
         uint32_t pal[256] = {0};
         memcpy(pal, data[1], r->nb_colors * 4);
-        convert_pal(pal, 256, opts->sub_gray);
+        convert_pal(pal, 256, opts);
 
         // DVD navigation highlight
         struct mp_rect hlr = priv->hl.rect;
@@ -309,7 +319,7 @@ static void read_sub_bitmaps(struct sd *sd, struct sub *sub)
         uint32_t hli_pal[4] = {0};
         if (hli_active) {
             memcpy(hli_pal, priv->hl.palette, sizeof(hli_pal));
-            convert_pal(hli_pal, 4, opts->sub_gray);
+            convert_pal(hli_pal, 4, opts);
         }
         int hli_x0 = hlr.x0 - r->x;
         int hli_y0 = hlr.y0 - r->y;

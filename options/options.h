@@ -116,6 +116,11 @@ struct mp_subtitle_opts {
     bool sub_scale_signs;
     float sub_gauss;
     bool sub_gray;
+    float sub_brightness;
+    float sub_contrast;
+    float sub_gamma;
+    float sub_saturation;
+    float sub_temperature;
     bool ass_enabled;
     float sub_line_spacing;
     bool ass_use_margins;

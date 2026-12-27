@@ -45,6 +45,7 @@
 #include "ass_mp.h"
 #include "packer.h"
 #include "sd.h"
+#include "tune.h"
 
 #define MAX_QUEUE 24
 #define MAX_WORKERS 4
@@ -188,6 +189,7 @@ const struct m_sub_options mp_sub_filter_opts = {
 };
 
 static void mangle_colors(struct sd *sd, struct sub_bitmaps *parts);
+static void tune_colors(struct sd *sd, struct sub_bitmaps *parts);
 static void async_pause(struct sd *sd);
 static void async_resume(struct sd *sd);
 static void sync_events(struct sd *sd, long long until);
@@ -1520,6 +1522,7 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
         if (hit) {
             if (r && !converted)
                 mangle_colors(sd, r);
+            tune_colors(sd, r);
             return r;
         }
     }
@@ -1588,6 +1591,7 @@ done:
 
     if (!converted && res)
         mangle_colors(sd, res);
+    tune_colors(sd, res);
 
     int64_t now = mp_time_ns();
     if (now - ctx->stat_time > 2000000000LL) {
@@ -1929,6 +1933,7 @@ static int control(struct sd *sd, enum sd_ctrl cmd, void *arg)
             assobjects_destroy(sd);
             assobjects_init(sd);
         }
+        ctx->last_kind = 0;
         ctx->ass_configured = false; // ass always needs to be reconfigured
         async_resume(sd);
         return CONTROL_OK;
@@ -2094,4 +2099,22 @@ bstr sd_ass_to_plaintext(char **out, const char *in)
     ass_to_plaintext(&b, in);
     *out = b.start;
     return b;
+}
+
+static void tune_colors(struct sd *sd, struct sub_bitmaps *parts)
+{
+    struct sub_tune tune = sub_tune_get(sd->opts);
+    if (!tune.on || !parts || parts->format == SUBBITMAP_BGRA)
+        return;
+    uint32_t from = 0, to = 0;
+    for (int n = 0; n < parts->num_parts; n++) {
+        uint32_t c = parts->parts[n].libass.color;
+        if (!n || c >> 8 != from) {
+            int rgb[3] = {c >> 24, (c >> 16) & 0xff, (c >> 8) & 0xff};
+            sub_tune_apply(&tune, rgb);
+            from = c >> 8;
+            to = (uint32_t) rgb[0] << 24 | rgb[1] << 16 | rgb[2] << 8;
+        }
+        parts->parts[n].libass.color = to | (c & 0xff);
+    }
 }
