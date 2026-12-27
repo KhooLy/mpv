@@ -211,11 +211,18 @@ static void get_state(struct ao *ao, struct mp_pcm_state *state)
         (queued > 0.005 || !esplus_started(p->esplus));
 }
 
+static bool get_caps(struct ao *ao, struct ao_caps *caps)
+{
+    *caps = (struct ao_caps){.ac3 = true, .eac3 = true, .max_channels = 8};
+    return true;
+}
+
 const struct ao_driver audio_out_esplus = {
     .description = "Tizen esplusplayer",
     .name = "esplus",
     .write_frames = true,
     .init = init,
+    .get_caps = get_caps,
     .uninit = uninit,
     .reset = reset,
     .start = start,
