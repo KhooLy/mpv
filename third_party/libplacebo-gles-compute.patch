@@ -1,0 +1,197 @@
+diff --git a/src/dispatch.c b/src/dispatch.c
+index dfa48f6..1f0fe2a 100644
+--- a/src/dispatch.c
++++ b/src/dispatch.c
+@@ -313,7 +313,7 @@ static void generate_shaders(pl_dispatch dp,
+     pl_str_builder vars = dp->tmp[TMP_VARS];
+     ADD(pre, "#version %d%s\n", gpu->glsl.version,
+         (gpu->glsl.gles && gpu->glsl.version > 100) ? " es" : "");
+-    if (pass_params->type == PL_PASS_COMPUTE)
++    if (pass_params->type == PL_PASS_COMPUTE && !gpu->glsl.gles)
+         ADD(pre, "#extension GL_ARB_compute_shader : enable\n");
+ 
+     // Enable this unconditionally if the GPU supports it, since we have no way
+@@ -370,7 +370,7 @@ static void generate_shaders(pl_dispatch dp,
+         ADD(pre, "#extension GL_ARB_shader_image_load_store : enable\n");
+     if (has_ubo)
+         ADD(pre, "#extension GL_ARB_uniform_buffer_object : enable\n");
+-    if (has_ssbo)
++    if (has_ssbo && !gpu->glsl.gles)
+         ADD(pre, "#extension GL_ARB_shader_storage_buffer_object : enable\n");
+     if (has_texel)
+         ADD(pre, "#extension GL_ARB_texture_buffer_object : enable\n");
+@@ -405,6 +405,11 @@ static void generate_shaders(pl_dispatch dp,
+         if (gpu->limits.max_tex_3d_dim && gpu->glsl.version > 100)
+             ADD(pre, "precision highp sampler3D; \n");
+ 
++        if (gpu->glsl.compute)
++            ADD(pre, "precision highp image2D; \n");
++        if (gpu->glsl.compute && gpu->limits.max_tex_3d_dim)
++            ADD(pre, "precision highp image3D; \n");
++
+         // Integer math has a good chance of caring about precision
+         ADD(pre, "precision highp int; \n");
+     }
+@@ -520,7 +525,7 @@ static void generate_shaders(pl_dispatch dp,
+             pl_tex tex = sd->binding.object;
+             const char *format = tex->params.format->glsl_format;
+             int dims = pl_tex_params_dimension(tex->params);
+-            if (gpu->glsl.vulkan) {
++            if (gpu->glsl.vulkan || gpu->glsl.gles) {
+                 if (format) {
+                     ADD(pre, "layout(binding=%d, %s) ", desc->binding, format);
+                 } else {
+diff --git a/src/opengl/formats.c b/src/opengl/formats.c
+index 9f24cae..f09a3ce 100644
+--- a/src/opengl/formats.c
++++ b/src/opengl/formats.c
+@@ -255,6 +255,28 @@ static const struct gl_format formats_basic_vertex[] = {
+     {GL_RGBA32F,        RGBA,  FLT, FMT("rgba32f", 32, FLOAT, V)},
+ };
+ 
++static bool gles_storable(const struct gl_format *fmt)
++{
++    switch (fmt->ifmt) {
++    case GL_RGBA8:
++    case GL_RGBA8_SNORM:
++    case GL_RGBA8UI:
++    case GL_RGBA8I:
++    case GL_RGBA16UI:
++    case GL_RGBA16I:
++    case GL_RGBA16F:
++    case GL_RGBA32UI:
++    case GL_RGBA32I:
++    case GL_RGBA32F:
++    case GL_R32UI:
++    case GL_R32I:
++    case GL_R32F:
++        return true;
++    default:
++        return false;
++    }
++}
++
+ static void add_format(pl_gpu pgpu, const struct gl_format *gl_fmt)
+ {
+     struct pl_gpu_t *gpu = (struct pl_gpu_t *) pgpu;
+@@ -410,8 +432,17 @@ static void add_format(pl_gpu pgpu, const struct gl_format *gl_fmt)
+     if (host_readable)
+         fmt->caps |= PL_FMT_CAP_HOST_READABLE;
+ 
+-    if (gpu->glsl.compute && fmt->glsl_format && p->has_storage)
+-        fmt->caps |= PL_FMT_CAP_STORABLE | PL_FMT_CAP_READWRITE;
++    if (gpu->glsl.compute && fmt->glsl_format && p->has_storage) {
++        // GLES only guarantees a short list of image formats, and only
++        // single-component 32-bit ones can be both read and written
++        if (!p->gles_ver) {
++            fmt->caps |= PL_FMT_CAP_STORABLE | PL_FMT_CAP_READWRITE;
++        } else if (gles_storable(gl_fmt)) {
++            fmt->caps |= PL_FMT_CAP_STORABLE;
++            if (fmt->num_components == 1)
++                fmt->caps |= PL_FMT_CAP_READWRITE;
++        }
++    }
+ 
+     // GLES 2 can't do blitting
+     if (p->gles_ver && p->gles_ver < 30)
+diff --git a/src/opengl/gpu.c b/src/opengl/gpu.c
+index f197fe4..6dd1fa8 100644
+--- a/src/opengl/gpu.c
++++ b/src/opengl/gpu.c
+@@ -158,7 +158,8 @@ pl_gpu pl_gpu_create_gl(pl_log log, pl_opengl pl_gl, const struct pl_opengl_para
+                 params->max_glsl_version, glsl->version);
+     }
+ 
+-    if (gl_test_ext(gpu, "GL_ARB_compute_shader", 43, 0) && glsl->version >= 420) {
++    if (gl_test_ext(gpu, "GL_ARB_compute_shader", 43, 31) &&
++        glsl->version >= (p->gles_ver ? 310 : 420)) {
+         glsl->compute = !params->no_compute;
+         get(GL_MAX_COMPUTE_SHARED_MEMORY_SIZE, &glsl->max_shmem_size);
+         get(GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS, &glsl->max_group_threads);
+@@ -204,12 +205,12 @@ pl_gpu pl_gpu_create_gl(pl_log log, pl_opengl pl_gl, const struct pl_opengl_para
+     limits->thread_safe = params->make_current;
+     limits->callbacks = gl_test_ext(gpu, "GL_ARB_sync", 32, 30);
+     limits->align_vertex_stride = 1;
+-    if (gl_test_ext(gpu, "GL_ARB_pixel_buffer_object", 31, 0)) {
++    if (gl_test_ext(gpu, "GL_ARB_pixel_buffer_object", 31, 31)) {
+         limits->max_buf_size = SIZE_MAX; // no restriction imposed by GL
+-        if (gl_test_ext(gpu, "GL_ARB_uniform_buffer_object", 31, 0))
++        if (gl_test_ext(gpu, "GL_ARB_uniform_buffer_object", 31, 31))
+             get(GL_MAX_UNIFORM_BLOCK_SIZE, &limits->max_ubo_size);
+-        if (gl_test_ext(gpu, "GL_ARB_shader_storage_buffer_object", 43, 0) &&
+-            gpu->glsl.version >= 140)
++        if (gl_test_ext(gpu, "GL_ARB_shader_storage_buffer_object", 43, 31) &&
++            gpu->glsl.version >= (p->gles_ver ? 310 : 140))
+         {
+             get(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &limits->max_ssbo_size);
+         }
+@@ -520,7 +521,18 @@ bool gl_buf_read(pl_gpu gpu, pl_buf buf, size_t offset,
+ 
+     struct pl_buf_gl *buf_gl = PL_PRIV(buf);
+     gl->BindBuffer(GL_ARRAY_BUFFER, buf_gl->buffer);
+-    gl->GetBufferSubData(GL_ARRAY_BUFFER, buf_gl->offset + offset, size, dest);
++    struct pl_gl *p = PL_PRIV(gpu);
++    if (p->gles_ver) {
++        // GLES has no glGetBufferSubData
++        const void *src = gl->MapBufferRange(GL_ARRAY_BUFFER, buf_gl->offset + offset,
++                                             size, GL_MAP_READ_BIT);
++        if (src) {
++            memcpy(dest, src, size);
++            gl->UnmapBuffer(GL_ARRAY_BUFFER);
++        }
++    } else {
++        gl->GetBufferSubData(GL_ARRAY_BUFFER, buf_gl->offset + offset, size, dest);
++    }
+     gl->BindBuffer(GL_ARRAY_BUFFER, 0);
+     bool ok = gl_check_err(gpu, "gl_buf_read");
+     RELEASE_CURRENT();
+diff --git a/src/opengl/gpu_pass.c b/src/opengl/gpu_pass.c
+index c5bcf52..4464356 100644
+--- a/src/opengl/gpu_pass.c
++++ b/src/opengl/gpu_pass.c
+@@ -290,8 +290,12 @@ pl_pass gl_pass_create(pl_gpu gpu, const struct pl_pass_params *params)
+     for (int i = 0; i < params->num_descriptors; i++) {
+         const struct pl_desc *desc = &params->descriptors[i];
+         switch (desc->type) {
+-        case PL_DESC_SAMPLED_TEX:
+-        case PL_DESC_STORAGE_IMG: {
++        case PL_DESC_STORAGE_IMG:
++            // GLES only accepts image units set in the shader
++            if (p->gles_ver)
++                break;
++            // fall through
++        case PL_DESC_SAMPLED_TEX: {
+             // For compatibility with older OpenGL, we need to explicitly
+             // update the texture/image unit bindings after creating the shader
+             // program, since specifying it directly requires GLSL 4.20+
+@@ -305,6 +309,9 @@ pl_pass gl_pass_create(pl_gpu gpu, const struct pl_pass_params *params)
+             break;
+         }
+         case PL_DESC_BUF_STORAGE: {
++            // Same for storage buffer bindings
++            if (p->gles_ver)
++                break;
+             GLuint idx = gl->GetProgramResourceIndex(pass_gl->program,
+                                                      GL_SHADER_STORAGE_BLOCK,
+                                                      desc->name);
+diff --git a/src/shaders/colorspace.c b/src/shaders/colorspace.c
+index 1bdab57..0eb53f7 100644
+--- a/src/shaders/colorspace.c
++++ b/src/shaders/colorspace.c
+@@ -1509,11 +1509,11 @@ retry_ssbo:
+ #pragma GLSL /* pl_shader_detect_peak */                                        \
+     {                                                                           \
+     const uint wg_size = gl_WorkGroupSize.x * gl_WorkGroupSize.y;               \
+-    const uint wg_idx = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;\
+-    const uint local_idx = gl_LocalInvocationIndex;                             \
+-    const uint slice = wg_idx % ${const uint: SLICES};                          \
+-    const uint hist_base = slice * ${const uint: HIST_BINS};                    \
+-    const vec4 color_orig = color;                                              \
++    uint wg_idx = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;     \
++    uint local_idx = gl_LocalInvocationIndex;                                   \
++    uint slice = wg_idx % ${const uint: SLICES};                                \
++    uint hist_base = slice * ${const uint: HIST_BINS};                          \
++    vec4 color_orig = color;                                                    \
+     if (local_idx == 0u)                                                        \
+         $wg_sum = $wg_max = $wg_black = $wg_lin = $wg_rgb = 0u;                 \
+     @if (use_histogram) {                                                       \

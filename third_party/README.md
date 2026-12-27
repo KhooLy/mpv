@@ -58,3 +58,10 @@ to having no provider. It resolves requested family names to system fonts
 (e.g. `Arial` to Roboto) and answers per-codepoint fallback queries, opening
 font files only when a glyph is actually needed. Fonts attached to the file
 still take precedence.
+
+## libplacebo compute shaders on OpenGL ES
+
+`libplacebo-gles-compute.patch` turns on compute shaders, storage buffers and
+storage images on OpenGL ES 3.1+, which upstream libplacebo only offers on
+desktop OpenGL. betterass needs it to draw subtitles on the GPU there.
+`ASS_RENDERER=betterass ci/tizen/build.sh` applies it.
