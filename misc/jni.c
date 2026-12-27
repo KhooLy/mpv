@@ -695,6 +695,13 @@ enum {
     ENC_IEC61937 = 13,
     ENC_TRUEHD = 14,
     ENC_E_AC3_JOC = 18,
+    GET_DEVICES_OUTPUTS = 2,
+    DEV_BLUETOOTH_SCO = 7,
+    DEV_BLUETOOTH_A2DP = 8,
+    DEV_HEARING_AID = 23,
+    DEV_BLE_HEADSET = 26,
+    DEV_BLE_SPEAKER = 27,
+    DEV_BLE_BROADCAST = 30,
     MASK_STEREO = 0xc,
     MASK_5_1 = 0xfc,
     MASK_7_1 = 0x18fc,
@@ -820,6 +827,68 @@ static void hdmi_plug_intent(JNIEnv *env, struct mp_jni_audio_caps *caps)
         (*env)->ReleaseIntArrayElements(env, enc, v, JNI_ABORT);
 }
 
+static bool is_bluetooth(jint type)
+{
+    switch (type) {
+    case DEV_BLUETOOTH_SCO:
+    case DEV_BLUETOOTH_A2DP:
+    case DEV_HEARING_AID:
+    case DEV_BLE_HEADSET:
+    case DEV_BLE_SPEAKER:
+    case DEV_BLE_BROADCAST:
+        return true;
+    }
+    return false;
+}
+
+static bool bluetooth_output(JNIEnv *env, jobject attrs)
+{
+    jobject ctx = get_app_context(env);
+    jclass ctx_class = (*env)->FindClass(env, "android/content/Context");
+    jclass am_class = (*env)->FindClass(env, "android/media/AudioManager");
+    jclass dev_class = (*env)->FindClass(env, "android/media/AudioDeviceInfo");
+    if (!ctx || !ctx_class || !am_class || !dev_class)
+        return false;
+    jmethodID get_service = (*env)->GetMethodID(env, ctx_class, "getSystemService",
+        "(Ljava/lang/String;)Ljava/lang/Object;");
+    jmethodID get_type = (*env)->GetMethodID(env, dev_class, "getType", "()I");
+    if (!get_service || !get_type)
+        return false;
+    jobject am = (*env)->CallObjectMethod(env, ctx, get_service,
+                                          (*env)->NewStringUTF(env, "audio"));
+    if (mp_jni_exception_check(env, 0, NULL) < 0 || !am)
+        return false;
+
+    jobjectArray devices = NULL;
+    if (attrs && android_get_device_api_level() >= 33) {
+        jclass list_class = (*env)->FindClass(env, "java/util/List");
+        jmethodID routed = (*env)->GetMethodID(env, am_class, "getAudioDevicesForAttributes",
+            "(Landroid/media/AudioAttributes;)Ljava/util/List;");
+        jmethodID to_array = list_class ? (*env)->GetMethodID(env, list_class,
+            "toArray", "()[Ljava/lang/Object;") : NULL;
+        jobject list = routed && to_array ?
+            (*env)->CallObjectMethod(env, am, routed, attrs) : NULL;
+        if (mp_jni_exception_check(env, 0, NULL) >= 0 && list)
+            devices = (*env)->CallObjectMethod(env, list, to_array);
+    } else {
+        jmethodID get_devices = (*env)->GetMethodID(env, am_class, "getDevices",
+            "(I)[Landroid/media/AudioDeviceInfo;");
+        if (get_devices)
+            devices = (*env)->CallObjectMethod(env, am, get_devices, GET_DEVICES_OUTPUTS);
+    }
+    if (mp_jni_exception_check(env, 0, NULL) < 0 || !devices)
+        return false;
+
+    bool found = false;
+    jsize n = (*env)->GetArrayLength(env, devices);
+    for (jsize i = 0; i < n && !found; i++) {
+        jobject dev = (*env)->GetObjectArrayElement(env, devices, i);
+        found = dev && is_bluetooth((*env)->CallIntMethod(env, dev, get_type));
+        (*env)->DeleteLocalRef(env, dev);
+    }
+    return mp_jni_exception_check(env, 0, NULL) >= 0 && found;
+}
+
 static bool spatializer_active(JNIEnv *env, struct direct_probe *d)
 {
     jobject ctx = get_app_context(env);
@@ -866,11 +935,16 @@ void mp_jni_audio_caps(struct mp_log *log, struct mp_jni_audio_caps *caps)
     if (!env || (*env)->PushLocalFrame(env, 64) < 0)
         return;
 
-    hdmi_plug_intent(env, caps);
+    struct direct_probe d = {0};
+    bool can_probe = android_get_device_api_level() >= 29 && init_direct_probe(env, &d);
+    mp_jni_exception_check(env, 0, NULL);
+    bool bluetooth = bluetooth_output(env, can_probe ? d.attrs : NULL);
+    mp_jni_exception_check(env, 0, NULL);
+    if (!bluetooth)
+        hdmi_plug_intent(env, caps);
     mp_jni_exception_check(env, 0, NULL);
 
-    struct direct_probe d = {0};
-    if (android_get_device_api_level() >= 29 && init_direct_probe(env, &d)) {
+    if (can_probe && !bluetooth) {
         caps->ac3 |= probe_direct(env, &d, ENC_AC3, 48000, MASK_STEREO);
         caps->eac3 |= probe_direct(env, &d, ENC_E_AC3, 48000, MASK_STEREO);
         caps->dts |= probe_direct(env, &d, ENC_DTS, 48000, MASK_STEREO);
@@ -880,11 +954,13 @@ void mp_jni_audio_caps(struct mp_log *log, struct mp_jni_audio_caps *caps)
             caps->dtshd = caps->truehd = false;
         if (!probe_direct(env, &d, ENC_IEC61937, 192000, MASK_STEREO))
             caps->eac3 = false;
+        if (!probe_direct(env, &d, ENC_IEC61937, 48000, MASK_STEREO))
+            caps->ac3 = caps->dts = false;
         if (probe_direct(env, &d, ENC_PCM_16, 48000, MASK_7_1))
             caps->max_channels = 8;
-        if (android_get_device_api_level() >= 32)
-            caps->spatial = spatializer_active(env, &d);
     }
+    if (can_probe && android_get_device_api_level() >= 32)
+        caps->spatial = spatializer_active(env, &d);
     mp_jni_exception_check(env, 0, NULL);
     (*env)->PopLocalFrame(env, NULL);
 
