@@ -2242,7 +2242,8 @@ Audio
     reports at most 2 PCM channels, or reports no DTS support. The latter
     usually means a TV forwarding audio over ARC, which downmixes multichannel
     PCM to stereo even when its EDID claims more channels. ``eac3`` encodes to E-AC3 instead, for
-    outputs that take E-AC3 but not AC3 or multichannel PCM. Requires FFmpeg's
+    outputs that take E-AC3 but not AC3 or multichannel PCM. If the output
+    rejects the encoded audio, PCM is used instead. Requires FFmpeg's
     ``ac3`` or ``eac3`` encoder (default: auto on Android, no elsewhere).
 
 ``--ad=<decoder1,decoder2,...[-]>``
@@ -2281,7 +2282,8 @@ Audio
     Select the audio decoder family. ``auto`` (default) uses FFmpeg and only
     falls back to a platform decoder for codecs FFmpeg cannot open. ``native``
     prefers the Android MediaCodec or Apple AudioConverter decoder and falls
-    back to FFmpeg if the platform decoder cannot be initialized. ``ffmpeg``
+    back to FFmpeg if the platform decoder cannot be initialized or fails while
+    decoding. ``ffmpeg``
     never uses the platform decoders.
 
     Native decoders still return PCM to mpv's audio filter/output contract.
@@ -2294,7 +2296,9 @@ Audio
     fallback to decoded PCM if the output device rejects them. ``passthrough``
     requires the compressed path and fails instead of falling back to PCM; if
     ``--audio-spdif`` is empty it uses ``ac3,dts,dts-hd,eac3,truehd``. ``pcm``
-    disables passthrough and always decodes to PCM.
+    disables passthrough and ``--audio-ac3-transcode``, and always decodes to
+    PCM. External audio added with a playback rate other than 1 is always
+    decoded, since compressed audio cannot be stretched.
 
     Passthrough is intentionally incompatible with audio filters and software
     volume control; the receiver must perform the final decode/render step.
