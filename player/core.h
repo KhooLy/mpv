@@ -197,6 +197,7 @@ struct ao_chain {
 
     bool spdif_passthrough, spdif_failed, spdif_strict;
     const char *transcode;
+    bool transcode_failed;
 
     struct mp_output_chain *filter;
 

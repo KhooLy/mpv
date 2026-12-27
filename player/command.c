@@ -910,7 +910,7 @@ static const char *audio_reason(struct MPContext *mpctx, const char *mode,
 #endif
         return "output lacks DTS, likely a TV forwarding over ARC";
     }
-    if (ao_c->spdif_failed)
+    if (ao_c->spdif_failed || ao_c->transcode_failed)
         return "output rejected passthrough";
     if (src_channels <= 2)
         return "stereo source";

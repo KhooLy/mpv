@@ -103,6 +103,8 @@ static bool want_ac3_transcode(struct MPContext *mpctx)
                       ao_c->track->stream->codec->decoder : NULL;
     if (dec && strncmp(dec, "spdif_", 6) == 0)
         return false;
+    if (ao_c->transcode_failed)
+        return false;
     bool eac3 = mpctx->opts->audio_ac3_transcode == 3;
     if (!avcodec_find_encoder(eac3 ? AV_CODEC_ID_EAC3 : AV_CODEC_ID_AC3)) {
         if (mpctx->opts->audio_ac3_transcode & 1)
@@ -523,10 +525,11 @@ static int reinit_audio_filters_and_output(struct MPContext *mpctx)
     mp_aframe_get_chmap(out_fmt, &out_channels);
 
     int ao_flags = 0;
-    bool spdif_fallback = af_fmt_is_spdif(out_format) &&
+    bool transcode_fallback = af_fmt_is_spdif(out_format) && ao_c->transcode;
+    bool spdif_fallback = af_fmt_is_spdif(out_format) && !transcode_fallback &&
                           ao_c->spdif_passthrough && !ao_c->spdif_strict;
 
-    if (opts->ao_null_fallback && !spdif_fallback)
+    if (opts->ao_null_fallback && !spdif_fallback && !transcode_fallback)
         ao_flags |= AO_INIT_NULL_FALLBACK;
 
     if (opts->audio_stream_silence)
@@ -572,6 +575,17 @@ static int reinit_audio_filters_and_output(struct MPContext *mpctx)
     }
 
     if (!mpctx->ao) {
+        if (transcode_fallback) {
+            MP_WARN(mpctx, "Output rejected transcoded audio, using PCM.\n");
+            ao_c->transcode_failed = true;
+            if (recreate_audio_filters(mpctx) < 0)
+                goto init_error;
+            reset_audio_state(mpctx);
+            mp_output_chain_reset_harder(ao_c->filter);
+            mp_wakeup_core(mpctx);
+            return 0;
+        }
+
         // If spdif was used, try to fallback to PCM.
         if (spdif_fallback && ao_c->track && ao_c->track->dec) {
             MP_VERBOSE(mpctx, "Falling back to PCM output.\n");
@@ -904,6 +918,8 @@ void reload_audio_output(struct MPContext *mpctx)
 
     ao_reset(mpctx->ao);
     uninit_audio_out(mpctx);
+    if (mpctx->ao_chain)
+        mpctx->ao_chain->transcode_failed = false;
     reinit_audio_filters(mpctx); // mostly to issue refresh seek
 
     struct ao_chain *ao_c = mpctx->ao_chain;
