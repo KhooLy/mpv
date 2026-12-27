@@ -548,7 +548,7 @@ static bool reinit_decoder(struct priv *p)
             if (p->opts->audio_output_mode == 1 && (!pref || !pref[0]))
                 pref = "ac3,dts,dts-hd,eac3,truehd";
             struct mp_decoder_list *spdif =
-                select_spdif_codec(p->codec->codec, pref);
+                select_spdif_codec(p->codec, pref);
             talloc_free(detected);
             if (spdif->num_entries) {
                 driver = &ad_spdif;

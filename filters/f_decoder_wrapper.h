@@ -148,7 +148,7 @@ void lavc_process(struct mp_filter *f, struct lavc_state *state,
                   int (*receive)(struct mp_filter *f, struct mp_frame *res));
 
 // ad_spdif.c
-struct mp_decoder_list *select_spdif_codec(const char *codec, const char *pref);
+struct mp_decoder_list *select_spdif_codec(struct mp_codec_params *c, const char *pref);
 
 // ad_dsd.c
 struct mp_decoder_list *select_dsd_codec(const char *codec, const char *pref);
