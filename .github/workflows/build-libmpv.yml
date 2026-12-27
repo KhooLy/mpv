@@ -39,7 +39,8 @@ jobs:
             libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev \
             libswscale-dev libswresample-dev \
             libluajit-5.1-dev \
-            libass-dev libegl1-mesa-dev libgl1-mesa-dev libgles2-mesa-dev \
+            libfreetype-dev libharfbuzz-dev libfribidi-dev libfontconfig-dev \
+            libunibreak-dev zlib1g-dev libegl1-mesa-dev libgl1-mesa-dev libgles2-mesa-dev \
             libdrm-dev libgbm-dev libpulse-dev libasound2-dev \
             libpipewire-0.3-dev libwayland-dev wayland-protocols \
             libxkbcommon-dev libx11-dev libxext-dev libxrandr-dev libxcb1-dev \
@@ -140,7 +141,7 @@ jobs:
         with:
           environment-name: mpv
           create-args: >-
-            pkg-config ffmpeg libass xxhash dav1d lcms2
+            pkg-config ffmpeg freetype harfbuzz fribidi zlib xxhash dav1d lcms2
             moltenvk libvulkan-loader libvulkan-headers shaderc
 
       - name: Install build tools
@@ -240,7 +241,10 @@ jobs:
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-ffmpeg
-            mingw-w64-ucrt-x86_64-libass
+            mingw-w64-ucrt-x86_64-freetype
+            mingw-w64-ucrt-x86_64-harfbuzz
+            mingw-w64-ucrt-x86_64-fribidi
+            mingw-w64-ucrt-x86_64-zlib
             mingw-w64-ucrt-x86_64-libplacebo
             mingw-w64-ucrt-x86_64-luajit
             mingw-w64-ucrt-x86_64-angleproject
@@ -324,7 +328,7 @@ jobs:
 
       - name: Install macOS desktop dependencies
         run: |
-          brew install meson ninja pkg-config ffmpeg libass xxhash dav1d dylibbundler ccache molten-vk vulkan-loader vulkan-headers
+          brew install meson ninja pkg-config ffmpeg freetype harfbuzz fribidi libunibreak xxhash dav1d dylibbundler ccache molten-vk vulkan-loader vulkan-headers
 
       - name: Build patched libplacebo
         run: |

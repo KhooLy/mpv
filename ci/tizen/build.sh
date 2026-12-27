@@ -7,9 +7,6 @@ jobs=$(nproc)
 
 src=$(cd "$(dirname "$0")/../.." && pwd)
 work=${WORK:-$src/tizen-build}
-ass=${ASS_RENDERER:-libass}
-placebo_patch=
-[ "$ass" = betterass ] && placebo_patch=libplacebo-gles-compute.patch
 prefix=$work/prefix
 mkdir -p "$work" "$prefix"
 
@@ -126,12 +123,7 @@ meson_dep harfbuzz -Dglib=disabled -Dgobject=disabled -Dcairo=disabled \
     -Dutilities=disabled -Dbenchmark=disabled -Dgraphite2=disabled \
     -Dsubset=disabled -Draster=disabled -Dvector=disabled -Dgpu=disabled
 
-fetch libass https://github.com/KhooLy/libass.git integrated
-meson_dep libass -Dfontconfig=disabled -Ddirectwrite=disabled -Dcoretext=disabled \
-    -Dlibunibreak=disabled -Dtest=disabled -Dcompare=disabled -Dprofile=disabled \
-    -Dcheckasm=disabled -Dfuzz=disabled -Drequire-system-font-provider=false
-
-fetch libplacebo https://github.com/haasn/libplacebo.git master "$placebo_patch"
+fetch libplacebo https://github.com/haasn/libplacebo.git master libplacebo-gles-compute.patch
 meson_dep libplacebo -Dtests=false -Ddemos=false -Dbench=false -Dfuzz=false \
     -Dvulkan=disabled -Dopengl=enabled -Dd3d11=disabled -Dshaderc=disabled \
     -Dglslang=disabled -Dlcms=disabled -Dlibdovi=disabled -Dxxhash=disabled \
@@ -141,7 +133,7 @@ static="libxml2.a:libmbedtls.a:libmbedx509.a:libmbedcrypto.a:libstdc++.a"
 [ -f "$work/mpv/build.ninja" ] || meson setup "$work/mpv" "$src" \
     --cross-file "$work/cross.ini" --prefix "$prefix" --libdir lib \
     --buildtype release --default-library shared \
-    "-Dass-renderer=$ass" -Dlibmpv=true -Dcplayer=false -Dgpl=true -Dbuild-date=false -Dtests=false \
+    -Dlibmpv=true -Dcplayer=false -Dgpl=true -Dbuild-date=false -Dtests=false \
     -Dlua=disabled -Djavascript=disabled -Dcplugins=disabled -Diconv=disabled \
     -Dlcms2=disabled -Dlibarchive=disabled -Dlibavdevice=disabled \
     -Dlibbluray=disabled -Ddvdnav=disabled -Ddvda=disabled -Dcdda=disabled -Dlibcurl=disabled \

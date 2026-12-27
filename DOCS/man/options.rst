@@ -2840,7 +2840,7 @@ Subtitles
 
 ``--sub-ass-gpu=<no|yes|auto>``
     Draw the shapes and blur of ASS subtitles with GPU compute shaders. Needs
-    ``--vo=gpu-next`` and an mpv built with ``-Dass-renderer=betterass``.
+    ``--vo=gpu-next``.
 
     :no:    draw them on the CPU.
     :yes:   draw them on the GPU, and use the CPU when the GPU can't.

@@ -308,15 +308,6 @@ _harfbuzz () {
 }
 _harfbuzz_mark=lib/libharfbuzz.dll.a
 
-_libass () {
-    [ -d libass ] || $gitclone -b integrated https://github.com/KhooLy/libass.git
-    builddir libass
-    meson setup .. --cross-file "$prefix_dir/crossfile"
-    makeplusinstall
-    popd
-}
-_libass_mark=lib/libass.dll.a
-
 _luajit () {
     [ -d LuaJIT ] || $gitclone https://github.com/LuaJIT/LuaJIT.git
     pushd LuaJIT
@@ -357,7 +348,7 @@ if [[ "$TARGET" != "i686-"* ]]; then
     build_if_missing vulkan-headers
     build_if_missing vulkan-loader
 fi
-for x in ffmpeg libplacebo freetype fribidi harfbuzz libass luajit curl; do
+for x in ffmpeg libplacebo freetype fribidi harfbuzz luajit curl; do
     build_if_missing $x
 done
 if [[ "$TARGET" != "i686-"* ]]; then

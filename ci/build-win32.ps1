@@ -334,6 +334,7 @@ meson setup build `
     -Dlcms2:fastfloat=true `
     -Dlcms2:jpeg=disabled `
     -Dlcms2:tiff=disabled `
+    -Dass-renderer=libass `
     -Dlibass:test=enabled `
     -Dlibjpeg-turbo:tests=disabled `
     -Dlibusb:tests=false `

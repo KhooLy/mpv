@@ -46,22 +46,16 @@ behavior.
 
 ## libass Android font provider
 
-The Android build uses the `KhooLy/libass` fork, which contains
-`libass-android-fontprovider.patch` already; apply the patch yourself only to
-a plain libass `b2fe9d8` checkout. libass has no system font provider there, so without it only
-embedded fonts and the single default font work, and scripts that font lacks
-(CJK, Arabic, Devanagari, ...) render as boxes.
-
-The provider uses the NDK `AFontMatcher` API (Android 10+), loaded with
-`dlsym` so the library still runs on older releases, where libass falls back
-to having no provider. It resolves requested family names to system fonts
-(e.g. `Arial` to Roboto) and answers per-codepoint fallback queries, opening
-font files only when a glyph is actually needed. Fonts attached to the file
-still take precedence.
+The builds use betterass, which finds Android system fonts itself.
+`libass-android-fontprovider.patch` is only for building with
+`-Dass-renderer=libass` against a plain libass `b2fe9d8` checkout; the
+`KhooLy/libass` fork contains it already. libass has no system font provider
+there, so without it only embedded fonts and the single default font work, and
+scripts that font lacks (CJK, Arabic, Devanagari, ...) render as boxes.
 
 ## libplacebo compute shaders on OpenGL ES
 
 `libplacebo-gles-compute.patch` turns on compute shaders, storage buffers and
 storage images on OpenGL ES 3.1+, which upstream libplacebo only offers on
 desktop OpenGL. betterass needs it to draw subtitles on the GPU there.
-`ASS_RENDERER=betterass ci/tizen/build.sh` applies it.
+`ci/tizen/build.sh` applies it.
