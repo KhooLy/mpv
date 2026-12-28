@@ -11,110 +11,44 @@ env:
 
 jobs:
   linux:
-    # mpv master needs FFmpeg >=60.31; ubuntu-22.04 only has 58.x.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cache apt packages
-        uses: actions/cache@v4
-        with:
-          path: ~/.apt-cache
-          key: apt-noble-v1-${{ hashFiles('.github/workflows/build-libmpv.yml') }}
-          restore-keys: apt-noble-v1-
-
-      - name: Cache pip downloads
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/pip
-          key: pip-meson-${{ runner.os }}
-
       - name: Install build dependencies
         run: |
           sudo sed -i 's|mirror://mirrors.ubuntu.com/mirrors.txt|http://archive.ubuntu.com/ubuntu/|; s|mirror+file:/etc/apt/apt-mirrors.txt|http://archive.ubuntu.com/ubuntu/|' /etc/apt/sources.list.d/ubuntu.sources
-          mkdir -p ~/.apt-cache
           sudo apt-get update
-          sudo apt-get -o Dir::Cache::Archives="$HOME/.apt-cache" install --no-install-recommends -y \
-            ninja-build pkg-config python3-pip patchelf \
-            libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev \
-            libswscale-dev libswresample-dev \
-            libluajit-5.1-dev \
-            libfreetype-dev libharfbuzz-dev libfribidi-dev libfontconfig-dev \
-            libunibreak-dev zlib1g-dev libegl1-mesa-dev libgl1-mesa-dev libgles2-mesa-dev \
-            libdrm-dev libgbm-dev libpulse-dev libasound2-dev \
-            libpipewire-0.3-dev libwayland-dev wayland-protocols \
-            libxkbcommon-dev libx11-dev libxext-dev libxrandr-dev libxcb1-dev \
-            libvulkan-dev glslang-tools libshaderc-dev
-          sudo chown -R "$(id -u):$(id -g)" ~/.apt-cache
-          # --preserve-env=HOME so pip's cache hits the runner's home, not root's.
-          sudo --preserve-env=HOME pip install meson
+          sudo apt-get install --no-install-recommends -y \
+            cmake nasm ninja-build pkg-config python3-pip python3-jinja2 patchelf \
+            libfreetype-dev libharfbuzz-dev libfribidi-dev libfontconfig-dev libunibreak-dev \
+            zlib1g-dev libegl1-mesa-dev libgl1-mesa-dev libgles2-mesa-dev libgbm-dev \
+            libdrm-dev libva-dev libasound2-dev libpulse-dev libpipewire-0.3-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcb1-dev glslang-tools libshaderc-dev
+          sudo pip install --break-system-packages meson
 
-      - name: Install Vulkan headers and loader
-        run: |
-          for repo in Vulkan-Headers Vulkan-Loader; do
-            git clone --depth 1 --branch "$VULKAN_SDK_TAG" "https://github.com/KhronosGroup/$repo.git" "/tmp/$repo"
-            cmake -S "/tmp/$repo" -B "/tmp/$repo/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib
-            sudo cmake --build "/tmp/$repo/build" --target install
-          done
-          sudo ldconfig
-          pkg-config --exact-version="${VULKAN_SDK_TAG#vulkan-sdk-}" vulkan || pkg-config --modversion vulkan
-
-      - name: Build libplacebo
-        run: |
-          git clone --filter=blob:none https://github.com/haasn/libplacebo.git /tmp/libplacebo
-          cd /tmp/libplacebo
-          git checkout "$LIBPLACEBO_REV"
-          git submodule update --init --depth 1
-          meson setup build -Dtests=true -Dvulkan=enabled -Ddemos=false --prefix=/tmp/libplacebo-install
-          ninja -C build
-          meson test -C build --print-errorlogs
-          ninja -C build install
-
-      - name: Install libplacebo
-        run: |
-          sudo cp -a /tmp/libplacebo-install/. /usr/
-          sudo ldconfig
-
-      - name: Install nv-codec-headers
-        run: |
-          git clone --depth 1 --branch n12.2.72.0 https://github.com/FFmpeg/nv-codec-headers.git /tmp/nv-codec-headers
-          sudo make -C /tmp/nv-codec-headers install
-
-      - name: Setup ccache
-        uses: hendrikmuhs/ccache-action@v1.2
+      - uses: actions/cache@v4
         with:
-          key: mpv-linux
-          create-symlink: true
+          path: linux-build
+          key: linux-${{ hashFiles('ci/linux/build.sh') }}
 
-      - name: Build mpv
+      - name: Build libmpv
         run: |
-          meson setup build -Dlibmpv=true -Dgpl=false -Dvulkan=enabled -Dcuda-hwaccel=enabled -Dcuda-interop=enabled
-          ninja -C build
-          grep -q "List of enabled features:.*vulkan" build/meson-logs/meson-log.txt
+          rm -rf linux-build/mpv
+          ci/linux/build.sh
 
-      - name: Download linuxdeploy
+      - name: Bundle dependencies
         run: |
           curl -fL -o linuxdeploy.AppImage \
             https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
           chmod +x linuxdeploy.AppImage
-
-      - name: Package
-        run: |
-          LIBMPV="$(basename "$(ls build/libmpv.so.2.*.* | head -n 1)")"
-          mkdir -p AppDir/usr/lib
-          cp -L "build/$LIBMPV" AppDir/usr/lib/
-
+          mkdir -p AppDir/usr/lib out
+          cp linux-build/out/libmpv.so.2 AppDir/usr/lib/
           ./linuxdeploy.AppImage --appimage-extract-and-run \
             --appdir=AppDir \
-            --library="AppDir/usr/lib/$LIBMPV"
-
-          mkdir -p out
+            --library=AppDir/usr/lib/libmpv.so.2
           cp -aL AppDir/usr/lib/. out/
-          ln -sf "$LIBMPV" out/libmpv.so.2
-          ln -sf libmpv.so.2 out/libmpv.so
-
           for f in out/*.so*; do
-            [ -L "$f" ] && continue
             patchelf --set-rpath '$ORIGIN' "$f"
           done
 
