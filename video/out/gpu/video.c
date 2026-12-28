@@ -3902,17 +3902,14 @@ static void pass_yuv_target(struct gl_video *p, const struct ra_fbo *fbo,
     // Uniforms, so that a change needs no new program.
     gl_sc_uniform_f(p->sc, "y_from", black);
     gl_sc_uniform_vec2(p->sc, "yc_range", (float[2]){range, range * 224.0 / 219.0});
-    // With levels of its own the plane also has a colour table, whose shades lie
-    // between the 8-bit steps; one step of chroma is up to two of red or blue.
-    // The same for the four pixels that share a chroma sample.
-    if (p->yuv_white) {
-        GLSL(highp vec2 sample_at = floor(gl_FragCoord.xy * 0.5);)
-        GLSL(highp vec2 chroma_grain = fract(52.9829189 * fract(vec2(
-             dot(sample_at + vec2(37.0, 17.0), vec2(0.06711056, 0.00583715)),
-             dot(sample_at + vec2(71.0, 113.0), vec2(0.00583715, 0.06711056))))) - 0.5;)
-    } else {
-        GLSL(const vec2 chroma_grain = vec2(0.0);)
-    }
+    // Chroma too: rounded alone, slow changes of colour show steps. A 10-bit picture has
+    // shades between the 8-bit steps, and so has the second plane's colour table; one step
+    // of chroma is up to two of red or blue. The same for the four pixels that share a
+    // chroma sample.
+    GLSL(highp vec2 sample_at = floor(gl_FragCoord.xy * 0.5);)
+    GLSL(highp vec2 chroma_grain = fract(52.9829189 * fract(vec2(
+         dot(sample_at + vec2(37.0, 17.0), vec2(0.06711056, 0.00583715)),
+         dot(sample_at + vec2(71.0, 113.0), vec2(0.00583715, 0.06711056))))) - 0.5;)
     GLSL(color = vec4(y_from + yc_range.x * luma + grain,
                       128.0 + yc_range.y * (color.b - luma) / 1.8556 + chroma_grain.x,
                       128.0 + yc_range.y * (color.r - luma) / 1.5748 + chroma_grain.y,
