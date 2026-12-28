@@ -5345,7 +5345,17 @@ Screenshot
 ``--thumbnail-url=<url>``
     Read thumbnails from this URL instead of the file being played, for
     example a lower bitrate rendition of the same video. It must have the
-    same duration. The cache key is derived from this URL. Disabled if unset.
+    same duration. Disabled if unset.
+
+``--thumbnail-cache=<file>``
+    Keep the thumbnails of the current file in this file, as JPEG sheets of 25
+    thumbnails each. It is written once, when all thumbnails are done or when
+    generation is stopped, and read when generation starts. If it holds every
+    thumbnail, the video is not opened a second time at all. It is ignored if it
+    was made with a different ``--thumbnail-width``, ``--thumbnail-interval``,
+    ``--thumbnail-max`` or ``--thumbnail-keyframes``. mpv neither picks the name
+    nor deletes the file, so the caller must use one name per video and clean up.
+    Disabled if unset.
 
 ``--thumbnail-http-header-fields=<field1,field2,...>``
     HTTP header fields used when reading ``--thumbnail-url``, replacing

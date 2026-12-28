@@ -394,6 +394,7 @@ typedef struct MPOpts {
     double thumbnail_delay;
     int thumbnail_workers;
     int thumbnail_hwdec;
+    char *thumbnail_cache;
     struct filter_opts *filter_opts;
     struct dec_wrapper_opts *dec_wrapper;
     char **sub_name;

@@ -753,6 +753,7 @@ static const m_option_t mp_opts[] = {
     {"thumbnail-keyframes", OPT_BOOL(thumbnail_keyframes)},
     {"thumbnail-memory", OPT_INT(thumbnail_memory), M_RANGE(0, 4096)},
     {"thumbnail-url", OPT_STRING(thumbnail_url)},
+    {"thumbnail-cache", OPT_STRING(thumbnail_cache), .flags = M_OPT_FILE},
     {"thumbnail-http-header-fields", OPT_STRINGLIST(thumbnail_headers)},
     {"thumbnail-delay", OPT_DOUBLE(thumbnail_delay), M_RANGE(0, 60)},
     {"thumbnail-workers", OPT_INT(thumbnail_workers), M_RANGE(0, 16)},

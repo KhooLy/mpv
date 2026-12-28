@@ -117,6 +117,8 @@ struct thumbnailer {
     size_t slot_size;
     struct mp_sws_context *out_sws;
     enum pl_color_system sys;
+    char *cache;
+    int cached;
     int workers;
     mp_thread *threads;
     int nthreads;
@@ -1161,11 +1163,108 @@ static MP_THREAD_VOID worker_thread(void *arg)
     MP_THREAD_RETURN();
 }
 
+static struct thumb_sheets sheets_of(struct thumbnailer *t)
+{
+    return (struct thumb_sheets){
+        .interval = t->interval, .width = t->width, .max_count = t->max_count,
+        .keyframes = t->keyframes, .w = t->w, .h = t->h, .count = t->count,
+        .sys = t->sys, .step = t->step, .times = t->times, .slots = t->slots,
+    };
+}
+
+struct cache_job {
+    struct thumb_sheets sheets;
+    char *path;
+};
+
+static MP_THREAD_VOID cache_thread(void *arg)
+{
+    struct cache_job *job = arg;
+    mp_thread_set_name("thumb-cache");
+    lower_priority();
+    thumb_sheets_save(&job->sheets, job->path, NULL);
+    talloc_free(job);
+    MP_THREAD_RETURN();
+}
+
+static void cache_store(struct thumbnailer *t)
+{
+    if (!t->cache || t->resident <= t->cached)
+        return;
+    struct thumb_sheets sheets = sheets_of(t);
+    double start = mp_time_sec();
+    if (thumb_sheets_save(&sheets, t->cache, t->cancel)) {
+        MP_VERBOSE(t, "Stored %d thumbnails in %.2fs\n", t->resident, mp_time_sec() - start);
+        return;
+    }
+    if (!mp_cancel_test(t->cancel)) {
+        MP_WARN(t, "Could not write %s\n", t->cache);
+        return;
+    }
+    struct cache_job *job = talloc_zero(NULL, struct cache_job);
+    job->sheets = sheets;
+    job->path = talloc_steal(job, t->cache);
+    talloc_steal(job, t->slots);
+    talloc_steal(job, t->times);
+    mp_thread thread;
+    if (mp_thread_create(&thread, cache_thread, job)) {
+        talloc_free(job);
+        return;
+    }
+    mp_thread_detach(thread);
+}
+
+static struct thumb_sheets *cache_load(struct thumbnailer *t)
+{
+    if (!t->cache)
+        return NULL;
+    struct thumb_sheets *s = thumb_sheets_load(t->cache, t->memory > 0 ? t->memory : slot_budget());
+    if (s && (s->interval != t->interval || s->width != t->width ||
+              s->max_count != t->max_count || s->keyframes != t->keyframes))
+        TA_FREEP(&s);
+    return s;
+}
+
+static void cache_adopt(struct thumbnailer *t, struct thumb_sheets *s)
+{
+    t->slots = talloc_steal(t, s->slots);
+    for (int i = 0; i < t->count; i++) {
+        if (t->slots[i])
+            t->state[i] = SLOT_DONE;
+    }
+    t->sys = s->sys;
+    t->done = t->resident = t->cached = s->present;
+    MP_VERBOSE(t, "Loaded %d of %d thumbnails from the cache\n", t->done, t->count);
+}
+
+static bool cache_complete(struct thumbnailer *t, struct thumb_sheets *s)
+{
+    if (!s || s->present < s->count)
+        return false;
+    t->w = s->w;
+    t->h = s->h;
+    t->slot_size = s->w * s->h * 3 / 2;
+    t->step = s->step;
+    t->times = talloc_steal(t, s->times);
+    t->count = t->cap = s->count;
+    t->state = talloc_zero_array(t, uint8_t, t->count);
+    cache_adopt(t, s);
+    mp_mutex_lock(&t->lock);
+    t->ready = true;
+    t->changed = true;
+    mp_mutex_unlock(&t->lock);
+    return true;
+}
+
 static MP_THREAD_VOID thumbnail_thread(void *arg)
 {
     struct thumbnailer *t = arg;
     mp_thread_set_name("thumbnail");
     lower_priority();
+
+    struct thumb_sheets *cached = cache_load(t);
+    if (cache_complete(t, cached))
+        goto out;
 
     mp_stream_lavf_set_thread_headers(t->headers);
     net_setup(t);
@@ -1214,6 +1313,9 @@ static MP_THREAD_VOID thumbnail_thread(void *arg)
         worker_close(&w);
         goto out;
     }
+    if (cached && cached->w == t->w && cached->h == t->h && cached->count == t->count &&
+        !cached->times == !t->times && fabs(cached->step - t->step) < 0.01)
+        cache_adopt(t, cached);
     if (t->state[0] != SLOT_EMPTY)
         talloc_free(grab(t, w.d, w.fc, w.sh, w.avctx, w.sws, w.pkt, w.frame, 0));
 
@@ -1235,8 +1337,10 @@ static MP_THREAD_VOID thumbnail_thread(void *arg)
         mp_thread_join(t->threads[n]);
     MP_VERBOSE(t, "Done in %.2fs\n", mp_time_sec() - start);
     worker_close(&w);
+    cache_store(t);
 
 out:
+    talloc_free(cached);
     avformat_close_input(&t->fc);
     mp_mutex_lock(&t->lock);
     t->finished = true;
@@ -1270,6 +1374,8 @@ void mp_thumbnails_start(struct MPContext *mpctx)
     t->sweep = opts->thumbnail_sweep;
     t->keyframes = opts->thumbnail_keyframes;
     t->delay = opts->thumbnail_delay;
+    if (opts->thumbnail_cache && opts->thumbnail_cache[0])
+        t->cache = mp_get_user_path(t, mpctx->global, opts->thumbnail_cache);
     t->eager = t->delay <= 0;
     t->headers = NULL;
     for (int n = 0; opts->thumbnail_headers && opts->thumbnail_headers[n]; n++) {
