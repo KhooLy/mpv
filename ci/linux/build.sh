@@ -101,5 +101,5 @@ meson compile -C "$work/mpv"
 out=$work/out
 rm -rf "$out"
 mkdir -p "$out"
-cp -L "$work/mpv/libmpv.so.2" "$out/"
+strip --strip-unneeded -o "$out/libmpv.so.2" "$work/mpv/libmpv.so.2"
 echo "built $out/libmpv.so.2"
