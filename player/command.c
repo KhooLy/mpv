@@ -5120,17 +5120,7 @@ static int set_clipboard(struct MPContext *mpctx, void *arg,
 static int mp_property_thumbnail_info(void *ctx, struct m_property *prop,
                                       int action, void *arg)
 {
-    struct MPContext *mpctx = ctx;
-    switch (action) {
-    case M_PROPERTY_GET_TYPE:
-        *(struct m_option *)arg = (struct m_option){.type = CONF_TYPE_NODE};
-        return M_PROPERTY_OK;
-    case M_PROPERTY_GET:
-    case M_PROPERTY_GET_NODE:
-        return mp_thumbnails_info(mpctx, arg) ? M_PROPERTY_OK
-                                              : M_PROPERTY_UNAVAILABLE;
-    }
-    return M_PROPERTY_NOT_IMPLEMENTED;
+    return mp_thumbnails_info(ctx, action, arg);
 }
 
 static int mp_property_clipboard(void *ctx, struct m_property *prop,

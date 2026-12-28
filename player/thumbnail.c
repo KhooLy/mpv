@@ -53,6 +53,7 @@
 #include "misc/node.h"
 #include "misc/path_utils.h"
 #include "misc/thread_tools.h"
+#include "options/m_property.h"
 #include "options/options.h"
 #include "options/path.h"
 #include "video/mp_image.h"
@@ -1349,23 +1350,23 @@ void mp_thumbnails_update(struct MPContext *mpctx)
         mp_notify_property(mpctx, "thumbnail-info");
 }
 
-bool mp_thumbnails_info(struct MPContext *mpctx, struct mpv_node *res)
+int mp_thumbnails_info(struct MPContext *mpctx, int action, void *arg)
 {
     struct thumbnailer *t = mpctx->thumbnailer;
     if (!t)
-        return false;
+        return M_PROPERTY_UNAVAILABLE;
     mp_mutex_lock(&t->lock);
     bool ready = t->ready;
-    if (ready) {
-        node_init(res, MPV_FORMAT_NODE_MAP, NULL);
-        node_map_add_int64(res, "w", t->w);
-        node_map_add_int64(res, "h", t->h);
-        node_map_add_int64(res, "count", t->cap);
-        node_map_add_int64(res, "done", t->done);
-        node_map_add_double(res, "interval", t->step);
-    }
+    struct m_sub_property props[] = {
+        {"w",        SUB_PROP_INT64(t->w)},
+        {"h",        SUB_PROP_INT64(t->h)},
+        {"count",    SUB_PROP_INT64(t->cap)},
+        {"done",     SUB_PROP_INT64(t->done)},
+        {"interval", SUB_PROP_DOUBLE(t->step)},
+        {0}
+    };
     mp_mutex_unlock(&t->lock);
-    return ready;
+    return ready ? m_property_read_sub(props, action, arg) : M_PROPERTY_UNAVAILABLE;
 }
 
 void cmd_thumbnail(void *p)
