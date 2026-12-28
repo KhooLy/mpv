@@ -4097,6 +4097,8 @@ static int mp_property_sub_lines(void *ctx, struct m_property *prop,
             node_map_add_double(entry, "start", line->start);
             if (line->end != MP_NOPTS_VALUE)
                 node_map_add_double(entry, "end", line->end);
+            if (line->ass_full)
+                node_map_add_string(entry, "ass-full", line->ass_full);
         }
         talloc_free(lines);
         return M_PROPERTY_OK;
