@@ -116,6 +116,7 @@ struct thumbnailer {
 
     size_t slot_size;
     struct mp_sws_context *out_sws;
+    enum pl_color_system sys;
     int workers;
     mp_thread *threads;
     int nthreads;
@@ -265,10 +266,26 @@ static uint8_t *scale_frame(struct thumbnailer *t, struct mp_sws_context *sws,
     struct mp_image *src = mp_image_from_av_frame(frame);
     if (!src)
         return NULL;
+    if (thumb_hdr_prepare(src)) {
+        struct mp_image *sdr = thumb_hdr_to_sdr(sws, src, t->w, t->h);
+        talloc_free(src);
+        if (!sdr)
+            return NULL;
+        src = sdr;
+    }
+    mp_image_params_guess_csp(&src->params);
+    enum pl_color_system sys = src->params.repr.sys;
+    if (!pl_color_system_is_ycbcr_like(sys) || sys == PL_COLOR_SYSTEM_DOLBYVISION)
+        sys = PL_COLOR_SYSTEM_BT_601;
     struct mp_image *dst = mp_image_alloc(IMGFMT_420P, t->w, t->h);
     uint8_t *buf = NULL;
+    if (dst)
+        dst->params.repr.sys = sys;
     if (dst && mp_sws_scale(sws, dst, src) >= 0) {
-        buf = talloc_size(t, t->slot_size);
+        mp_mutex_lock(&t->lock);
+        t->sys = sys;
+        mp_mutex_unlock(&t->lock);
+        buf = talloc_size(NULL, t->slot_size);
         uint8_t *p = buf;
         for (int n = 0; n < 3; n++) {
             int pw = n ? t->w / 2 : t->w, ph = n ? t->h / 2 : t->h;
@@ -813,7 +830,9 @@ got:;
     AVFrame *src = frame;
     if (frame->hw_frames_ctx) {
         src = av_frame_alloc();
-        if (!src || av_hwframe_transfer_data(src, frame, 0) < 0) {
+        if (!src || av_hwframe_transfer_data(src, frame, 0) < 0 ||
+            av_frame_copy_props(src, frame) < 0)
+        {
             av_frame_free(&src);
             av_frame_unref(frame);
             return NULL;
@@ -1091,7 +1110,7 @@ static void work(struct thumbnailer *t, struct worker *w)
             break;
         }
         t->state[i] = buf ? SLOT_DONE : SLOT_FAILED;
-        t->slots[i] = buf;
+        t->slots[i] = talloc_steal(t->slots, buf);
         if (buf) {
             t->resident++;
             while (t->resident > t->cap)
@@ -1417,6 +1436,7 @@ void cmd_thumbnail(void *p)
     src.stride[1] = t->w / 2;
     src.planes[2] = src.planes[1] + t->w / 2 * t->h / 2;
     src.stride[2] = t->w / 2;
+    src.params.repr.sys = t->sys;
     mp_image_params_guess_csp(&src.params);
 
     struct mp_image *img = mp_image_alloc(IMGFMT_BGRA, t->w, t->h);

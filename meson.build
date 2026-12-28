@@ -205,6 +205,7 @@ sources = files(
     'player/playloop.c',
     'player/screenshot.c',
     'player/thumbnail.c',
+    'player/thumbnail_hdr.c',
     'player/scripting.c',
     'player/sub.c',
     'player/video.c',
