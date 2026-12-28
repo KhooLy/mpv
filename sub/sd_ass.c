@@ -1669,6 +1669,32 @@ static bool is_whitespace_only(bstr b)
     return true;
 }
 
+static void append_ass_full(void *ta_parent, bstr *b, ASS_Track *track,
+                            ASS_Event *event)
+{
+    long long s = event->Start;
+    long long e = s + event->Duration;
+
+    ASS_Style *style = (event->Style < 0 || event->Style >= track->n_styles) ? NULL : &track->styles[event->Style];
+
+    int sh = (s / 60 / 60 / 1000);
+    int sm = (s / 60 / 1000) % 60;
+    int ss = (s / 1000) % 60;
+    int sc = (s / 10) % 100;
+    int eh = (e / 60 / 60 / 1000);
+    int em = (e / 60 / 1000) % 60;
+    int es = (e / 1000) % 60;
+    int ec = (e / 10) % 100;
+
+    bstr_xappend_asprintf(ta_parent, b, "Dialogue: %d,%d:%02d:%02d.%02d,%d:%02d:%02d.%02d,%s,%s,%04d,%04d,%04d,%s,%s",
+        event->Layer,
+        sh, sm, ss, sc,
+        eh, em, es, ec,
+        (style && style->Name) ? style->Name : "", event->Name,
+        event->MarginL, event->MarginR, event->MarginV,
+        event->Effect, event->Text);
+}
+
 static bstr get_text_buf(struct sd *sd, double pts, enum sd_text_type type)
 {
     struct sd_ass_priv *ctx = sd->priv;
@@ -1694,27 +1720,7 @@ static bstr get_text_buf(struct sd *sd, double pts, enum sd_text_type type)
                 if (type == SD_TEXT_TYPE_PLAIN) {
                     ass_to_plaintext(b, event->Text);
                 } else if (type == SD_TEXT_TYPE_ASS_FULL) {
-                    long long s = event->Start;
-                    long long e = s + event->Duration;
-
-                    ASS_Style *style = (event->Style < 0 || event->Style >= track->n_styles) ? NULL : &track->styles[event->Style];
-
-                    int sh = (s / 60 / 60 / 1000);
-                    int sm = (s / 60 / 1000) % 60;
-                    int ss = (s / 1000) % 60;
-                    int sc = (s / 10) % 100;
-                    int eh = (e / 60 / 60 / 1000);
-                    int em = (e / 60 / 1000) % 60;
-                    int es = (e / 1000) % 60;
-                    int ec = (e / 10) % 100;
-
-                    bstr_xappend_asprintf(NULL, b, "Dialogue: %d,%d:%02d:%02d.%02d,%d:%02d:%02d.%02d,%s,%s,%04d,%04d,%04d,%s,%s",
-                        event->Layer,
-                        sh, sm, ss, sc,
-                        eh, em, es, ec,
-                        (style && style->Name) ? style->Name : "", event->Name,
-                        event->MarginL, event->MarginR, event->MarginV,
-                        event->Effect, event->Text);
+                    append_ass_full(NULL, b, track, event);
                 } else {
                     bstr_xappend(NULL, b, bstr0(event->Text));
                 }
@@ -1879,8 +1885,12 @@ static struct sub_lines *get_lines(struct sd *sd)
             talloc_steal(res, plain);
         }
 
+        bstr full = {0};
+        append_ass_full(res, &full, track, event);
+
         struct sub_line line = {
             .text  = plain,
+            .ass_full = full.start,
             .start = event->Start / 1000.0,
             .end   = event->Duration == UNKNOWN_DURATION * 1000
                          ? MP_NOPTS_VALUE

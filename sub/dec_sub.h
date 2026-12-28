@@ -43,6 +43,7 @@ struct attachment_list {
 
 struct sub_line {
     char *text;
+    char *ass_full;
     double start;
     double end;
 };
