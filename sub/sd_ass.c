@@ -72,6 +72,8 @@
 // With this much ready, no more workers than the frames take. After a jump nothing is
 // ready: filling it all up at full speed kept the GPU from its first pictures.
 #define NEEDED_WORKERS_SEC 0.3
+#define CALM_READY_SEC 0.35
+#define CALM_SEC 6.0
 // When the subtitles only move up or down, frames that are ready stay good this long,
 // and later until their replacement is there.
 #define MOVED_SEC 0.25
@@ -207,6 +209,7 @@ struct sd_ass_priv {
     double async_ema;
     double async_peak; // the slowest of the last frames, fading
     double sched;
+    int64_t calm_next; // when the next frame may be begun while the threads are not to hurry
     double render_scale;
     double applied_scale;
     int64_t scale_changed;
@@ -1533,6 +1536,14 @@ static MP_THREAD_VOID worker_main(void *arg)
             covered |= fabs(ctx->queue[n].pts - ctx->sched) < ctx->step / 2;
         if (covered || ctx->sched - base > NEEDED_WORKERS_SEC)
             wanted = MPMIN(wanted, needed);
+        // After a start one alone, a little faster than they are shown, once some are ready.
+        // Then up to twice as fast: the lead comes back bit by bit, not at once.
+        double runs = esplus_runs_for(ESPLUS_FIX_CALM_SUBS);
+        bool calm = runs >= 0 && runs < CALM_SEC && ctx->sched - base > CALM_READY_SEC;
+        if (calm && (w != ctx->workers || now < ctx->calm_next)) {
+            mp_cond_timedwait(&ctx->cv, &ctx->mu, 5000000LL);
+            continue;
+        }
         if (w - ctx->workers >= wanted) {
             mp_cond_timedwait(&ctx->cv, &ctx->mu, 10000000LL);
             continue;
@@ -1546,6 +1557,10 @@ static MP_THREAD_VOID worker_main(void *arg)
                      ctx->queue[n].gen == ctx->cfg.gen;
         if (ready)
             continue;
+        if (calm && !ctx->calm_next)
+            MP_INFO(sd, "calm start: threads in no hurry\n");
+        if (calm)
+            ctx->calm_next = now + (int64_t)(ctx->step * (runs < 2 ? 0.8e9 : 0.5e9));
 
         struct async_cfg cfg = ctx->cfg;
         ASS_Track *track = ctx->ass_track;
@@ -1579,6 +1594,9 @@ static MP_THREAD_VOID worker_main(void *arg)
         bool dep = true, done = false;
 #ifdef HAVE_NV_ENGINE
         if (w->nv && cfg.nv_on) {
+#ifdef ASS_NV_API_FLAT_UNWRITTEN
+            ass_nv_set_flat_unwritten(w->renderer, 0);      // copies whole images
+#endif
             struct mp_osd_res sdim = scale_dim(cfg.dim, cfg.render_scale);
             struct nv_layout lay = nv_layout_for(ctx->nv_phases, &sdim, !!rb, cfg.scale,
                                                  cfg.storage_w, cfg.storage_h,
@@ -1601,6 +1619,17 @@ static MP_THREAD_VOID worker_main(void *arg)
         }
 #endif
         if (!done) {
+#ifdef ASS_NV_API_FLAT_UNWRITTEN
+            // Signs are flat almost everywhere: the renderer need not write what the
+            // packer takes from the map.
+            mp_sub_packer_set_sparse(w->packer, true);
+            bool uses_map = !rb && mp_sub_packer_uses_map(w->packer, cfg.format);
+#ifdef ASS_NV_SMALL
+            ass_nv_set_flat_unwritten(w->renderer, uses_map ? ASS_NV_SMALL : 0);
+#else
+            ass_nv_set_flat_unwritten(w->renderer, uses_map);
+#endif
+#endif
 #ifdef ASS_PLACEMENTS_API
             bool ordered = true, given = false;
 #if HAVE_TIZEN_ESPLUS
@@ -1834,6 +1863,27 @@ static void drain_events(struct sd *sd, double pts)
         merge_pending(sd, true, until);
     else if (ahead <= PENDING_DUE_MS || ctx->draining)
         merge_pending(sd, false, until);
+}
+
+// Called again and again while subtitles are read. Between the first picture after a jump
+// and the start of the playback nobody asks for subtitles, for up to 0.6 s: the lines
+// that were due then waited for that, and all threads for the lines. They had made three
+// frames when the playback began, and the next pictures showed older ones.
+static bool accepts_packet(struct sd *sd, double pts)
+{
+    struct sd_ass_priv *ctx = sd->priv;
+    if (!ctx->num_workers || !ctx->num_pending)
+        return true;
+    mp_mutex_lock(&ctx->mu);
+    int64_t idle = mp_time_ns() - ctx->req_time;
+    long long at = llrint(ctx->req_pts * 1000);
+    bool due = ctx->req_time && !ctx->paused &&
+               (ctx->draining ? !ctx->busy : idle > 60000000LL &&
+                ctx->pending_start - at <= PENDING_DUE_MS);
+    mp_mutex_unlock(&ctx->mu);
+    if (due)
+        merge_pending(sd, false, at + PENDING_DUE_MS + PENDING_BATCH_MS);
+    return true;
 }
 
 static void prune_queue(struct sd_ass_priv *ctx, double pts, double late)
@@ -2647,6 +2697,7 @@ const struct sd_functions sd_ass = {
     .name = "ass",
     .accept_packets_in_advance = true,
     .init = init,
+    .accepts_packet = accepts_packet,
     .decode = decode,
     .get_bitmaps = get_bitmaps,
     .get_text = get_text,

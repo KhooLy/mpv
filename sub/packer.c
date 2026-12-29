@@ -71,8 +71,16 @@ struct mp_sub_packer {
     bool sparse_ok, sparse;
     struct packed_src *srcs;    // the images the cached parts were cut from
     int num_srcs;
+    struct small_src *small;    // for each cached part
     int lost;                   // frames that could not be packed
     bool store;                 // memory from the store below
+};
+
+// A part of an image that libass left small: copied as it is and enlarged by the graphics
+// chip, which does what libass would have done, with a fraction of the bytes.
+struct small_src {
+    const struct ass_image *img;    // NULL: an ordinary part
+    int x, y;                       // in its small pixels
 };
 
 struct packed_src {
@@ -409,6 +417,12 @@ void mp_sub_packer_set_store(struct mp_sub_packer *p, bool on)
     p->store = on;
 }
 
+// Whether flat blocks of libass images are taken from their map and never read.
+bool mp_sub_packer_uses_map(struct mp_sub_packer *p, int format)
+{
+    return p->sparse && p->sparse_ok && format != SUBBITMAP_BGRA;
+}
+
 void mp_sub_packer_set_sparse(struct mp_sub_packer *p, bool sparse)
 {
     if (sparse != p->sparse)
@@ -451,6 +465,8 @@ static void add_run(struct mp_sub_packer *p, struct sub_bitmaps *res,
 {
     static const uint8_t opaque = 255;
     MP_TARRAY_GROW(p, p->cached_parts, res->num_parts);
+    MP_TARRAY_GROW(p, p->small, res->num_parts);
+    p->small[res->num_parts] = (struct small_src){0};
     struct sub_bitmap *b = &p->cached_parts[res->num_parts++];
     *b = (struct sub_bitmap){
         .bitmap = r.cls == 1 ? (void *)&opaque
@@ -461,6 +477,17 @@ static void add_run(struct mp_sub_packer *p, struct sub_bitmaps *res,
         .dw = r.w, .dh = r.h,
         .x = img->dst_x + r.x, .y = img->dst_y + r.y,
     };
+#ifdef ASS_NV_API_SMALL
+    int w, h, by = ass_nv_image_small(img, &w, &h);
+    if (by && r.cls != 1) {
+        int cols, ox, oy;
+        ass_nv_image_flat(img, &cols, &ox, &oy);
+        p->small[res->num_parts - 1] = (struct small_src){img, (r.x + ox) / by, (r.y + oy) / by};
+        b->bitmap = NULL;
+        b->w = r.w / by;
+        b->h = r.h / by;
+    }
+#endif
 }
 
 // Cut the image into 16x16 blocks: empty ones are dropped, opaque ones become
@@ -477,15 +504,27 @@ static void add_sparse(struct mp_sub_packer *p, struct sub_bitmaps *res,
 #endif
     int bx0 = ox >> 4, px = ox & 15;
     int cols = (img->w + px + 15) >> 4;
-    if (img->w < SPARSE_MIN || img->h < SPARSE_MIN || cols > SPARSE_MAX_COLS) {
+    // With a map the flat blocks may not be written at all (mp_sub_packer_uses_map).
+    if ((!map && (img->w < SPARSE_MIN || img->h < SPARSE_MIN)) || cols > SPARSE_MAX_COLS) {
         add_run(p, res, img, (struct sparse_run){0, img->w, 0, img->h, 2});
         return;
     }
     uint8_t cls[SPARSE_MAX_COLS];
     struct sparse_run open[SPARSE_MAX_COLS], next[SPARSE_MAX_COLS];
     int num_open = 0;
-    for (int y = 0, bh; y < img->h; y += bh) {
-        bh = MPMIN(16 - ((y + oy) & 15), img->h - y);
+    int left = 0, right = img->w, top = 0, bottom = img->h;
+#ifdef ASS_NV_API_SMALL
+    int all_w, all_h;
+    if (map && ass_nv_image_small(img, &all_w, &all_h)) {
+        // Whole blocks, also where that is a bit outside of the picture.
+        left = -px;
+        top = -(oy & 15);
+        right = MPMIN(cols * 16 - px, all_w - ox);
+        bottom = MPMIN(MP_ALIGN_UP(img->h + oy, 16), all_h) - oy;
+    }
+#endif
+    for (int y = top, bh; y < bottom; y += bh) {
+        bh = MPMIN(16 - ((y + oy) & 15), bottom - y);
         if (map) {
             memcpy(cls, map + ((y + oy) >> 4) * (ptrdiff_t)map_cols + bx0, cols);
         } else {
@@ -506,7 +545,7 @@ static void add_sparse(struct mp_sub_packer *p, struct sub_bitmaps *res,
                 e++;
             if (!cls[c])
                 continue;
-            int x0 = MPMAX(c * 16 - px, 0), x1 = MPMIN(e * 16 - px, img->w);
+            int x0 = MPMAX(c * 16 - px, left), x1 = MPMIN(e * 16 - px, right);
             while (o < num_open && open[o].x + open[o].w <= x0)
                 add_run(p, res, img, open[o++]);
             if (o < num_open && open[o].x == x0 && open[o].w == x1 - x0 &&
@@ -725,6 +764,15 @@ static bool pack_libass(struct mp_sub_packer *p, struct sub_bitmaps *res)
     for (int n = 0; n < res->num_parts; n++) {
         struct sub_bitmap *b = &res->parts[n];
         void *pdata = base + b->src_y * stride + b->src_x;
+#ifdef ASS_NV_API_SMALL
+        struct small_src *s = &p->small[n];
+        if (s->img) {
+            ass_nv_image_small_copy(s->img, s->x, s->y, b->w, b->h, pdata, stride);
+            b->bitmap = pdata;
+            b->stride = stride;
+            continue;
+        }
+#endif
         memcpy_pic(pdata, b->bitmap, b->w, b->h, stride, b->stride);
         fill_padding_1(pdata, b->w, b->h, stride, padding);
 

@@ -33,6 +33,19 @@
 _Atomic int esplus_fix = ESPLUS_FIX_DEFAULT;
 _Atomic int esplus_rest;
 
+static _Atomic int64_t runs_since;
+
+void esplus_runs(bool on)
+{
+    atomic_store(&runs_since, on ? mp_time_ns() : 0);
+}
+
+double esplus_runs_for(int fix)
+{
+    int64_t since = atomic_load(&runs_since);
+    return (atomic_load(&esplus_fix) & fix) && since ? (mp_time_ns() - since) / 1e9 : -1;
+}
+
 static int memory_mb(void)
 {
     static _Atomic int mb;

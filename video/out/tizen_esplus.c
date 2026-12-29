@@ -16,6 +16,7 @@
 #include "osdep/timer.h"
 #include "tizen_esplus.h"
 #include "tizen_dlog_tap.h"
+#include "video/out/tizen_steps.h"
 
 
 enum {
@@ -472,6 +473,7 @@ static void clear_player(struct esplus *e)
 
 static void log_teardown(struct esplus *e)
 {
+    esplus_runs(false);
     if (e->h)
         MP_INFO(e, "teardown (state %s, prepared %d, started %d)\n",
                 state_name(state_of(e->h)), e->prepared, e->started);
@@ -1719,6 +1721,7 @@ static void advance(struct esplus *e)
             return;
         }
         e->started = true;
+        esplus_runs(e->configured[ESPLUS_VIDEO]); // not while the processor decodes
         tizen_dlog_tap_install(e->log);
         MP_INFO(e, "start -> %d (state %s), %.0f ms after it was ready\n", rc,
                 state_name(state_of(e->h)), (mp_time_ns() - e->prepared_at) / 1e6);

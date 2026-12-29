@@ -42,6 +42,7 @@ void mp_sub_packer_set_sparse(struct mp_sub_packer *p, bool sparse);
 // pictures is made by another one (see `store` in packer.c).
 void mp_sub_packer_set_store(struct mp_sub_packer *p, bool on);
 // Frames since the last call that got no subtitles because packing failed.
+bool mp_sub_packer_uses_map(struct mp_sub_packer *p, int format);
 int mp_sub_packer_take_lost(struct mp_sub_packer *p);
 
 #ifdef ASS_NV_SPLIT

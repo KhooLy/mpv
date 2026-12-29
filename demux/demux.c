@@ -306,6 +306,7 @@ struct demux_internal {
 
     // demux user state (user thread, somewhat similar to reader/decoder state)
     double last_playback_pts;   // last playback_pts from demux_update()
+    int64_t calm_next;          // when the next packet is due while the reading is not to hurry
     bool force_metadata_update;
 
     // Chapter/edition lists staged by the demux thread (demux_lists_changed),
@@ -2492,6 +2493,9 @@ static bool lazy_stream_needs_wait(struct demux_stream *ds)
 }
 
 // Returns true if there was "progress" (lock was released temporarily).
+#define CALM_READY_SEC 1.5
+#define CALM_RATE (8 << 20) // bytes a second, at least
+
 static bool read_packet(struct demux_internal *in)
 {
     bool was_reading = in->reading;
@@ -2504,6 +2508,7 @@ static bool read_packet(struct demux_internal *in)
     // the minimum, or if a stream explicitly needs new packets. Also includes
     // safe-guards against packet queue overflow.
     bool read_more = false, prefetch_more = false, refresh_more = false;
+    double ready = INFINITY; // seconds, of the stream that has the least
     uint64_t total_fw_bytes = 0;
     for (int n = 0; n < in->num_streams; n++)
         total_fw_bytes += get_forward_buffered_bytes(in->streams[n]->ds);
@@ -2524,6 +2529,10 @@ static bool read_packet(struct demux_internal *in)
         }
         // (A sparse stream may not see its old position again for minutes.)
         refresh_more |= ds->refreshing && ds->eager;
+        if (ds->eager) {
+            bool known = ds->queue->last_ts != MP_NOPTS_VALUE && ds->base_ts != MP_NOPTS_VALUE;
+            ready = MPMIN(ready, known ? ds->queue->last_ts - ds->base_ts : 0);
+        }
         if (ds->eager && ds->queue->last_ts != MP_NOPTS_VALUE &&
             in->min_secs > 0 && ds->base_ts != MP_NOPTS_VALUE &&
             ds->queue->last_ts >= ds->base_ts &&
@@ -2617,6 +2626,18 @@ static bool read_packet(struct demux_internal *in)
     bool eof = true;
     if (demux->desc->read_packet && !demux_read_interrupted(demux))
         eof = !demux->desc->read_packet(demux, &pkt);
+
+    // While the video runs and enough is loaded: three times what it needs, no more. A few
+    // ms at a time.
+    if (pkt && !read_more && ready > CALM_READY_SEC && !isinf(ready) &&
+        esplus_runs_for(ESPLUS_FIX_CALM_READ) >= 0)
+    {
+        double rate = MPMAX(CALM_RATE, 3 * total_fw_bytes / ready);
+        in->calm_next = MPMAX(in->calm_next, now) + (int64_t)(pkt->len / rate * 1e9);
+        int64_t wait = in->calm_next - mp_time_ns();
+        if (wait > 4000000)
+            mp_sleep_ns(MPMIN(wait, 20000000));
+    }
 
     mp_mutex_lock(&in->lock);
     update_cache(in);
