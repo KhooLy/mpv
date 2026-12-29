@@ -170,6 +170,8 @@ struct priv {
     struct curl_slist *headers;
     char *url;
     const struct curl_scheme *scheme;
+    bool pinned; // range requests go straight to the redirect target
+    bool pin_failed;
 
     // Stream parameters
     bool seekable;
@@ -557,7 +559,11 @@ static void check_http_reply(struct priv *p, long resp, int64_t range_start,
         return;
     }
     if (!is_http_success(resp)) {
-        MP_ERR(p, "HTTP error %ld\n", resp);
+        if (p->pinned) {
+            MP_VERBOSE(p, "HTTP error %ld from the redirect target\n", resp);
+        } else {
+            MP_ERR(p, "HTTP error %ld\n", resp);
+        }
         p->reply_rejected = true;
         return;
     }
@@ -759,6 +765,37 @@ static void request_failed(struct priv *p)
     mp_mutex_unlock(&p->mtx);
 }
 
+// Skip the redirect on later requests. Custom headers stay with the original
+// host, since libcurl only strips credentials from redirects it follows itself.
+static void pin_redirect(struct priv *p)
+{
+    if (p->pinned || p->pin_failed || !p->seekable ||
+        p->scheme->proto != MP_CURL_PROTO_HTTP ||
+        (p->net_opts->http_header_fields && p->net_opts->http_header_fields[0]))
+        return;
+    long redirects = 0;
+    char *target = NULL;
+    curl_easy_getinfo(p->curl, CURLINFO_REDIRECT_COUNT, &redirects);
+    curl_easy_getinfo(p->curl, CURLINFO_EFFECTIVE_URL, &target);
+    if (redirects <= 0 || !target)
+        return;
+    char *copy = talloc_strdup(p, target);
+    p->pinned = check_setopt(p, "CURLOPT_URL",
+                             curl_easy_setopt(p->curl, CURLOPT_URL, copy));
+    talloc_free(copy);
+}
+
+static bool unpin_redirect(struct priv *p)
+{
+    if (!p->pinned)
+        return false;
+    MP_VERBOSE(p, "Redirect target stopped working, using the original URL\n");
+    p->pinned = false;
+    p->pin_failed = true;
+    return check_setopt(p, "CURLOPT_URL",
+                        curl_easy_setopt(p->curl, CURLOPT_URL, p->url));
+}
+
 static void start_request(struct priv *p)
 {
     if (p->finished) {
@@ -812,6 +849,9 @@ static void start_request(struct priv *p)
         request_failed(p);
         return;
     }
+
+    if (p->probed)
+        pin_redirect(p);
 
     p->request_received = 0;
     p->reply_end = -1;
@@ -876,6 +916,12 @@ static void on_done(struct priv *p, CURLcode code)
     p->rate_ns = 0;
     p->rate_bytes = 0;
     p->rate_resume = false;
+    bool failed = p->reply_rejected ? !p->finished : code != CURLE_OK;
+    if (failed && !aborted && !received && unpin_redirect(p)) {
+        start_request(p);
+        return;
+    }
+
     if (p->reply_rejected && !aborted) {
         // The reply check cut the transfer short, so the curl result means
         // nothing. This is either the end of a file of unknown size or an
