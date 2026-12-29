@@ -143,6 +143,19 @@ jobs:
       - name: Install dependencies
         run: brew install -q meson nasm pkgconf
 
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: mpv-macos
+          create-symlink: true
+          max-size: 2G
+
+      - name: Route clang through ccache
+        run: |
+          for compiler in clang clang++; do
+            ln -sf "$(command -v ccache)" "/usr/local/bin/$compiler"
+          done
+
       - name: Build libmpv for iOS and tvOS
         run: |
           for sdk in iphoneos appletvos; do
@@ -189,12 +202,6 @@ jobs:
           echo "PKG_CONFIG_PATH=/tmp/libplacebo-install/lib/pkgconfig:$(brew --prefix)/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "LDFLAGS=-L/tmp/libplacebo-install/lib" >> "$GITHUB_ENV"
           echo "CPPFLAGS=-I/tmp/libplacebo-install/include" >> "$GITHUB_ENV"
-
-      - name: Setup ccache
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: mpv-macos
-          create-symlink: true
 
       - name: Build mpv
         run: |
