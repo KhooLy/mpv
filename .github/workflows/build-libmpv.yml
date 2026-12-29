@@ -227,7 +227,7 @@ jobs:
           name: libmpv-windows-x86_64
           path: out/
 
-  apple-xcframework:
+  apple:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -254,11 +254,6 @@ jobs:
         with:
           name: libmpv-apple.xcframework
           path: out-xcframework/
-
-  macos-arm64:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
 
       - name: Install macOS desktop dependencies
         run: |
@@ -456,7 +451,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, macos, windows, apple-xcframework, macos-arm64, android-bundle, tv]
+    needs: [linux, macos, windows, apple, android-bundle, tv]
     runs-on: ubuntu-latest
     permissions:
       contents: write
