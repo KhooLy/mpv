@@ -6274,6 +6274,13 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     network thread from the consumer (default: 4 MiB, minimum: 32 KiB).
     Lower values may reduce in-flight data and reduce latency.
 
+``--curl-index-cache=<dir>``
+    Keep the first and last 512 KiB of each HTTP file opened by URL in this
+    directory. The end of MKV and MP4 files is then fetched alongside the start
+    on the first open, and opening the same URL again reads both from disk. The
+    saved copy is dropped when the file size no longer matches. Default: empty
+    (disabled).
+
 ``--curl-max-request-size=<bytes>``
     For seekable streams, split the transfer into Range requests of at most
     this size (default: 0, i.e. one open-ended request for the whole stream).

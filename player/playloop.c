@@ -1747,6 +1747,13 @@ void run_playloop(struct MPContext *mpctx)
 
     handle_loop_file(mpctx);
 
+    if (mpctx->demuxer && !mpctx->stop_play &&
+        demux_source_broken(mpctx->demuxer))
+    {
+        mpctx->error_playing = MPV_ERROR_LOADING_FAILED;
+        mpctx->stop_play = PT_ERROR;
+    }
+
     handle_keep_open(mpctx);
 
     handle_sstep(mpctx);

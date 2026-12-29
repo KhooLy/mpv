@@ -1275,6 +1275,13 @@ void demux_stop_thread(struct demuxer *demuxer)
 }
 
 // The demuxer thread will call cb(ctx) if there's a new packet, or EOF is reached.
+bool demux_source_broken(struct demuxer *demuxer)
+{
+    struct demux_internal *in = demuxer->in;
+    struct stream *stream = in->d_thread->stream;
+    return stream && atomic_load(&stream->broken);
+}
+
 void demux_set_wakeup_cb(struct demuxer *demuxer, void (*cb)(void *ctx), void *ctx)
 {
     struct demux_internal *in = demuxer->in;

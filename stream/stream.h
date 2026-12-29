@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <sys/types.h>
 
 #include "common/common.h"
@@ -325,6 +326,9 @@ typedef struct stream {
     bool streaming : 1; // known to be a network stream if true
     bool seekable : 1; // presence of general byte seeking support
     bool fast_skip : 1; // consider stream fast enough to fw-seek by skipping
+    // Set when data served without a request turns out to be unusable, so the
+    // end of the stream must not be taken for the end of the file.
+    atomic_bool broken;
     bool is_network : 1; // I really don't know what this is for
     bool is_local_fs : 1; // from the filesystem
     bool is_directory : 1; // directory on the filesystem
