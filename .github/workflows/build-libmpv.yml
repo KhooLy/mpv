@@ -321,10 +321,10 @@ jobs:
         run: |
           mkdir -p out-x86_64
           cp -L build-x86_64/libmpv.2.dylib out-x86_64/libmpv.dylib
-          dylibbundler --bundle-deps --fix-file out-x86_64/libmpv.dylib \
+          cp -L "$CONDA_PREFIX/lib/libMoltenVK.dylib" out-x86_64/
+          dylibbundler --bundle-deps --fix-file out-x86_64/libmpv.dylib --fix-file out-x86_64/libMoltenVK.dylib \
             --dest-dir out-x86_64/ --install-path @loader_path/ --overwrite-files \
             --search-path "$CONDA_PREFIX/lib" --search-path /tmp/libplacebo-x86_64-install/lib
-          cp -L "$CONDA_PREFIX/lib/libMoltenVK.dylib" out-x86_64/
           ls out-x86_64/libplacebo*.dylib
 
       - name: Verify portable Intel libraries
@@ -341,6 +341,9 @@ jobs:
               echo "non-portable dependency found in $dylib" >&2
               exit 1
             fi
+            for dep in $(otool -L "$dylib" | tail -n +3 | awk '$1 ~ /^@(rpath|loader_path)\// {print $1}'); do
+              test -f "out-x86_64/${dep#*/}" || { echo "$dylib needs $dep, which is not bundled" >&2; exit 1; }
+            done
           done
 
       - uses: actions/upload-artifact@v4
