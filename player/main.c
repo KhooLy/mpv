@@ -67,6 +67,7 @@
 #include "sub/osd.h"
 #include "video/out/vo.h"
 #if HAVE_TIZEN_ESPLUS
+#include "video/out/tizen_esplus.h"
 #include "video/out/tizen_steps.h"
 #endif
 
@@ -224,9 +225,12 @@ void mp_destroy(struct MPContext *mpctx)
     talloc_free(mpctx->abort_list);
     mp_mutex_destroy(&mpctx->abort_lock);
     talloc_free(mpctx->mconfig); // destroy before dispatch
+#if HAVE_TIZEN_ESPLUS
+    struct mpv_global *global = mpctx->global;
+#endif
     talloc_free(mpctx);
 #if HAVE_TIZEN_ESPLUS
-    esplus_keep_freed(false);
+    esplus_disown(global);
 #endif
 }
 

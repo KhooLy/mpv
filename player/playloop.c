@@ -424,7 +424,8 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
     // when mpv decodes the video: the TV's clock started at the target while mpv was
     // still seconds before it, and all of those pictures came too late.
     if (seek.exact != MPSEEK_KEYFRAME && seek_pts != MP_NOPTS_VALUE &&
-        seek.type != MPSEEK_FACTOR && (esplus_pictures_playing() || esplus_sound_only()))
+        seek.type != MPSEEK_FACTOR && esplus_owned_by(mpctx->global) &&
+        (esplus_pictures_playing() || esplus_sound_only()))
         hr_seek = true;
 #endif
 
@@ -501,8 +502,9 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
     reset_playback_state(mpctx);
 
 #if HAVE_TIZEN_ESPLUS
-    esplus_seek(demux_flags & SEEK_FACTOR ? MP_NOPTS_VALUE : seek_pts,
-                seek.flags & MPSEEK_FLAG_ESPLUS_RETRY);
+    if (esplus_owned_by(mpctx->global))
+        esplus_seek(demux_flags & SEEK_FACTOR ? MP_NOPTS_VALUE : seek_pts,
+                    seek.flags & MPSEEK_FLAG_ESPLUS_RETRY);
 #endif
 
     demux_block_reading(mpctx->demuxer, false);
@@ -1481,7 +1483,7 @@ static void handle_playback_restart(struct MPContext *mpctx)
         int lead = env ? atoi(env) : 0;
         double due = 0; // from the start of the sound to the second picture
 #if HAVE_TIZEN_ESPLUS
-        if (esplus_sound_only()) {
+        if (esplus_owned_by(mpctx->global) && esplus_sound_only()) {
             lead = MPMAX(lead, ESPLUS_JUMP_LEAD);
             lead = MPMAX(lead, mp_decoder_wrapper_get_jump_lead(mpctx->vo_chain->track->dec));
             if ((atomic_load(&esplus_fix) & ESPLUS_FIX_OVERLAP) && mpctx->ao &&
@@ -1889,7 +1891,7 @@ void run_playloop(struct MPContext *mpctx)
 
 #if HAVE_TIZEN_ESPLUS
     int64_t esplus_start = mp_time_ns();
-    if (!mpctx->stop_play && !mpctx->seek.type) {
+    if (!mpctx->stop_play && !mpctx->seek.type && esplus_owned_by(mpctx->global)) {
         double timeout = INFINITY;
         double retry_target = MP_NOPTS_VALUE;
         bool started_video = false;

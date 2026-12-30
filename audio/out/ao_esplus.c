@@ -6,6 +6,7 @@
 #include "audio/format.h"
 #include "common/common.h"
 #include "common/msg.h"
+#include "osdep/timer.h"
 #include "video/out/tizen_esplus.h"
 #include "ao.h"
 #include "internal.h"
@@ -26,6 +27,9 @@ struct priv {
     bool playing;
     enum esplus_audio_codec codec;
     uint8_t *bitstream;
+    // Since when the clock has stood at still_at, with the same sound sent.
+    double still_at, still_end;
+    int64_t still_since;
 };
 
 static int unwrap_burst(struct ao *ao, const uint16_t *burst, int bytes)
@@ -159,6 +163,7 @@ static int init(struct ao *ao)
     ao->device_buffer = BUFFER_SECS * ao->samplerate;
     p->start_pts = p->end_pts = MP_NOPTS_VALUE;
 
+    esplus_own(ao->global);
     p->esplus = esplus_get(ao->log);
     if (!p->esplus)
         return -1;
@@ -249,12 +254,23 @@ static void get_state(struct ao *ao, struct mp_pcm_state *state)
     double queued = 0;
     for (int n = 0; n < p->num_queued; n++)
         queued += frame_secs(ao, p->queue[n]);
-    bool starved = !p->num_queued && esplus_audio_starved(p->esplus);
-    if (p->end_pts != MP_NOPTS_VALUE && !starved) {
+    if (p->end_pts != MP_NOPTS_VALUE) {
         double now = esplus_time(p->esplus);
+        // The TV's word that it ran out of sound can come after the next was sent: right
+        // after a jump it did, and with nothing left to play as the answer here, the
+        // pictures were moved by the half second that was there. It holds only once the
+        // clock stands.
+        bool starved = !p->num_queued && esplus_audio_starved(p->esplus);
+        int64_t t = mp_time_ns();
+        if (!starved || now != p->still_at || p->end_pts != p->still_end) {
+            p->still_at = now;
+            p->still_end = p->end_pts;
+            p->still_since = t;
+        }
         if (now == MP_NOPTS_VALUE)
             now = p->start_pts;
-        queued += MPMAX(0, p->end_pts - now);
+        if (t - p->still_since < MP_TIME_MS_TO_NS(300))
+            queued += MPMAX(0, p->end_pts - now);
     }
 
     state->delay = queued;

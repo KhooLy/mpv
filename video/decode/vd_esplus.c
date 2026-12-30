@@ -596,6 +596,7 @@ static struct mp_decoder *create(struct mp_filter *parent,
         MP_INFO(p, "%dx%d, %.3f fps: the TV shows this one itself\n", w, h, codec->fps);
     choose_rate(p);
 
+    esplus_own(f->global);
     p->esplus = esplus_get(f->log);
     if (!p->esplus) {
         talloc_free(f);

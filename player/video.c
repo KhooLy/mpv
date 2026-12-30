@@ -727,7 +727,8 @@ static void update_avsync_before_frame(struct MPContext *mpctx)
 #if HAVE_TIZEN_ESPLUS
     if (first_frame) {
         memset(&start_clock, 0, sizeof(start_clock));
-        start_clock.wait = esplus_sound_only() || esplus_pictures();
+        start_clock.wait = esplus_owned_by(mpctx->global) &&
+                           (esplus_sound_only() || esplus_pictures());
     }
 #endif
     if (first_frame && mpctx->audio_status == STATUS_PLAYING) {

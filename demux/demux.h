@@ -325,6 +325,15 @@ struct sh_stream *demux_get_stream(struct demuxer *demuxer, int index);
 int demux_get_num_stream(struct demuxer *demuxer);
 
 struct sh_stream *demux_alloc_sh_stream(enum stream_type type);
+
+struct passed_line {
+    double start, end;
+    char *text;     // as in the file
+};
+// What a subtitle track says, also one that is not selected, for who asks later. Any thread.
+void demux_keep_passed(struct sh_stream *sh);   // before the stream is added
+void demux_add_passed(struct sh_stream *sh, double start, double end, bstr text);
+int demux_get_passed(struct sh_stream *sh, void *ta_parent, struct passed_line **lines);
 void demux_add_sh_stream(struct demuxer *demuxer, struct sh_stream *sh);
 
 struct mp_cancel;

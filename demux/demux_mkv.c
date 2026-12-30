@@ -2358,6 +2358,8 @@ static int demux_mkv_open_sub(demuxer_t *demuxer, mkv_track_t *track, int idx)
                     component_tag, data_component_id);
     }
 
+    if (subtitle_type && (!strcmp(subtitle_type, "ass") || !strcmp(subtitle_type, "subrip")))
+        demux_keep_passed(sh);
     demux_add_sh_stream(demuxer, sh);
 
     if (!subtitle_type)
@@ -3211,6 +3213,23 @@ static void log_jump(demuxer_t *demuxer, struct block_info *block)
     mkv_d->jump.asked = 0;
 }
 
+// A line of subtitles, on or off. Signs and songs are left out: they are long, many, and
+// nobody says them.
+static void keep_line(demuxer_t *demuxer, struct block_info *block)
+{
+    mkv_track_t *track = block->track;
+    if (track->type != MATROSKA_TRACK_SUBTITLE || !track->stream || !track->stream->passed ||
+        block->num_laces != 1 || !block->duration || block->laces[0]->size > 1000)
+        return;
+    bstr raw = {block->laces[0]->data, block->laces[0]->size};
+    bstr text = demux_mkv_decode(demuxer, track, raw, 1);
+    if (!text.len || text.len > 1000 || bstr_find0(text, "\\pos(") >= 0 ||
+        bstr_find0(text, "\\move(") >= 0 || bstr_find0(text, "\\p1") >= 0 || bstr_find0(text, "\\k") >= 0)
+        return;
+    double start = block->timecode / 1e9;
+    demux_add_passed(track->stream, start, start + block->duration / 1e9, text);
+}
+
 static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
 {
     mkv_demuxer_t *mkv_d = (mkv_demuxer_t *) demuxer->priv;
@@ -3233,6 +3252,7 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
                                     ? mp_dovi_split_el_stream(track->dovi_split)
                                     : NULL;
     bool need_for_split = split_el && demux_stream_is_selected(split_el);
+    keep_line(demuxer, block_info);
     if (!demux_stream_is_selected(stream) && !need_for_split)
         return 0;
 

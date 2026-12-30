@@ -1058,6 +1058,60 @@ static void add_missing_streams(struct demux_internal *in,
     }
 }
 
+#define PASSED_LINES 600
+
+struct passed_lines {
+    mp_mutex lock;
+    int num, next;
+    struct passed_line line[PASSED_LINES];
+};
+
+static void passed_destroy(void *p)
+{
+    struct passed_lines *l = p;
+    mp_mutex_destroy(&l->lock);
+}
+
+void demux_keep_passed(struct sh_stream *sh)
+{
+    sh->passed = talloc_zero(sh, struct passed_lines);
+    mp_mutex_init(&sh->passed->lock);
+    talloc_set_destructor(sh->passed, passed_destroy);
+}
+
+void demux_add_passed(struct sh_stream *sh, double start, double end, bstr text)
+{
+    struct passed_lines *l = sh->passed;
+    mp_mutex_lock(&l->lock);
+    bool known = false;     // after a jump back they come again
+    for (int i = 0; i < l->num && !known; i++)
+        known = l->line[i].start == start && bstr_equals0(text, l->line[i].text);
+    if (!known) {
+        struct passed_line *to = &l->line[l->next];
+        talloc_free(to->text);
+        *to = (struct passed_line) {start, end, bstrto0(l, text)};
+        l->next = (l->next + 1) % PASSED_LINES;
+        l->num = MPMIN(l->num + 1, PASSED_LINES);
+    }
+    mp_mutex_unlock(&l->lock);
+}
+
+int demux_get_passed(struct sh_stream *sh, void *ta_parent, struct passed_line **lines)
+{
+    struct passed_lines *l = sh->passed;
+    if (!l)
+        return 0;
+    mp_mutex_lock(&l->lock);
+    int num = l->num;
+    *lines = talloc_array(ta_parent, struct passed_line, num);
+    for (int i = 0; i < num; i++) {
+        (*lines)[i] = l->line[i];
+        (*lines)[i].text = talloc_strdup(*lines, l->line[i].text);
+    }
+    mp_mutex_unlock(&l->lock);
+    return num;
+}
+
 // Allocate a new sh_stream of the given type. It either has to be released
 // with talloc_free(), or added to a demuxer with demux_add_sh_stream(). You
 // cannot add or read packets from the stream before it has been added.

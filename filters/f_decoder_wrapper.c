@@ -385,6 +385,21 @@ static void reset_decoder(struct priv *p)
         mp_filter_reset(p->decoder->f);
 }
 
+#if HAVE_TIZEN_ESPLUS
+extern const struct m_sub_options ao_conf;
+
+// Not for an instance that writes its sound to a file or drops it (the app reads
+// subtitles and speech ahead that way): the TV's player would wait for that sound.
+static bool sound_for_tv(struct mpv_global *global)
+{
+    struct ao_opts *opts = mp_get_config_group(NULL, global, &ao_conf);
+    struct m_obj_settings *list = opts->audio_driver_list;
+    bool r = !list || !list[0].name || !list[0].name[0] || !strcmp(list[0].name, "esplus");
+    talloc_free(opts);
+    return r;
+}
+#endif
+
 static void decf_reset(struct mp_filter *f)
 {
     struct priv *p = f->priv;
@@ -723,7 +738,7 @@ static bool reinit_decoder(struct priv *p)
     update_cached_values(p);
 
 #if HAVE_TIZEN_ESPLUS
-    if (p->codec->type == STREAM_AUDIO)
+    if (p->codec->type == STREAM_AUDIO && sound_for_tv(p->decf->global))
         esplus_expect(ESPLUS_AUDIO, !!p->decoder);
 #endif
 
@@ -1872,7 +1887,8 @@ static void public_f_destroy(struct mp_filter *f)
     mp_filter_free_children(f);
 
 #if HAVE_TIZEN_ESPLUS
-    if (p->codec && p->codec->type == STREAM_AUDIO && !p->is_group)
+    if (p->codec && p->codec->type == STREAM_AUDIO && !p->is_group &&
+        sound_for_tv(f->global))
         esplus_expect(ESPLUS_AUDIO, false);
 #endif
 #if HAVE_WEBOS_STARFISH

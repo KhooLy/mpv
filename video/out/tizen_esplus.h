@@ -53,6 +53,15 @@ void esplus_set_roi(struct esplus *e, int x, int y, int w, int h);
 
 void esplus_expect(enum esplus_stream type, bool expected);
 
+// The TV's player is one for the whole app, but the app may run other mpv instances
+// (previews, reading subtitles ahead). The one whose sound or video last went to the TV
+// owns it; what the others do, such as a jump, must not reach it.
+struct mpv_global;
+void esplus_own(struct mpv_global *global);
+bool esplus_owned_by(struct mpv_global *global);
+// The instance ends.
+void esplus_disown(struct mpv_global *global);
+
 bool esplus_video_open(struct esplus *e, const struct esplus_video_info *info);
 // PCM: 16 bits (S16LE) or 32 (S32LE: 24-bit lossless audio, unpacked).
 bool esplus_audio_open(struct esplus *e, enum esplus_audio_codec codec,

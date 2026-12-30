@@ -688,6 +688,25 @@ void esplus_set_roi(struct esplus *e, int x, int y, int w, int h)
     mp_mutex_unlock(&e->roi_lock);
 }
 
+static _Atomic(struct mpv_global *) owner;
+
+void esplus_own(struct mpv_global *global)
+{
+    atomic_store(&owner, global);
+}
+
+bool esplus_owned_by(struct mpv_global *global)
+{
+    return atomic_load(&owner) == global;
+}
+
+void esplus_disown(struct mpv_global *global)
+{
+    struct mpv_global *own = global;
+    if (atomic_compare_exchange_strong(&owner, &own, NULL))
+        esplus_keep_freed(false);
+}
+
 void esplus_expect(enum esplus_stream type, bool on)
 {
     mp_mutex_lock(&lock);
