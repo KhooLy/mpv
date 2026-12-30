@@ -2085,8 +2085,17 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
     if (hdr10p_len > 0) {
         pkt.hdr10p = (void *)hdr10p;
         pkt.hdr10p_size = hdr10p_len;
-        if (!e->color_sent)
+        if (!e->color_sent) {
+            // The screen the file was graded on. Files with Dolby Vision often do not say.
+            static const double bt2020[8] = {0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.3290};
+            if (color.prim[0] <= 0 || color.prim[6] <= 0)
+                memcpy(color.prim, bt2020, sizeof(bt2020));
+            if (color.max_luma <= 0) {
+                color.max_luma = 1000;
+                color.min_luma = 0.005;
+            }
             pkt.matroska_color = &color;
+        }
     }
     int64_t t0 = mp_time_ns();
     if (type == ESPLUS_AUDIO)
@@ -2107,7 +2116,10 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
     if (r == SUBMIT_SUCCESS) {
         if (pkt.matroska_color) {
             e->color_sent = true;
-            MP_INFO(e, "HDR10+ metadata passed to the decoder\n");
+            MP_INFO(e, "HDR10+ metadata passed to the decoder (%d bytes; range %u, red %.3f %.3f, "
+                    "white %.4f %.4f, %.0f / %.4f nits, MaxCLL %u, MaxFALL %u)\n", hdr10p_len,
+                    color.range, color.prim[0], color.prim[1], color.prim[6], color.prim[7],
+                    color.max_luma, color.min_luma, color.max_cll, color.max_fall);
         }
         e->streak[type] = 0;
         res = ESPLUS_OK;
