@@ -66,6 +66,9 @@ bool esplus_audio_refused(void);
 void esplus_audio_limits(int *max_channels, int *bits);
 void esplus_close(struct esplus *e, enum esplus_stream type);
 
+// The film's brightness limits, where its header had none (nits, 0: unknown).
+void esplus_hdr_limits(struct esplus *e, double max_luma, double min_luma,
+                       unsigned max_cll, unsigned max_fall);
 void esplus_set_wakeup(struct esplus *e, enum esplus_stream type,
                        void (*cb)(void *ctx), void *ctx);
 

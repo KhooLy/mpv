@@ -1814,6 +1814,21 @@ void esplus_close(struct esplus *e, enum esplus_stream type)
     mp_mutex_unlock(&lock);
 }
 
+void esplus_hdr_limits(struct esplus *e, double max_luma, double min_luma,
+                       unsigned max_cll, unsigned max_fall)
+{
+    mp_mutex_lock(&lock);
+    if (e->color.max_luma <= 0) {
+        e->color.max_luma = max_luma;
+        e->color.min_luma = min_luma;
+    }
+    if (!e->color.max_cll)
+        e->color.max_cll = max_cll;
+    if (!e->color.max_fall)
+        e->color.max_fall = max_fall;
+    mp_mutex_unlock(&lock);
+}
+
 void esplus_set_wakeup(struct esplus *e, enum esplus_stream type,
                        void (*cb)(void *ctx), void *ctx)
 {

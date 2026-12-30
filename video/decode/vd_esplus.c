@@ -16,6 +16,7 @@
 #include "video/hwdec.h"
 #include "video/mp_image.h"
 #include "video/out/tizen_esplus.h"
+#include "video/out/tizen_hdr10plus.h"
 
 #define REORDER_DEPTH 8
 
@@ -37,6 +38,9 @@ struct priv {
     int num_pending;
     bool need_keyframe;
     bool eof;
+    struct esplus_hdr10p *hdr10p; // Dolby Vision: its brightness data as HDR10+
+    const uint8_t *send;          // the bytes for `held`
+    int send_len;
 };
 
 static const struct {
@@ -239,11 +243,26 @@ static int find_hdr10plus(uint8_t *out, int max, const uint8_t *data, int len)
     return 0;
 }
 
-static enum esplus_submit submit(struct priv *p, struct demux_packet *pkt)
+// The bytes of a packet just converted. Once, because a full TV is asked again with the same.
+static void take(struct priv *p, struct demux_packet *pkt)
 {
     AVPacket *out = p->use_retimed ? p->retimed : p->out;
-    const void *data = p->bsf ? out->data : pkt->buffer;
-    int len = p->bsf ? out->size : pkt->len;
+    p->send = p->bsf ? out->data : pkt->buffer;
+    p->send_len = p->bsf ? out->size : pkt->len;
+    if (!p->hdr10p)
+        return;
+    p->send = esplus_hdr10p_apply(p->hdr10p, p->send, p->send_len, &p->send_len);
+    struct esplus_hdr_static limits;
+    if (esplus_hdr10p_static(p->hdr10p, &limits)) {
+        esplus_hdr_limits(p->esplus, limits.lum_max, limits.lum_min,
+                          limits.max_cll, limits.max_fall);
+    }
+}
+
+static enum esplus_submit submit(struct priv *p, struct demux_packet *pkt)
+{
+    const uint8_t *data = p->send;
+    int len = p->send_len;
     double pts = pkt->pts != MP_NOPTS_VALUE ? pkt->pts : pkt->dts;
     uint8_t hdr10p[512];
     int hdr10p_len = strcmp(p->codec->codec, "hevc") == 0
@@ -326,6 +345,7 @@ static void process(struct mp_filter *f)
             return;
         }
         p->held = pkt;
+        take(p, pkt);
     }
 
     switch (submit(p, p->held)) {
@@ -363,6 +383,8 @@ static void destroy(struct mp_filter *f)
     struct priv *p = f->priv;
 
     TA_FREEP(&p->held);
+    esplus_hdr10p_free(p->hdr10p);
+    p->hdr10p = NULL;
     av_bsf_free(&p->bsf);
     av_bsf_free(&p->retime);
     av_packet_free(&p->retimed);
@@ -620,6 +642,22 @@ static struct mp_decoder *create(struct mp_filter *parent,
         .chroma_location = codec->chroma_location,
         .rotate = codec->rotate,
     };
+    // Samsung TVs show HDR10+, not Dolby Vision. Only where the TV shows the video itself
+    // and the picture without Dolby Vision is HDR10. MPV_ESPLUS_HDR10PLUS=0 turns it off.
+    const char *h10 = getenv("MPV_ESPLUS_HDR10PLUS");
+    if (codec->dovi && !strcmp(codec->codec, "hevc") && !esplus_pictures() &&
+        (!h10 || strcmp(h10, "0")))
+    {
+        enum pl_color_transfer trc = codec->color.transfer;
+        if (codec->dv_profile != 7 && codec->dv_profile != 8) {
+            MP_INFO(p, "Dolby Vision profile %d: no HDR10+ from it (no HDR10 picture inside)\n",
+                    codec->dv_profile);
+        } else if (trc != PL_COLOR_TRC_UNKNOWN && trc != PL_COLOR_TRC_PQ) {
+            MP_INFO(p, "Dolby Vision over a picture that is not HDR10: no HDR10+ from it\n");
+        } else {
+            p->hdr10p = esplus_hdr10p_new(p->log, codec->dv_profile);
+        }
+    }
     MP_VERBOSE(p, "%s %dx%d on the hardware video plane\n", codec->codec, w, h);
     return &p->public;
 }
