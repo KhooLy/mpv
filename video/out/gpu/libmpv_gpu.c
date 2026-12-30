@@ -3,6 +3,9 @@
 #include "config.h"
 #include "hwdec.h"
 #include "libmpv_gpu.h"
+#if HAVE_TIZEN_ESPLUS
+#include "video/out/tizen_steps.h"
+#endif
 #include "mpv/render_gl.h"
 #include "video.h"
 #include "video/out/libmpv.h"
@@ -250,6 +253,10 @@ static int render(struct render_backend *ctx, mpv_render_param *params,
         gl_video_render_frame(p->renderer, frame, &target, RENDER_FRAME_DEF);
     }
     p->context->fns->done_frame(p->context, frame->display_synced);
+#if HAVE_TIZEN_ESPLUS
+    if (frame->current && !(fbo && fbo->internal_format == -1))
+        atomic_store(&esplus_drawn, true);
+#endif
 
     return 0;
 }

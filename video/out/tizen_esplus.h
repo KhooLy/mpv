@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -73,6 +74,13 @@ bool esplus_video_active(struct esplus *e);
 // hands its pictures to the app (tbm surfaces) instead of its video plane, and
 // the renderer draws them together with the subtitles.
 bool esplus_pictures(void);
+// Before a video opens: whether the TV shows it itself although pictures are asked for.
+void esplus_choose_route(int w, int h, double fps);
+bool esplus_tv_shows_it(void);
+// The video is more than the TV's decoder and the processor can do.
+void esplus_refuse(bool on);
+bool esplus_refused(void);
+bool esplus_pictures_wanted(void); // the setting, whatever the video is
 // Same, and a video is being played that way right now (not Hi10P).
 bool esplus_pictures_playing(void);
 struct es_picture;
@@ -80,7 +88,8 @@ struct es_picture;
 // player is not the one of `generation` (any more).
 struct es_picture *esplus_picture_take(struct esplus *e, double pts, double timeout,
                                        unsigned generation);
-void *esplus_picture_surface(struct es_picture *pic);   // tbm_surface_h
+void *esplus_picture_surface(struct es_picture *pic);
+bool esplus_first_is_wrong(void);   // the first picture shown is one of those with a wrong time   // tbm_surface_h
 // generation: esplus_picture_generation() when it was taken.
 // `fence`, if any, tells when the GPU has read it: the TV gets it back only then, since
 // it decodes the next picture into it. It is dropped here in any case.
@@ -96,8 +105,13 @@ unsigned esplus_picture_generation(void);
 // Test: 1 reads the number each picture of the test clip shows; more is also the rate
 // the headers get.
 extern int esplus_test;
+// The TV decodes HEVC; read without the session lock.
+extern _Atomic bool esplus_hevc;
 // Pictures a decoder on the CPU has ready before playback starts after a jump.
 #define ESPLUS_JUMP_LEAD 10
+#define ESPLUS_HEAVY_LEAD 22        // where each picture takes most of the CPU, see calm_refill()
+#define ESPLUS_HEAVY_REST 300   // ms after the start without decoding
+#define ESPLUS_HEAVY_BYTES (75 << 10)
 
 // The TV plays only the sound; mpv decodes the video (Hi10P).
 bool esplus_sound_only(void);

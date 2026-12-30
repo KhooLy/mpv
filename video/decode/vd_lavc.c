@@ -45,6 +45,9 @@
 #include "video/fmt-conversion.h"
 #if HAVE_TIZEN_ESPLUS
 #include "video/out/opengl/tbm_dr.h"
+#include "video/out/tizen_steps.h"
+
+extern int ff_h264_early_fetch; // third_party/ffmpeg-arm-h264-early-fetch.patch
 #endif
 
 #include "filters/f_decoder_wrapper.h"
@@ -349,6 +352,7 @@ typedef struct lavc_ctx {
     bool dr_failed;
     struct mp_image_pool *dr_pool;
     int dr_imgfmt, dr_w, dr_h, dr_stride_align;
+    int dr_made;
 
     struct mp_decoder public;
 } vd_ffmpeg_ctx;
@@ -1634,6 +1638,7 @@ static int get_buffer2_direct(AVCodecContext *avctx, AVFrame *pic, int flags)
     struct mp_filter *vd = avctx->opaque;
     vd_ffmpeg_ctx *p = vd->priv;
 
+    ff_h264_early_fetch = atomic_load(&esplus_fix) & ESPLUS_FIX_LATE_FETCH ? 0 : 3;
     mp_mutex_lock(&p->dr_lock);
 
     int w = pic->width;
@@ -1694,6 +1699,23 @@ static int get_buffer2_direct(AVCodecContext *avctx, AVFrame *pic, int flags)
         // dealing with magic ourselves. (Normally this never fails.)
         mp_image_pool_add(p->dr_pool, img);
         img = mp_image_pool_get_no_alloc(p->dr_pool, imgfmt, w, h);
+#if HAVE_TIZEN_ESPLUS
+        // About 35 are needed, and the last ones were made seconds after the start. Each takes
+        // up to 54 ms under a lock of libtbm, and the picture on its way to the screen came too
+        // late. So nine at a time, when nothing moves yet: the first picture needs six or seven.
+        p->dr_made = other_size ? 1 : p->dr_made + 1;
+        int all = esplus_memory_for(170 << 20) / MPMAX(w * h * 3, 1) + 9;
+        if (tbm_dr_enabled() && (atomic_load(&esplus_fix) & ESPLUS_FIX_EARLY_BUFFERS)) {
+            for (int n = 0; n < 8 && p->dr_made < all; n++) {
+                tbm_dr_make_ahead(vd->log, false);
+                struct mp_image *more = vo_get_image(p->vo, imgfmt, w, h, stride_align, dr_flags);
+                if (!more)
+                    break;
+                mp_image_pool_add(p->dr_pool, more);
+                p->dr_made++;
+            }
+        }
+#endif
         if (!img)
             goto fallback;
     }

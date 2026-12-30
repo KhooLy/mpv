@@ -338,6 +338,78 @@ static int h264_profile(const struct mp_codec_params *c)
     return -1;
 }
 
+struct bits { const uint8_t *d; int n, at; };
+
+static unsigned bits_get(struct bits *b, int num)
+{
+    unsigned v = 0;
+    for (; num > 0; num--, b->at++)
+        v = v << 1 | (b->at < b->n * 8 ? b->d[b->at >> 3] >> (7 - (b->at & 7)) & 1 : 0);
+    return v;
+}
+
+static unsigned bits_ue(struct bits *b)
+{
+    int zeros = 0;
+    while (zeros < 24 && b->at < b->n * 8 && !bits_get(b, 1))
+        zeros++;
+    return (1u << zeros) - 1 + bits_get(b, zeros);
+}
+
+// What an HEVC video asks of the decoder, from its hvcC header. False if it has none.
+static bool hevc_needs(const struct mp_codec_params *c, int *chroma, int *depth, int *stored)
+{
+    const uint8_t *d = c->extradata;
+    int n = c->extradata_size;
+    if (!n && c->lav_codecpar) {
+        d = c->lav_codecpar->extradata;
+        n = c->lav_codecpar->extradata_size;
+    }
+    if (!d || n < 23 || d[0] != 1)
+        return false;
+    *chroma = d[16] & 3;
+    *depth = 8 + MPMAX(d[17] & 7, d[18] & 7);
+    *stored = 0;
+    int at = 23;
+    for (int arrays = d[22]; arrays > 0 && at + 3 <= n; arrays--) {
+        int type = d[at] & 0x3f, units = d[at + 1] << 8 | d[at + 2];
+        at += 3;
+        for (; units > 0 && at + 2 <= n; units--) {
+            int len = d[at] << 8 | d[at + 1];
+            at += 2;
+            if (len > n - at)
+                return true;
+            if (type == 33 && len > 15 && !*stored) {
+                uint8_t sps[256];
+                int num = 0;
+                for (int i = 2; i < len && num < (int)sizeof(sps); i++) {
+                    if (i >= 4 && d[at + i] == 3 && !d[at + i - 1] && !d[at + i - 2])
+                        continue; // emulation prevention
+                    sps[num++] = d[at + i];
+                }
+                struct bits b = {sps, num};
+                bits_get(&b, 4);
+                int layers = bits_get(&b, 3);
+                bits_get(&b, 1);
+                b.at += 96;             // profile and level
+                if (!layers) {          // else more of those follow; not seen in films
+                    bits_ue(&b);
+                    if (bits_ue(&b) == 3)
+                        bits_get(&b, 1);
+                    bits_ue(&b), bits_ue(&b);
+                    if (bits_get(&b, 1))
+                        bits_ue(&b), bits_ue(&b), bits_ue(&b), bits_ue(&b);
+                    bits_ue(&b), bits_ue(&b), bits_ue(&b);
+                    bits_get(&b, 1);
+                    *stored = bits_ue(&b) + 1;
+                }
+            }
+            at += len;
+        }
+    }
+    return true;
+}
+
 static struct mp_decoder *create(struct mp_filter *parent,
                                  struct mp_codec_params *codec,
                                  const char *decoder)
@@ -349,6 +421,32 @@ static struct mp_decoder *create(struct mp_filter *parent,
     }
     if (index < 0 || codec->dovi_layer == 2)
         return NULL;
+
+    // Before the driver for the pictures is chosen, just below.
+    struct AVCodecParameters *par = codec->lav_codecpar;
+    esplus_choose_route(par && par->width ? par->width : codec->disp_w,
+                        par && par->height ? par->height : codec->disp_h, codec->fps);
+
+    // The TV's decoder says nothing about a video it cannot do: 4:4:4 stays black, and
+    // one that needs more than the 6 pictures its level allows in 4K falls into blocks.
+    // Up to 1080p the processor can try; in 4K it is far too slow.
+    esplus_refuse(false);
+    int chroma, depth, stored;
+    if (!strcmp(codec->codec, "hevc") && hevc_needs(codec, &chroma, &depth, &stored)) {
+        int width = par && par->width ? par->width : codec->disp_w;
+        int height = par && par->height ? par->height : codec->disp_h;
+        bool large = width * (int64_t)height > 8912896 / 2;
+        bool format = chroma != 1 || depth > 10;
+        mp_info(parent->log, "HEVC %dx%d: chroma format %d, %d bits, %d pictures stored\n",
+                width, height, chroma, depth, stored);
+        if (format || (large && stored > 6)) {
+            mp_err(parent->log, "HEVC: more than the TV's decoder can do, %s\n",
+                   large ? "not played" : "decoded by mpv");
+            esplus_choose_route(0, 0, 0);
+            esplus_refuse(large);
+            return NULL;
+        }
+    }
 
     struct mp_stream_info *info = mp_filter_find_stream_info(parent);
     if (!info || !info->hwdec_devs) {
@@ -373,6 +471,7 @@ static struct mp_decoder *create(struct mp_filter *parent,
             mp_info(parent->log, "esplus: H.264 %s (profile %d): decoded by mpv, not the TV\n",
                     prof == 110 ? "High 10 (Hi10P)" : prof == 122 ? "High 4:2:2" : "High 4:4:4",
                     prof);
+            esplus_choose_route(0, 0, 0);
             return NULL;
         }
     }
@@ -405,6 +504,8 @@ static struct mp_decoder *create(struct mp_filter *parent,
 
     p->w = w;
     p->h = h;
+    if (esplus_tv_shows_it())
+        MP_INFO(p, "%dx%d, %.3f fps: the TV shows this one itself\n", w, h, codec->fps);
     choose_rate(p);
 
     p->esplus = esplus_get(f->log);

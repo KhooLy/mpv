@@ -94,6 +94,7 @@ struct mpv_render_context {
     int64_t expected_flip_count;    // next vsync event for next_frame
     bool redrawing;                 // next_frame was a redraw request
     int64_t flip_count;
+    int64_t drawn_time;             // target time of the last picture drawn, 0 if it was not new
     struct vo_frame *cur_frame;
     struct mp_image_params img_params;
     int vp_w, vp_h;
@@ -413,6 +414,7 @@ int mpv_render_context_render(mpv_render_context *ctx, mpv_render_param *params)
 
     struct vo_frame *frame = ctx->next_frame;
     int64_t wait_present_count = ctx->present_count;
+    ctx->drawn_time = frame && frame->current && !frame->redraw && !frame->repeat ? frame->pts : 0;
     if (frame) {
         ctx->next_frame = NULL;
         if (!(frame->redraw || !frame->current))
@@ -507,6 +509,10 @@ int mpv_render_context_get_info(mpv_render_context *ctx,
     mp_mutex_lock(&ctx->lock);
 
     switch (param.type) {
+    case MPV_RENDER_PARAM_FLUXA_DRAWN_TIME:
+        *(int64_t *)param.data = ctx->drawn_time;
+        res = 0;
+        break;
     case MPV_RENDER_PARAM_NEXT_FRAME_INFO: {
         mpv_render_frame_info *info = param.data;
         *info = (mpv_render_frame_info){0};
@@ -524,6 +530,8 @@ int mpv_render_context_get_info(mpv_render_context *ctx,
 #if HAVE_TIZEN_ESPLUS
             if (frame->current && frame->current->imgfmt == IMGFMT_ESPLUS)
                 info->flags |= UINT64_C(1) << (esplus_pictures() ? 33 : 32);
+            else if (frame->current)
+                info->flags |= UINT64_C(1) << 34; // decoded on the processor
 #endif
             info->target_time = frame->pts;
         }

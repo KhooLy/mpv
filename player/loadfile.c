@@ -2202,7 +2202,8 @@ static void play_current_file(struct MPContext *mpctx)
 
     update_internal_pause_state(mpctx);
 
-    mpctx->error_playing = 0;
+    if (mpctx->stop_play != PT_ERROR) // the video was refused, see reinit_video_chain_src()
+        mpctx->error_playing = 0;
     mpctx->in_playloop = true;
     while (!mpctx->stop_play)
         run_playloop(mpctx);

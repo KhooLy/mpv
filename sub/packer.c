@@ -98,6 +98,7 @@ static struct {
     struct block { uint8_t *mem; size_t size; bool used; } b[KEEP_BLOCKS];
 } mem = {.lock = MP_STATIC_MUTEX_INITIALIZER};
 
+
 static void trim_blocks(size_t most)
 {
     size_t idle = 0;
@@ -535,7 +536,8 @@ static void add_sparse(struct mp_sub_packer *p, struct sub_bitmaps *res,
         for (int c = 0, e; c < cols; c = e) {
             for (e = c + 1; e < cols && cls[e] == cls[c];)
                 e++;
-            if (cls[c] != 2 && e - c <= SPARSE_GAP && c > 0 && e < cols &&
+            // 3: another image has it (ASS_NV_API_SMALL 2)
+            if (cls[c] < 2 && e - c <= SPARSE_GAP && c > 0 && e < cols &&
                 cls[c - 1] == 2 && cls[e] == 2)
                 memset(cls + c, 2, e - c);
         }
@@ -543,7 +545,7 @@ static void add_sparse(struct mp_sub_packer *p, struct sub_bitmaps *res,
         for (int c = 0, e; c < cols; c = e) {
             for (e = c + 1; e < cols && cls[e] == cls[c];)
                 e++;
-            if (!cls[c])
+            if (!cls[c] || cls[c] == 3)
                 continue;
             int x0 = MPMAX(c * 16 - px, left), x1 = MPMIN(e * 16 - px, right);
             while (o < num_open && open[o].x + open[o].w <= x0)
@@ -752,6 +754,48 @@ static void draw_ass_rgba(unsigned char *src, int src_w, int src_h,
     }
 }
 
+// Busy signs are a thousand pieces of about 20x20 pixels: a call of memcpy() for each row
+// cost more than the bytes. Reads and writes nothing outside of the w pixels.
+static void copy_piece(uint8_t *dst, const uint8_t *src, int w, int h,
+                       ptrdiff_t dst_stride, ptrdiff_t src_stride)
+{
+    if (w > 128) {
+        memcpy_pic(dst, src, w, h, dst_stride, src_stride);
+    } else if (w >= 16) {
+        for (; h > 0; h--, dst += dst_stride, src += src_stride) {
+            for (int x = 0; x + 16 < w; x += 16)
+                memcpy(dst + x, src + x, 16);
+            memcpy(dst + w - 16, src + w - 16, 16);
+        }
+    } else if (w >= 8) {
+        for (; h > 0; h--, dst += dst_stride, src += src_stride) {
+            memcpy(dst, src, 8);
+            memcpy(dst + w - 8, src + w - 8, 8);
+        }
+    } else if (w >= 4) {
+        for (; h > 0; h--, dst += dst_stride, src += src_stride) {
+            memcpy(dst, src, 4);
+            memcpy(dst + w - 4, src + w - 4, 4);
+        }
+    } else if (w > 0) {
+        for (; h > 0; h--, dst += dst_stride, src += src_stride) {
+            dst[0] = src[0];
+            dst[w / 2] = src[w / 2];
+            dst[w - 1] = src[w - 1];
+        }
+    }
+}
+
+// The pieces lie all over the memory: ask for one while the ones before it are copied.
+static inline void fetch_piece(const struct sub_bitmap *b)
+{
+    if (!b->bitmap || b->w > 128)
+        return;
+    const uint8_t *row = b->bitmap;
+    for (int y = 0; y < b->h && y < 32; y++, row += b->stride)
+        __builtin_prefetch(row);
+}
+
 static bool pack_libass(struct mp_sub_packer *p, struct sub_bitmaps *res)
 {
     if (!pack(p, res, IMGFMT_Y8))
@@ -764,6 +808,8 @@ static bool pack_libass(struct mp_sub_packer *p, struct sub_bitmaps *res)
     for (int n = 0; n < res->num_parts; n++) {
         struct sub_bitmap *b = &res->parts[n];
         void *pdata = base + b->src_y * stride + b->src_x;
+        if (n + 2 < res->num_parts)
+            fetch_piece(&res->parts[n + 2]);
 #ifdef ASS_NV_API_SMALL
         struct small_src *s = &p->small[n];
         if (s->img) {
@@ -773,7 +819,7 @@ static bool pack_libass(struct mp_sub_packer *p, struct sub_bitmaps *res)
             continue;
         }
 #endif
-        memcpy_pic(pdata, b->bitmap, b->w, b->h, stride, b->stride);
+        copy_piece(pdata, b->bitmap, b->w, b->h, stride, b->stride);
         fill_padding_1(pdata, b->w, b->h, stride, padding);
 
         b->bitmap = pdata;

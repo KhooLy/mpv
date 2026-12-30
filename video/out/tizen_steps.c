@@ -9,6 +9,11 @@
  * This file is part of mpv. LGPL 2.1 or later.
  */
 
+#include <malloc.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <ucontext.h>
+#include <errno.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -28,10 +33,12 @@
 #include "common/msg.h"
 #include "osdep/threads.h"
 #include "osdep/timer.h"
+#include "tizen_esplus.h"
 #include "tizen_steps.h"
 
 _Atomic int esplus_fix = ESPLUS_FIX_DEFAULT;
 _Atomic int esplus_rest;
+atomic_bool esplus_drawn;
 
 static _Atomic int64_t runs_since;
 
@@ -72,6 +79,19 @@ static int memory_free(void)
     fclose(f);
     at = strstr(buf, "MemAvailable:"); // not in kernels before 3.14
     return at ? atoi(at + 13) : -1;
+}
+
+_Atomic bool esplus_core_free;
+
+bool esplus_leave_core(int tid, bool on)
+{
+    int cores = sysconf(_SC_NPROCESSORS_CONF);
+    if (cores < 4 || cores > 32)
+        return true; // none to spare
+    unsigned long mask = (1ul << (cores - 1) << 1) - 1;
+    if (on)
+        mask &= ~1ul;
+    return syscall(__NR_sched_setaffinity, tid, sizeof(mask), &mask) >= 0;
 }
 
 bool esplus_memory_low(void)
@@ -286,13 +306,291 @@ static void add_irqs(char *out, size_t size, const struct gpu_now *a, const stru
         snprintf(out + len, size - len, "?");
 }
 
+// Which of our threads had the cores while a picture waited, in ms.
+static struct { int tid; char name[16]; long long ns; } who[128];
+static int num_who;
+
+static void who_ran(bool begin)
+{
+    char out[400] = "";
+    size_t len = 0;
+    long long all = 0;
+    DIR *dir = opendir("/proc/self/task");
+    if (begin)
+        num_who = 0;
+    for (struct dirent *d; dir && (d = readdir(dir));) {
+        int tid = atoi(d->d_name);
+        char path[64], text[400];
+        if (!tid)
+            continue;
+        snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+        read_file(path, text, sizeof(text));
+        char *at = strrchr(text, ')');
+        long long user = 0, kernel = 0;
+        if (at)
+            sscanf(at + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lld %lld", &user, &kernel);
+        long long ns = (user + kernel) * 1000000000LL / MPMAX(sysconf(_SC_CLK_TCK), 1);
+        if (begin) {
+            if (num_who == MP_ARRAY_SIZE(who))
+                break;
+            who[num_who].tid = tid;
+            who[num_who++].ns = ns;
+            continue;
+        }
+        for (int n = 0; n < num_who; n++) {
+            if (who[n].tid == tid)
+                all += ns - who[n].ns;
+            if (who[n].tid != tid || ns - who[n].ns < 4000000 || len > sizeof(out) - 40)
+                continue;
+            char name[32];
+            snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
+            read_file(path, name, sizeof(name));
+            name[strcspn(name, "\n")] = 0;
+            len += snprintf(out + len, sizeof(out) - len, " %.15s %lld,", name,
+                            (ns - who[n].ns) / 1000000);
+        }
+    }
+    if (dir)
+        closedir(dir);
+    if (!begin)
+        fprintf(stderr, "stall: who ran, ms:%s all of ours %lld\n", out, all / 1000000);
+}
+
+static _Atomic int who_at;
+
+// Every 10 s: the programs on the TV that use a core most, in percent of one.
+static void who_else(void)
+{
+    static struct { int pid; long long ticks; } was[400];
+    static int num;
+    static int64_t at;
+    int64_t now = mp_time_ns();
+    if (at && now - at < MP_TIME_S_TO_NS(10))
+        return;
+    double hz = MPMAX(sysconf(_SC_CLK_TCK), 1), sec = (now - at) / 1e9;
+    struct { int pid; long long ticks; } is[400];
+    struct { char name[20]; double part; } top[8] = {0};
+    int all = 0, seen = 0;
+    DIR *dir = opendir("/proc");
+    for (struct dirent *d; dir && (d = readdir(dir)) && all < 400;) {
+        int pid = atoi(d->d_name);
+        char path[64], text[400];
+        if (!pid)
+            continue;
+        seen++;
+        snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+        atomic_store(&who_at, pid);
+        read_file(path, text, sizeof(text));
+        char *from = strchr(text, '('), *to = strrchr(text, ')');
+        long long user = 0, kernel = 0;
+        if (!from || !to || sscanf(to + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lld %lld",
+                                   &user, &kernel) != 2)
+            continue;
+        is[all].pid = pid;
+        is[all++].ticks = user + kernel;
+        for (int n = 0; at && n < num; n++) {
+            if (was[n].pid != pid)
+                continue;
+            double part = (user + kernel - was[n].ticks) / hz / sec * 100;
+            int k = MP_ARRAY_SIZE(top);
+            while (k > 0 && part > top[k - 1].part) {
+                k--;
+                if (k + 1 < MP_ARRAY_SIZE(top))
+                    top[k + 1] = top[k];
+            }
+            if (k < MP_ARRAY_SIZE(top)) {
+                top[k].part = part;
+                snprintf(top[k].name, sizeof(top[k].name), "%.*s", (int)(to - from - 1), from + 1);
+            }
+        }
+    }
+    if (dir)
+        closedir(dir);
+    char out[400] = "";
+    size_t len = 0;
+    for (int n = 0; n < MP_ARRAY_SIZE(top) && top[n].part >= 1 && len < sizeof(out) - 40; n++)
+        len += snprintf(out + len, sizeof(out) - len, " %s %.0f%%,", top[n].name, top[n].part);
+    if (at)
+        fprintf(stderr, "stall: programs 10s, %d of %d readable:%s\n", all, seen, out);
+    memcpy(was, is, sizeof(is[0]) * all);
+    num = all;
+    at = now;
+}
+
 // Every step. picture: that the GPU has not done yet, or 0.
+static MP_THREAD_VOID who_thread(void *arg)
+{
+    mp_thread_set_name("stall-who");
+    for (;;) {
+        if (atomic_load(&esplus_fix) & ESPLUS_FIX_WATCH)
+            who_else();
+        mp_sleep_ns(MP_TIME_S_TO_NS(1));
+    }
+    MP_THREAD_RETURN();
+}
+
+// Every 10 s: where the threads that decode on the processor were, looked at every 2 ms of
+// their own processor time. Offsets in this library / 32, and how often. For tests.
+enum { PLACES = 1 << 16 };
+static _Atomic uint32_t place_count[PLACES * 8]; // 32 bytes each: the first 16 MB
+static _Atomic int places_outside;
+static uintptr_t outside[4096], asked_by[4096]; // and where that returns to
+static uintptr_t library_at;
+
+static void on_place(int sig, siginfo_t *info, void *context)
+{
+    uintptr_t at = ((ucontext_t *)context)->uc_mcontext.arm_pc - library_at;
+    if (at / 32 < PLACES * 8)
+        atomic_fetch_add_explicit(&place_count[at / 32], 1, memory_order_relaxed);
+    else
+    {
+        int i = atomic_fetch_add_explicit(&places_outside, 1, memory_order_relaxed) % 4096;
+        outside[i] = at + library_at;
+        asked_by[i] = ((ucontext_t *)context)->uc_mcontext.arm_lr - library_at;
+    }
+}
+
+static void sample_decoder(void)
+{
+    enum { THREADS = 6 };
+    static int tid[THREADS];
+    static timer_t timer[THREADS];
+    int now[THREADS], n = 0;
+    if (!library_at) {
+        Dl_info about;
+        struct sigaction act = {.sa_sigaction = on_place, .sa_flags = SA_RESTART | SA_SIGINFO};
+        if (!dladdr((void *)on_place, &about) || sigaction(SIGPROF, &act, NULL))
+            return;
+        library_at = (uintptr_t)about.dli_fbase;
+    }
+    DIR *all = opendir("/proc/self/task");
+    for (struct dirent *e; all && (e = readdir(all));) {
+        char path[64], name[32];
+        int id = atoi(e->d_name);
+        if (id <= 0 || n == THREADS)
+            continue;
+        snprintf(path, sizeof(path), "/proc/self/task/%d/comm", id);
+        read_file(path, name, sizeof(name));
+        // With the video on the TV's decoder: the threads that draw the subtitles.
+        if (!strncmp(name, esplus_sound_only() ? "av:" : "sub/ass", esplus_sound_only() ? 3 : 7))
+            now[n++] = id;
+    }
+    if (all)
+        closedir(all);
+    for (int i = 0; i < THREADS; i++) {
+        if (i < n && tid[i] == now[i])
+            continue;
+        if (tid[i])
+            timer_delete(timer[i]);
+        tid[i] = 0;
+        if (i >= n)
+            continue;
+        struct sigevent ev = {.sigev_notify = SIGEV_THREAD_ID, .sigev_signo = SIGPROF};
+        ev._sigev_un._tid = now[i];
+        struct itimerspec every = {{0, 2000000}, {0, 2000000}};
+        // The processor time of another thread, as pthread_getcpuclockid() names it.
+        if (!timer_create((clockid_t)((~(unsigned)now[i] << 3) | 6), &ev, &timer[i])) {
+            timer_settime(timer[i], 0, &every, NULL);
+            tid[i] = now[i];
+        }
+    }
+    char line[1500];
+    int used = 0, all_of_them = 0;
+    for (int k = 0; k < PLACES * 8; k++) {
+        uint32_t v = atomic_exchange_explicit(&place_count[k], 0, memory_order_relaxed);
+        all_of_them += v;
+        if (v < 2)
+            continue;
+        used += snprintf(line + used, sizeof(line) - used, " %x:%u", k, v);
+        if (used > (int)sizeof(line) - 40) {
+            fprintf(stderr, "stall: places%s\n", line);
+            used = 0;
+        }
+    }
+    if (used)
+        fprintf(stderr, "stall: places%s\n", line);
+    int out = atomic_exchange(&places_outside, 0), kinds = 0;
+    static struct { const char *name; int n; } seen[64];
+    char copied[1200];
+    int copies = 0;
+    for (int i = 0; i < MPMIN(out, 4096); i++) {
+        Dl_info about = {0};
+        dladdr((void *)outside[i], &about);
+        const char *name = about.dli_sname ? about.dli_sname : about.dli_fname ? about.dli_fname : "?";
+        int k = 0;
+        while (k < kinds && strcmp(seen[k].name, name))
+            k++;
+        if (k == 64)
+            continue;
+        if (k == kinds) {
+            seen[kinds].name = name;
+            seen[kinds++].n = 0;
+        }
+        seen[k].n++;
+        if (!strncmp(name, "mem", 3) && asked_by[i] / 32 < PLACES * 8)
+            copies += snprintf(copied + copies, sizeof(copied) - copies, " %x", (unsigned)(asked_by[i] / 32));
+        if (copies > (int)sizeof(copied) - 20) {
+            fprintf(stderr, "stall: copies%s\n", copied);
+            copies = 0;
+        }
+    }
+    if (copies)
+        fprintf(stderr, "stall: copies%s\n", copied);
+    used = 0;
+    for (int k = 0; k < kinds && used < 1300; k++) {
+        if (seen[k].n > 7)
+            used += snprintf(line + used, sizeof(line) - used, " %.60s:%d", seen[k].name, seen[k].n);
+    }
+    line[used] = 0;
+    fprintf(stderr, "stall: places in all %d, outside %d%s\n", all_of_them, out, line);
+}
+
+// Every 10 s: all cores, by kind, against this app. In percent of one core.
+static void whole_tv(void)
+{
+    static long long was[10];
+    static int64_t at;
+    static int stuck;
+    int64_t now = mp_time_ns();
+    if (at && now - at < MP_TIME_S_TO_NS(10))
+        return;
+    char text[400];
+    long long is[10] = {0};
+    read_file("/proc/stat", text, sizeof(text));
+    sscanf(text, "cpu %lld %lld %lld %lld %lld %lld %lld %lld", &is[0], &is[1], &is[2], &is[3],
+           &is[4], &is[5], &is[6], &is[7]);
+    read_file("/proc/self/stat", text, sizeof(text));
+    char *to = strrchr(text, ')');
+    if (to)
+        sscanf(to + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lld %lld", &is[8], &is[9]);
+    double k = 100 * 1e9 / MPMAX(sysconf(_SC_CLK_TCK), 1) / MPMAX(now - at, 1);
+#define PART(n) ((is[n] - was[n]) * k)
+    if (at)
+        fprintf(stderr, "stall: whole TV 10s: programs %.0f%% (ours %.0f), kernel %.0f%% (for us %.0f), "
+                "interrupts %.0f + %.0f%%, idle %.0f%%, waiting for the disk %.0f%% | reading program %d%s\n",
+                PART(0) + PART(1), PART(8), PART(2), PART(9), PART(5), PART(6), PART(3), PART(4),
+                atomic_load(&who_at), stuck && stuck == atomic_load(&who_at) ? ", STUCK there" : "");
+    stuck = atomic_load(&who_at);
+    memcpy(was, is, sizeof(was));
+    at = now;
+    sample_decoder();
+}
+
 static void watch_gpu_step(int64_t picture)
 {
+    static bool started;
+    if (!started) {
+        started = true;
+        mp_thread thread;
+        if (!mp_thread_create(&thread, who_thread, NULL))
+            mp_thread_detach(thread);
+    }
+    whole_tv();
     struct gpu_now now = read_gpu();
     if (picture && gpu_log.of != picture) {
         gpu_log.of = picture;
         gpu_log.before = gpu_log.last;
+        who_ran(true);
         gpu_log.len = 0;
         gpu_log.steps[0] = 0;
     }
@@ -318,6 +616,7 @@ static void picture_done(int64_t picture, int64_t took)
         fprintf(stderr, "stall: that picture: %s interrupts in all | per step, interrupts/busy "
                 "percent:%s | cores, ms: programs %lld, kernel %lld, interrupts %lld, idle %lld\n",
                 irqs, gpu_log.steps, c[0], c[1], c[2], c[3]);
+        who_ran(false);
     }
     gpu_log.pictures++;
     gpu_log.sum += took / 1e6;
@@ -419,9 +718,76 @@ static void note_threads(int64_t since, const char *step, const long long vm[NUM
             now[MAJOR] - vm[MAJOR]);
 }
 
+// test: who maps and unmaps memory while a video plays. Each one locks the whole program's
+// memory, and the GPU's driver needs that lock for every picture.
+static MP_THREAD_VOID map_thread(void *arg)
+{
+    mp_thread_set_name("map-watch");
+    int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+    long old[2] = {0};
+    struct { long size, data; int num; } kind[64];
+    int kinds = 0, changes = 0, looks = 0;
+    int64_t told = mp_time_ns();
+    while (fd >= 0) {
+        mp_sleep_ns(MP_TIME_MS_TO_NS((atomic_load(&esplus_fix) & ESPLUS_FIX_WATCH) ? 1 : 500));
+        char text[128];
+        int got = pread(fd, text, sizeof(text) - 1, 0);
+        if (got <= 0)
+            continue;
+        text[got] = 0;
+        long now[2] = {0};
+        if (sscanf(text, "%ld %*d %*d %*d %*d %ld", &now[0], &now[1]) != 2)
+            continue;
+        looks++;
+        if (old[0] && (now[0] != old[0] || now[1] != old[1])) {
+            changes++;
+            long size = (now[0] - old[0]) * 4, data = (now[1] - old[1]) * 4;
+            int n = 0;
+            while (n < kinds && (kind[n].size != size || kind[n].data != data))
+                n++;
+            if (n < 64) {
+                if (n == kinds) {
+                    kind[n].size = size;
+                    kind[n].data = data;
+                    kind[n].num = 0;
+                    kinds++;
+                }
+                kind[n].num++;
+            }
+        }
+        old[0] = now[0];
+        old[1] = now[1];
+        if (mp_time_ns() - told > MP_TIME_S_TO_NS(10)) {
+            char line[600] = "";
+            size_t at = 0;
+            for (int k = 0; k < 16; k++) {
+                int best = -1;
+                for (int n = 0; n < kinds; n++) {
+                    if (kind[n].num && (best < 0 || kind[n].num > kind[best].num))
+                        best = n;
+                }
+                if (best < 0 || at > sizeof(line) - 40)
+                    break;
+                at += snprintf(line + at, sizeof(line) - at, " %+ld/%+ld:%d", kind[best].size,
+                               kind[best].data, kind[best].num);
+                kind[best].num = 0;
+            }
+            if (atomic_load(&esplus_fix) & ESPLUS_FIX_WATCH)
+                fprintf(stderr, "stall: MAPS 10s: %d changes in %d looks, %d kinds | kB mapped/usable:times%s\n",
+                        changes, looks, kinds, line);
+            changes = looks = kinds = 0;
+            told = mp_time_ns();
+        }
+    }
+    MP_THREAD_RETURN();
+}
+
 static MP_THREAD_VOID watch_thread(void *arg)
 {
     mp_thread_set_name("stall-watch");
+    mp_thread maps;
+    if (!mp_thread_create(&maps, map_thread, NULL))
+        mp_thread_detach(maps);
     long long vm[NUM_VM] = {0};
     int64_t vm_at = 0, told = 0, told_at = 0, gpu_told_at = 0, hand_told_at = 0;
     for (;;) {
@@ -486,8 +852,82 @@ void esplus_hand_over_watch(bool on)
     atomic_store(&hand_since, on ? mp_time_ns() : 0);
 }
 
+// Decoder and subtitle threads fill all four cores. A picture passes through several threads
+// before the GPU gets it, and each waited for a core: the GPU did nothing for 10 to 60 ms
+// and was then blamed for being late. These threads need 1 to 2 ms a picture. Tizen's CPU
+// boosting makes them real-time threads without a privilege.
+static void first_in_line(struct mp_log *log)
+{
+    static int boosted[24], num;
+    static int64_t looked;
+    bool want = (atomic_load(&esplus_fix) & ESPLUS_FIX_FIRST_IN_LINE) && esplus_sound_only();
+    int64_t now = mp_time_ns();
+    if ((!want && !num) || (want && looked && now - looked < MP_TIME_S_TO_NS(2)))
+        return;
+    looked = now;
+    struct { int pid, *tid, count; } group = {getpid()};
+    static int (*set)(__typeof__(group), int, int, int), (*clear)(__typeof__(group));
+    static bool tried;
+    if (!tried) {
+        tried = true;
+        void *lib = dlopen("libcapi-system-resource.so.1", RTLD_NOW);
+        *(void **)&set = lib ? dlsym(lib, "resource_set_cpu_boosting") : NULL;
+        *(void **)&clear = lib ? dlsym(lib, "resource_clear_cpu_boosting") : NULL;
+    }
+    if (!set || !clear)
+        return;
+    if (!want) {
+        group.tid = boosted;
+        group.count = num;
+        mp_info(log, "first in line: off again for %d threads -> %d\n", num, clear(group));
+        num = 0;
+        return;
+    }
+    int found[MP_ARRAY_SIZE(boosted)], all = 0, fresh[MP_ARRAY_SIZE(boosted)], more = 0;
+    DIR *dir = opendir("/proc/self/task");
+    for (struct dirent *d; dir && (d = readdir(dir)) && all < MP_ARRAY_SIZE(found);) {
+        int tid = atoi(d->d_name);
+        char name[32] = "";
+        if (!tid)
+            continue;
+        read_task(tid, "comm", name, sizeof(name));
+        if (strncmp(name, "mpv-draw", 8) && strncmp(name, "mali-cmar", 9) &&
+            strncmp(name, "mali-frag", 9))
+            continue;
+        found[all++] = tid;
+        bool known = false;
+        for (int n = 0; n < num; n++)
+            known |= boosted[n] == tid;
+        if (!known)
+            fresh[more++] = tid;
+    }
+    if (dir)
+        closedir(dir);
+    memcpy(boosted, found, sizeof(found[0]) * all);
+    num = all;
+    if (more) {
+        group.tid = fresh;
+        group.count = more;
+        mp_info(log, "first in line: %d threads -> %d\n", more, set(group, 1, 0, -1));
+    }
+}
+
+void esplus_keep_freed(bool keep)
+{
+    static atomic_int now; // 0 off, 1 on, 2 large blocks too
+    int want = !keep ? 0 : atomic_load(&esplus_fix) & ESPLUS_FIX_EASE ? 2 : 1;
+    if (atomic_exchange(&now, want) == want)
+        return;
+    mallopt(-9, keep); // Samsung's own number, no other libc has it
+    // Blocks above this are mapped and unmapped each time: packets of 500 to 900 kB.
+    mallopt(M_MMAP_THRESHOLD, want == 2 ? 4 << 20 : 512 << 10);
+    if (!keep)
+        malloc_trim(0);
+}
+
 void esplus_steps_begin(struct mp_log *log, const char *what)
 {
+    first_in_line(log);
     cur.log = log;
     cur.what = what;
     cur.thread = pthread_self();

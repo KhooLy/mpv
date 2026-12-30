@@ -121,6 +121,7 @@ struct esplus {
     bool configured[2];
     struct esplus_video_info vinfo;
     uint8_t *vcodec;
+    bool with_pictures;     // the player was opened to hand its pictures to us
     bool preparing, prepared, started, play, paused;
     bool seek_pending, seek_restarting;
     double seek_target;
@@ -397,6 +398,8 @@ static void on_seek_done(void *ud)
     wake(ud, -1);
 }
 
+static _Atomic bool tv_shows_it;         // see esplus_choose_route()
+
 struct esplus *esplus_get(struct mp_log *log)
 {
     mp_mutex_lock(&lock);
@@ -407,6 +410,7 @@ struct esplus *esplus_get(struct mp_log *log)
             session->restart_at = session->sought_to = MP_NOPTS_VALUE;
             session->log = mp_log_new(session, log, "esplus");
             session->seek_target = MP_NOPTS_VALUE;
+            atomic_store(&tv_shows_it, false); // not what the last video was
             mp_mutex_init(&session->submit_lock);
             mp_cond_init(&session->submit_idle);
             mp_mutex_init(&session->cb_lock);
@@ -429,7 +433,7 @@ static void stop_player(struct esplus *e)
     // Stop first so a submit blocked by the renderer can finish before destruction.
     void *h = atomic_exchange(&live, NULL);
     if (h) {
-        bool pictures = esplus_pictures();
+        bool pictures = e->with_pictures;
         atomic_store(&e->stopping, true);
         if (pictures)
             drop_pictures(h);
@@ -641,7 +645,7 @@ void esplus_set_window(struct esplus *e, void *window, int w, int h)
     e->window = window;
     e->win_w = w;
     e->win_h = h;
-    if (ensure_open(e) && open)
+    if (ensure_open(e) && open && !e->with_pictures)
         setup_display(e);
     mp_mutex_unlock(&lock);
 }
@@ -688,6 +692,7 @@ struct tbm_info {
 // lock: advance(), teardown() and return_thread().
 #define MAX_PICTURES 4
 #define MAX_BACK 64
+#define FIRST_WRONG 3
 static struct {
     mp_static_mutex lock;
     mp_cond wake;
@@ -704,6 +709,8 @@ static struct {
     bool fence_broken, fence_told;
     void (*fence_drop)(void *fence);
     int count, taken, missed, passed, bad_return, latest;
+    int started_with;           // pictures left out since the start
+    bool shown_wrong;           // one of them had to be shown
     int64_t since, last, longest_gap;
     double waited;
     uint64_t last_pts, before_pts; // of the pictures that came last, ms
@@ -850,6 +857,14 @@ unsigned esplus_picture_generation(void)
     return r;
 }
 
+bool esplus_first_is_wrong(void)
+{
+    mp_mutex_lock(&frames.lock);
+    bool r = frames.shown_wrong;
+    mp_mutex_unlock(&frames.lock);
+    return r;
+}
+
 void *esplus_picture_surface(struct es_picture *pic)
 {
     return pic->surface;
@@ -900,6 +915,10 @@ struct es_picture *esplus_picture_take(struct esplus *e, double pts, double time
                 next = frames.queue[0]->pts;
             break;
         }
+        // It came already and was left out: no use waiting for it.
+        if (frames.count && frames.started_with && frames.started_with < FIRST_WRONG + 1 &&
+            (int64_t)frames.last_pts >= want - 4 && frames.last_pts < want + 1000)
+            break;
         // The sound for the start waits until this first one is drawn.
         if (!frames.runs || mp_cond_timedwait_until(&frames.wake, &frames.lock, until))
             break;
@@ -965,8 +984,12 @@ static int pictures_ahead_ms(struct esplus *e)
 int64_t esplus_picture_due(double pts)
 {
     int64_t due = 0;
+    // The GPU clocks down while it waits for the start, and takes up to 35 ms longer for the
+    // first picture. Waiting for a second one to be surer of the clock took 40 ms of the
+    // 62 there are, and the picture was a refresh late.
+    int sure = atomic_load(&esplus_fix) & ESPLUS_FIX_FIRST ? 1 : 2;
     mp_mutex_lock(&frames.lock);
-    if (frames.h && frames.clock_num >= 2)
+    if (frames.h && frames.clock_num >= sure)
         due = frames.clock + llrint(pts * 1e9) + MP_TIME_MS_TO_NS(22 + PICTURES_AHEAD_MS);
     mp_mutex_unlock(&frames.lock);
     return due;
@@ -1026,6 +1049,21 @@ static void on_picture(const struct es_picture *pic, void *ctx)
     frames.before_pts = frames.last_pts;
     frames.last_pts = pic->pts;
 
+    // After a start in HEVC the TV puts the wrong times on up to three pictures and leaves
+    // one out between them. The last picture stays until they are over. A player that is
+    // paused may hand over no other one, so there the first is shown.
+    if (frames.started_with < FIRST_WRONG && atomic_load(&esplus_hevc) && !e->paused &&
+        (atomic_load(&esplus_fix) & ESPLUS_FIX_FIRST_SUBS)) {
+        frames.started_with++;
+        return_picture((struct es_picture *)pic, NULL);
+        mp_cond_broadcast(&frames.wake);
+        mp_mutex_unlock(&frames.lock);
+        return;
+    }
+    if (frames.started_with < FIRST_WRONG)
+        frames.shown_wrong = atomic_load(&esplus_hevc);
+    frames.started_with = FIRST_WRONG;
+
     if (frames.num == MAX_PICTURES) {
         frames.passed++;
         return_picture(pop_picture(), NULL);
@@ -1048,7 +1086,38 @@ static void on_picture(const struct es_picture *pic, void *ctx)
     mp_mutex_unlock(&frames.lock);
 }
 
+// The TV gives its pictures to us through a copy of its own that keeps up with 1080p at
+// 30 a second: at 60 every second one was missing, and in 4K they were broken. Such a
+// video stays on the TV's video plane, whole, with the subtitles in the window above it.
+
+void esplus_choose_route(int w, int h, double fps)
+{
+    atomic_store(&tv_shows_it, w > 1930 || h > 1100 || fps > 31);
+}
+
+static _Atomic bool refused;
+
+void esplus_refuse(bool on)
+{
+    atomic_store(&refused, on);
+}
+
+bool esplus_refused(void)
+{
+    return atomic_load(&refused);
+}
+
+bool esplus_tv_shows_it(void)
+{
+    return atomic_load(&tv_shows_it);
+}
+
 bool esplus_pictures(void)
+{
+    return !atomic_load(&tv_shows_it) && esplus_pictures_wanted();
+}
+
+bool esplus_pictures_wanted(void)
 {
     const char *env = getenv("MPV_ESPLUS_VIDEO_SYNC");
     return env && !strcmp(env, "1") && fn.set_video_frame_buffer_type &&
@@ -1084,6 +1153,7 @@ static struct {
 } late;
 
 int esplus_test;
+_Atomic bool esplus_hevc;
 
 // What goes into the TV's video decoder and what comes out, whoever shows it. A picture
 // that went in and is not among those that come out before the next one is skipped.
@@ -1255,6 +1325,8 @@ static void ask_for_pictures(struct esplus *e)
     frames.h = e->h;
     frames.runs = false;
     frames.num = frames.count = frames.bad_return = frames.still_read = 0;
+    frames.started_with = 0;
+    frames.shown_wrong = false;
     frames.out = 0;
     frames.taken = frames.missed = frames.passed = frames.still_read = 0;
     frames.waited = 0;
@@ -1322,7 +1394,8 @@ static bool ensure_open(struct esplus *e)
         e->h = NULL;
         return false;
     }
-    if (esplus_pictures())
+    e->with_pictures = esplus_pictures();
+    if (e->with_pictures)
         ask_for_pictures(e);
     else
         setup_display(e);
@@ -1374,14 +1447,33 @@ static bool set_video(struct esplus *e, const struct esplus_video_info *info)
     return true;
 }
 
+static bool set_audio(struct esplus *e, int rate, int channels, int bits);
+
 bool esplus_video_open(struct esplus *e, const struct esplus_video_info *info)
 {
     mp_mutex_lock(&lock);
     wait_for_jump(e);
     bool ok = false;
+    if (!e->configured[ESPLUS_VIDEO] && (e->preparing || e->prepared)) {
+        // Another mpv (a trailer's sound) got here first and started the one player there
+        // is without video. It has to go, else the processor decodes the whole video.
+        MP_INFO(e, "a player with sound only is in the way of the video, starting over\n");
+        teardown(e);
+        e->audio_kept = e->audio_needs_reopen = false;
+    }
     if (e->prepared) {
         MP_ERR(e, "video stream changes during playback are not supported\n");
         goto done;
+    }
+    if (e->h && e->with_pictures != esplus_pictures()) {
+        // Opened before anything was known about the video.
+        bool audio = e->configured[ESPLUS_AUDIO];
+        MP_INFO(e, "opening the player again, %s\n",
+                esplus_pictures() ? "its pictures come to us" : "it shows the video itself");
+        teardown(e);
+        if (!ensure_open(e) || (audio && !set_audio(e, e->audio_rate, e->audio_channels, e->audio_bits)))
+            goto done;
+        e->configured[ESPLUS_AUDIO] = audio;
     }
     if (!ensure_open(e))
         goto done;
@@ -1389,6 +1481,7 @@ bool esplus_video_open(struct esplus *e, const struct esplus_video_info *info)
     e->vcodec = info->codec_data_len > 0
         ? talloc_memdup(e, (void *)info->codec_data, info->codec_data_len) : NULL;
     e->vinfo = *info;
+    atomic_store(&esplus_hevc, info->mime == 3);
     e->display_delay_ms = 0;   // read again for this frame rate
     e->vinfo.codec_data = e->vcodec;
     ok = set_video(e, &e->vinfo);
@@ -1454,13 +1547,19 @@ static bool open_for_jump(struct esplus *e, double target)
 // decodes the first pictures; it used to follow after them. The clock stands until the
 // first packet comes, and that comes when mpv starts playback, as before. The session
 // lock is held, but not during the call: mpv's core and the UI do not wait for it.
+//
+// The clock starts HEAD_START_MS before the first picture. In heavy scenes the GPU is 50
+// to 100 ms late with every third picture. Later two or three finished ones wait and
+// nobody sees it, but right after a start there were none, and up to seven were late.
+#define HEAD_START_MS 125
 static void seek_sound(struct esplus *e)
 {
     double target;
     int rc;
     do {
         target = e->jump_target;
-        uint64_t ms = llrint(MPMAX(0, target) * 1e3);
+        int head = atomic_load(&esplus_fix) & ESPLUS_FIX_HEAD ? HEAD_START_MS : 0;
+        uint64_t ms = llrint(MPMAX(0, target * 1e3 - head));
         atomic_store(&e->ready[ESPLUS_AUDIO], false);
         atomic_store(&e->seek_at, mp_time_ns());
         mp_mutex_unlock(&lock);

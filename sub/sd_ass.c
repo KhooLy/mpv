@@ -85,6 +85,7 @@
 #define MAX_PENDING 32768
 #define PENDING_URGENT_MS 100
 // More than frames are made ahead, or the last ones have to be made again.
+#define FIRST_FRAMES 6          // that have to be there when playback starts
 #define PENDING_DUE_MS 2800
 // Lines that start up to this much later are taken along.
 #define PENDING_BATCH_MS 250
@@ -138,6 +139,7 @@ struct sub_worker {
     struct async_cfg cfg;
     bool cfg_valid;
     double making;              // the frame it works on, while is_making
+    int64_t making_since;
     bool is_making;
 #ifdef ASS_PLACEMENTS_API
     struct placements places;   // its own copy
@@ -186,6 +188,9 @@ struct sd_ass_priv {
     struct pending_chunk *pending;
     int num_pending;
     long long pending_start;
+    struct pending_chunk *todo; // lines that a worker adds, while no frame is made
+    int num_todo;
+    long long todo_start;
     int64_t resume_at;
     size_t stat_queue_bytes;    // most the finished frames took, since the last log
     double stat_user, stat_sys;     // processor time of the workers, and what else their
@@ -198,6 +203,11 @@ struct sd_ass_priv {
     bool cfg_valid;
     double req_pts;
     int64_t req_time;
+    // Only for the thread that draws: the next frames, taken ahead of time. A worker that
+    // holds `mu` may be without a core for 40 ms, as everything else goes before it.
+    struct render_entry own[2];
+    bool todo_open;             // handed to a worker, and not known to be done
+    int stat_own;
     struct render_entry still[8]; // of the pictures from before a jump that are still drawn
     int num_still;
 #ifdef ASS_PLACEMENTS_API
@@ -217,6 +227,8 @@ struct sd_ass_priv {
     // hits split by kind: the frame for this time, an older one, the last
     // frame drawn now (held); and the slowest frame drawn now.
     int stat_exact, stat_late, stat_held;
+    int asked;                  // pictures since a jump
+    int stat_near;              // on time, but made for the picture before or after
     double stat_sync_max;
     int64_t stat_time;
     uint64_t serial;
@@ -766,7 +778,7 @@ static void defer_chunk(struct sd *sd, struct demux_packet *pkt)
 {
     struct sd_ass_priv *ctx = sd->priv;
     struct pending_chunk chunk = {
-        .data = talloc_memdup(ctx, pkt->buffer, pkt->len),
+        .data = talloc_memdup(NULL, pkt->buffer, pkt->len), // a worker may free it
         .len = pkt->len,
         .start = floor(pkt->pts * 1000 + 1e-6),
         .duration = floor(pkt->duration * 1000 + 1e-6),
@@ -778,10 +790,21 @@ static void defer_chunk(struct sd *sd, struct demux_packet *pkt)
 
 // Lines that start after `until` keep waiting: they are read as far ahead as the
 // demuxer has them, and thousands at once hold up the picture they are added for.
+static void apply_todo(struct sd_ass_priv *ctx)
+{
+    for (int n = 0; n < ctx->num_todo; n++) {
+        struct pending_chunk *c = &ctx->todo[n];
+        ass_process_chunk(ctx->ass_track, c->data, c->len, c->start, c->duration);
+        talloc_free(c->data);
+    }
+}
+
 static void apply_pending(struct sd *sd, long long until)
 {
     struct sd_ass_priv *ctx = sd->priv;
     int left = 0;
+    apply_todo(ctx);
+    ctx->num_todo = 0;
     for (int n = 0; n < ctx->num_pending; n++) {
         struct pending_chunk *c = &ctx->pending[n];
         if (c->start > until) {
@@ -1270,8 +1293,75 @@ static void queue_drop(struct sd_ass_priv *ctx, int n)
     ctx->queue[ctx->num_queue] = (struct render_entry){0};
 }
 
+static void own_drop(struct sd_ass_priv *ctx, long long from)
+{
+    for (int n = 0; n < MP_ARRAY_SIZE(ctx->own); n++) {
+        if (ctx->own[n].bm && ctx->own[n].ts >= from) {
+            talloc_free(ctx->own[n].bm);
+            ctx->own[n] = (struct render_entry){0};
+        }
+    }
+}
+
+static struct render_entry *own_find(struct sd_ass_priv *ctx, double pts)
+{
+    for (int n = 0; n < MP_ARRAY_SIZE(ctx->own); n++) {
+        struct render_entry *e = &ctx->own[n];
+        if (e->bm && fabs(e->pts - pts) < ctx->step / 4 && e->gen == ctx->cfg.gen)
+            return e;
+    }
+    return NULL;
+}
+
+// Copies of the frames for the next pictures; those of pictures that are over go.
+static void own_fill(struct sd_ass_priv *ctx, double pts)
+{
+    for (int n = 0; n < MP_ARRAY_SIZE(ctx->own); n++) {
+        struct render_entry *e = &ctx->own[n];
+        if (e->bm && (e->pts < pts + ctx->step / 2 || e->pts > pts + ctx->step * 2.5 ||
+                      e->gen != ctx->cfg.gen))
+        {
+            talloc_free(e->bm);
+            *e = (struct render_entry){0};
+        }
+    }
+    for (int i = 0; i < ctx->num_queue; i++) {
+        struct render_entry *e = &ctx->queue[i];
+        if (!e->bm || e->dep || e->gen != ctx->cfg.gen || e->pts < pts + ctx->step / 2 ||
+            e->pts > pts + ctx->step * 2.5 || own_find(ctx, e->pts))
+            continue;
+        for (int n = 0; n < MP_ARRAY_SIZE(ctx->own); n++) {
+            if (!ctx->own[n].bm) {
+                ctx->own[n] = *e;
+                ctx->own[n].bm = sub_bitmaps_copy(&ctx->copy_cache, e->bm);
+                break;
+            }
+        }
+    }
+}
+
+static struct sub_bitmaps *own_take(struct sd_ass_priv *ctx, struct render_entry *e)
+{
+    struct sub_bitmaps *res = e->bm;
+    res->change_id = ctx->last_kind != 1 || ctx->last_val != e->serial;
+    ctx->last_kind = 1;
+    ctx->last_val = e->serial;
+    ctx->stat_exact++;
+    *e = (struct render_entry){0};
+    return res;
+}
+
+static bool same_cfg(const struct async_cfg *a, const struct async_cfg *b)
+{
+    return a->format == b->format && osd_res_equals(a->dim, b->dim) && a->scale == b->scale &&
+           a->converted == b->converted && a->storage_w == b->storage_w &&
+           a->storage_h == b->storage_h && a->split == b->split && a->nv_on == b->nv_on &&
+           a->nv_gen == b->nv_gen && a->nv_events == b->nv_events;
+}
+
 static void queue_clear(struct sd_ass_priv *ctx)
 {
+    own_drop(ctx, LLONG_MIN);
     while (ctx->num_queue)
         queue_drop(ctx, ctx->num_queue - 1);
     ctx->sched = 0; // nothing is ready: begin at the picture again
@@ -1339,7 +1429,8 @@ static void worker_configure(struct sd *sd, struct sub_worker *w,
 static bool worker_yield(void)
 {
 #if HAVE_TIZEN_ESPLUS
-    return esplus_pictures_playing() && !setpriority(PRIO_PROCESS, 0, 15);
+    return esplus_pictures_playing() &&
+           !setpriority(PRIO_PROCESS, 0, 15);
 #else
     return false;
 #endif
@@ -1446,6 +1537,8 @@ static void keep_places(struct sd_ass_priv *ctx, struct sub_worker *w)
 }
 #endif
 
+static void drop_from(struct sd *sd, long long start);
+
 static MP_THREAD_VOID worker_main(void *arg)
 {
     struct sub_worker *w = arg;
@@ -1501,6 +1594,20 @@ static MP_THREAD_VOID worker_main(void *arg)
             mp_mutex_lock(&ctx->mu);
             continue;
         }
+        if (ctx->num_todo && !ctx->busy) {
+            // New lines: adding thousands took the thread that draws the picture up to 35 ms.
+            // The others wait, as nobody may read the track meanwhile, but not for the lock.
+            drop_from(sd, ctx->todo_start);
+            ctx->busy++;
+            mp_mutex_unlock(&ctx->mu);
+            apply_todo(ctx);
+            mp_mutex_lock(&ctx->mu);
+            ctx->num_todo = 0;
+            ctx->draining = false;
+            ctx->busy--;
+            mp_cond_broadcast(&ctx->cv);
+            continue;
+        }
         int64_t now = mp_time_ns();
         if (!ctx->cfg_valid || ctx->paused || ctx->draining || now < ctx->resume_at ||
             now - ctx->req_time > 1500000000LL || ctx->num_queue >= MAX_QUEUE - 2)
@@ -1513,8 +1620,11 @@ static MP_THREAD_VOID worker_main(void *arg)
         int needed = MPMIN(1 + (int)(ctx->async_peak * 1.25 / ctx->step), MAX_WORKERS);
         // The first picture after a jump waits for its subtitles: from exactly there on.
         bool first = ctx->prepared;
-        double base = ctx->req_pts + (first ? 0 : MPMIN((now - ctx->req_time) / 1e9, 0.5));
-        double lo = base + (first ? 0 : r);
+        // The next few are drawn, and then playback waits for the sound and for more pictures.
+        // As if it ran already, the threads went on 0.5 s later, and those in between were missing.
+        bool stands = first || ctx->asked < 12;
+        double base = ctx->req_pts + (stands ? 0 : MPMIN((now - ctx->req_time) / 1e9, 0.5));
+        double lo = base + (stands ? 0 : r);
         size_t bytes = queue_bytes(ctx);
         double hi = lo + (bytes < RENDER_AHEAD_BYTES ? RENDER_AHEAD_MAX_SEC :
                           bytes < RENDER_AHEAD_BYTES * 3 / 2 ? RENDER_AHEAD_SEC : 0.4);
@@ -1536,6 +1646,12 @@ static MP_THREAD_VOID worker_main(void *arg)
             covered |= fabs(ctx->queue[n].pts - ctx->sched) < ctx->step / 2;
         if (covered || ctx->sched - base > NEEDED_WORKERS_SEC)
             wanted = MPMIN(wanted, needed);
+#if HAVE_TIZEN_ESPLUS
+        // The decoder needs the cores as well, and drawing one of them.
+        if (ctx->sched - base > NEEDED_WORKERS_SEC &&
+            (atomic_load(&esplus_fix) & ESPLUS_FIX_FEW_SUBS) && esplus_sound_only())
+            wanted = MPMIN(wanted, 2);
+#endif
         // After a start one alone, a little faster than they are shown, once some are ready.
         // Then up to twice as fast: the lead comes back bit by bit, not at once.
         double runs = esplus_runs_for(ESPLUS_FIX_CALM_SUBS);
@@ -1569,6 +1685,7 @@ static MP_THREAD_VOID worker_main(void *arg)
         ctx->busy++;
         w->making = pts;
         w->is_making = true;
+        w->making_since = mp_time_ns();
 #ifdef ASS_PLACEMENTS_API
         // Then the next one is likely the same: in turn from the start, not made twice.
         struct placements *prev = places_before(ctx, pts, cfg.gen);
@@ -1577,9 +1694,21 @@ static MP_THREAD_VOID worker_main(void *arg)
 #endif
         mp_mutex_unlock(&ctx->mu);
 
+#if HAVE_TIZEN_ESPLUS
+        // Only while it draws. Behind the decoder's threads on the other cores it kept the
+        // lock for up to 60 ms, and the picture on its way to the screen waited for that.
+        bool aside = atomic_load(&esplus_core_free) && esplus_sound_only() &&
+                     esplus_leave_core(0, true);
+#endif
         if (!yields) {
             yields = worker_yield();
-            mp_sub_packer_set_store(w->packer, yields);
+            bool store = yields;
+#if HAVE_TIZEN_ESPLUS
+            // Where mpv decodes too: its own memory was up to 100 new pages a frame, and the
+            // GPU's driver waited for the process's memory map.
+            store |= esplus_sound_only();
+#endif
+            mp_sub_packer_set_store(w->packer, store);
             if (yields)
                 MP_INFO(sd, "render-ahead: this thread lets everything else go first\n");
         }
@@ -1675,6 +1804,10 @@ static MP_THREAD_VOID worker_main(void *arg)
         double took = (mp_time_ns() - t0) / 1e9;
         getrusage(RUSAGE_THREAD, &after);
 
+#if HAVE_TIZEN_ESPLUS
+        if (aside)
+            esplus_leave_core(0, false);
+#endif
         mp_mutex_lock(&ctx->mu);
         ctx->busy--;
         w->is_making = false;
@@ -1823,31 +1956,93 @@ static void async_resume(struct sd *sd)
     mp_mutex_unlock(&ctx->mu);
 }
 
+// Frames that were made without lines that start at `start`.
+static void drop_from(struct sd *sd, long long start)
+{
+    struct sd_ass_priv *ctx = sd->priv;
+    long long from = start -
+        (sd->opts->sub_fix_timing ? sd->opts->sub_fix_timing_threshold : 0);
+    for (int n = ctx->num_queue - 1; n >= 0; n--) {
+        if (ctx->queue[n].ts >= from) {
+            ctx->sched = MPMIN(ctx->sched, ctx->queue[n].pts); // make it again
+            queue_drop(ctx, n);
+        }
+    }
+}
+
+// The lines until then become a worker's work. Only the thread that reads the subtitles
+// touches `pending`, only this makes a `todo`, and nobody changes that one until it is done.
+static void hand_to_worker(struct sd_ass_priv *ctx, long long until)
+{
+    if (ctx->num_todo)
+        return;
+    int left = 0, num = 0;
+    ctx->todo_start = ctx->pending_start;
+    for (int n = 0; n < ctx->num_pending; n++) {
+        struct pending_chunk c = ctx->pending[n];
+        if (c.start > until) {
+            if (!left || c.start < ctx->pending_start)
+                ctx->pending_start = c.start;
+            ctx->pending[left++] = c;
+        } else {
+            MP_TARRAY_APPEND(ctx, ctx->todo, num, c);
+        }
+    }
+    ctx->num_pending = left;
+    ctx->num_todo = num;
+    ctx->draining = ctx->todo_open = num > 0;
+    if (num)
+        own_drop(ctx, ctx->todo_start);
+}
+
 static void merge_pending(struct sd *sd, bool wait, long long until)
 {
     struct sd_ass_priv *ctx = sd->priv;
-    mp_mutex_lock(&ctx->mu);
+    if (wait || sd->opts->sub_fix_timing) {
+        mp_mutex_lock(&ctx->mu);
+    } else if (mp_mutex_trylock(&ctx->mu)) {
+        return; // with the next picture: there are seconds left
+    }
+    // With that option this thread reads the track for each picture.
+    if (!wait && !sd->opts->sub_fix_timing) {
+        hand_to_worker(ctx, until);
+        mp_cond_broadcast(&ctx->cv);
+        mp_mutex_unlock(&ctx->mu);
+        return;
+    }
     ctx->draining = true;
     while (wait && ctx->busy)
         mp_cond_wait(&ctx->cv, &ctx->mu);
     if (!ctx->busy) {
-        long long from = ctx->pending_start -
-            (sd->opts->sub_fix_timing ? sd->opts->sub_fix_timing_threshold : 0);
-        for (int n = ctx->num_queue - 1; n >= 0; n--) {
-            if (ctx->queue[n].ts >= from) {
-                ctx->sched = MPMIN(ctx->sched, ctx->queue[n].pts); // make it again
-                queue_drop(ctx, n);
-            }
-        }
+        if (ctx->num_todo)
+            drop_from(sd, ctx->todo_start);
+        if (ctx->num_pending && ctx->pending_start <= until)
+            drop_from(sd, ctx->pending_start);
+        own_drop(ctx, LLONG_MIN);
+        ctx->todo_open = false;
         apply_pending(sd, until);
         mp_cond_broadcast(&ctx->cv);
     }
     mp_mutex_unlock(&ctx->mu);
 }
 
+// Before this thread reads the track itself: no worker is adding lines to it.
+static void settle_todo(struct sd *sd)
+{
+    struct sd_ass_priv *ctx = sd->priv;
+    if (!ctx->num_workers || !ctx->todo_open)
+        return;
+    mp_mutex_lock(&ctx->mu);
+    bool open = ctx->todo_open = ctx->num_todo;
+    mp_mutex_unlock(&ctx->mu);
+    if (open)
+        merge_pending(sd, true, LLONG_MIN);
+}
+
 static void sync_events(struct sd *sd, long long until)
 {
     struct sd_ass_priv *ctx = sd->priv;
+    settle_todo(sd);
     if (ctx->num_pending && ctx->pending_start <= until)
         merge_pending(sd, true, until);
 }
@@ -1855,9 +2050,12 @@ static void sync_events(struct sd *sd, long long until)
 static void drain_events(struct sd *sd, double pts)
 {
     struct sd_ass_priv *ctx = sd->priv;
+    long long now = llrint(pts * 1000);
+    if (ctx->todo_open && ctx->todo_start - now <= PENDING_URGENT_MS)
+        settle_todo(sd);
     if (!ctx->num_pending)
         return;
-    long long ahead = ctx->pending_start - llrint(pts * 1000);
+    long long ahead = ctx->pending_start - now;
     long long until = llrint(pts * 1000) + PENDING_DUE_MS + PENDING_BATCH_MS;
     if (ahead <= PENDING_URGENT_MS)
         merge_pending(sd, true, until);
@@ -1874,7 +2072,8 @@ static bool accepts_packet(struct sd *sd, double pts)
     struct sd_ass_priv *ctx = sd->priv;
     if (!ctx->num_workers || !ctx->num_pending)
         return true;
-    mp_mutex_lock(&ctx->mu);
+    if (mp_mutex_trylock(&ctx->mu))
+        return true; // the picture may be waiting for this thread
     int64_t idle = mp_time_ns() - ctx->req_time;
     long long at = llrint(ctx->req_pts * 1000);
     bool due = ctx->req_time && !ctx->paused &&
@@ -1918,6 +2117,7 @@ static bool prepare_first(struct sd *sd, double pts)
         // Not prepared any more: the old picture was drawn once again in between.
         if (!ctx->prepared || fabs(ctx->req_pts - pts) > ctx->step / 2) {
             ctx->req_pts = ctx->sched = pts;
+            ctx->asked = 0;
             ctx->resume_at = 0; // that is for lines that are still to come
         }
         ctx->prepared = true;
@@ -1925,6 +2125,18 @@ static bool prepare_first(struct sd *sd, double pts)
         mp_cond_broadcast(&ctx->cv);
         for (int n = 0; n < ctx->num_queue; n++)
             ready |= fabs(ctx->queue[n].pts - pts) < ctx->step / 2;
+#if HAVE_TIZEN_ESPLUS
+        // Where mpv decodes the video itself, every core is busy at a start, and the first
+        // frames of each thread take ten times as long: nothing it needs is there yet. With
+        // 86 new letters in each frame, playback started and fell behind at once.
+        int have = 0;
+        for (int n = 0; n < ctx->num_queue; n++) {
+            double after = (ctx->queue[n].pts - pts) / ctx->step;
+            have += after > -0.5 && after < FIRST_FRAMES - 0.5;
+        }
+        if ((atomic_load(&esplus_fix) & ESPLUS_FIX_HEAVY) && esplus_sound_only())
+            ready &= have >= FIRST_FRAMES;
+#endif
     }
     mp_mutex_unlock(&ctx->mu);
     return ready;
@@ -1970,20 +2182,25 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
     struct sub_bitmaps *res = NULL;
     *hit = false;
 
-    mp_mutex_lock(&ctx->mu);
+    // Only this thread, or another that holds the subtitle's lock, writes what is read here.
+    struct render_entry *mine = own_find(ctx, pts);
+    if (mp_mutex_trylock(&ctx->mu)) {
+        if (mine && ctx->cfg_valid && same_cfg(&ctx->cfg, cfg) && !ctx->num_still &&
+            !ctx->prepared && pts > ctx->req_pts && pts - ctx->req_pts < 0.2)
+        {
+            *hit = true;
+            ctx->stat_own++;
+            return own_take(ctx, mine);
+        }
+        mp_mutex_lock(&ctx->mu);
+    }
     int64_t now = mp_time_ns();
     if (ctx->cfg_valid && ctx->req_time && pts > ctx->req_pts && pts - ctx->req_pts < 0.1) {
         double d = pts - ctx->req_pts;
         if (d > 0.005 && d < ctx->step * 1.3)
             ctx->step += (d - ctx->step) / 16;
     }
-    if (!ctx->cfg_valid || ctx->cfg.format != cfg->format ||
-        !osd_res_equals(ctx->cfg.dim, cfg->dim) || ctx->cfg.scale != cfg->scale ||
-        ctx->cfg.converted != cfg->converted ||
-        ctx->cfg.storage_w != cfg->storage_w || ctx->cfg.storage_h != cfg->storage_h ||
-        ctx->cfg.split != cfg->split || ctx->cfg.nv_on != cfg->nv_on ||
-        ctx->cfg.nv_gen != cfg->nv_gen || ctx->cfg.nv_events != cfg->nv_events)
-    {
+    if (!ctx->cfg_valid || !same_cfg(&ctx->cfg, cfg)) {
         unsigned gen = ctx->cfg.gen + 1;
         ctx->cfg = *cfg;
         ctx->cfg.gen = gen;
@@ -2025,6 +2242,7 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
     ctx->req_pts = pts;
     ctx->req_time = now;
     ctx->prepared = false;
+    ctx->asked += ctx->asked < 1000;
 
     double tol = 1.5 * ctx->step;
     double late = MPMAX(late_window(sd), 3 * ctx->step);
@@ -2054,17 +2272,41 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
     }
     if (best >= 0 && !ctx->queue[best].dep) {
         struct render_entry *e = &ctx->queue[best];
-        res = sub_bitmaps_copy(&ctx->copy_cache, e->bm);
+        mine = own_find(ctx, pts);
+        if (mine && mine->serial == e->serial && !late_pick) {
+            res = mine->bm;
+            *mine = (struct render_entry){0};
+        } else {
+            res = sub_bitmaps_copy(&ctx->copy_cache, e->bm);
+        }
         bool same = ctx->last_kind == 1 && ctx->last_val == e->serial;
         if (res)
             res->change_id = !same;
         ctx->last_kind = 1;
         ctx->last_val = e->serial;
         *hit = true;
-        if (late_pick)
+        if (late_pick) {
             ctx->stat_late++;
-        else
+        } else if (fabs(e->pts - pts) >= ctx->step / 2) {
+            ctx->stat_near++;
+            MP_INFO(sd, "subtitles of another picture: %.3f got those of %.3f, %d ready, step %.3f ms\n",
+                    pts, e->pts, ctx->num_queue, ctx->step * 1000);
+            char near[200] = "";
+            for (int n = 0; n < ctx->num_queue; n++) {
+                size_t len = strlen(near);
+                if (fabs(ctx->queue[n].pts - pts) < 0.2)
+                    snprintf(near + len, sizeof(near) - len, " %.3f", ctx->queue[n].pts);
+            }
+            for (int n = 0; n < ctx->num_workers; n++) {
+                size_t len = strlen(near);
+                if (ctx->workers[n].is_making)
+                    snprintf(near + len, sizeof(near) - len, " | thread %d makes %.3f since %.0f ms", n,
+                             ctx->workers[n].making, (mp_time_ns() - ctx->workers[n].making_since) / 1e6);
+            }
+            MP_INFO(sd, "ready near it:%s | next %.3f\n", near, ctx->sched);
+        } else {
             ctx->stat_exact++;
+        }
     } else if (best < 0 && ctx->hold_valid && ctx->busy) {
         double age = pts - ctx->hold_pts;
         if (age >= 0 && age <= late_window(sd)) {
@@ -2076,6 +2318,7 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
             ctx->stat_held++;
         }
     }
+    own_fill(ctx, pts);
     mp_cond_broadcast(&ctx->cv);
     mp_mutex_unlock(&ctx->mu);
     return res;
@@ -2091,19 +2334,21 @@ static void log_stats(struct sd *sd, double rs)
     if (now - ctx->stat_time > 2000000000LL) {
         if (ctx->stat_time)
             MP_INFO(sd, "subtitle stats: %d on time, %d late, %d held, %d drawn now, %ld LOST "
-                    "(slowest %.0f ms) | sync %.1f ms, async %.1f ms, %d threads, scale %.2f, up to %.1f MB ahead | %ld frames made, each %.1f + %.1f ms of processor, %ld new pages a frame, %ld in all from swap or disk\n",
+                    "(slowest %.0f ms) | sync %.1f ms, async %.1f ms, %d threads, scale %.2f, up to %.1f MB ahead | %ld frames made, each %.1f + %.1f ms of processor, %ld new pages a frame, %ld in all from swap or disk | %d of another picture | %d without the lock\n",
                     ctx->stat_exact, ctx->stat_late, ctx->stat_held, ctx->stat_misses, ctx->stat_lost,
                     ctx->stat_sync_max * 1000, ctx->sync_ema * 1000,
                     ctx->async_ema * 1000, ctx->num_workers, rs, ctx->stat_queue_bytes / 1048576.0,
                     ctx->stat_frames, ctx->stat_user * 1000 / MPMAX(ctx->stat_frames, 1),
                     ctx->stat_sys * 1000 / MPMAX(ctx->stat_frames, 1),
-                    ctx->stat_faults / MPMAX(ctx->stat_frames, 1), ctx->stat_major);
+                    ctx->stat_faults / MPMAX(ctx->stat_frames, 1), ctx->stat_major,
+                    ctx->stat_near, ctx->stat_own);
+        ctx->stat_own = 0;
         ctx->stat_lost = 0;
         ctx->stat_queue_bytes = 0;
         ctx->stat_user = ctx->stat_sys = 0;
         ctx->stat_faults = ctx->stat_major = ctx->stat_frames = 0;
         ctx->stat_hits = ctx->stat_misses = 0;
-        ctx->stat_exact = ctx->stat_late = ctx->stat_held = 0;
+        ctx->stat_exact = ctx->stat_late = ctx->stat_held = ctx->stat_near = 0;
         ctx->stat_sync_max = 0;
         ctx->stat_time = now;
     }
@@ -2260,6 +2505,7 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
         }
     }
 
+    settle_todo(sd);
     long long ts = find_timestamp(sd, pts);
 
     if (no_ass)

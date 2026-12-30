@@ -1,0 +1,56 @@
+--- a/libavcodec/h2645_parse.c	2026-12-30 04:21:22.914684562 -0800
++++ b/libavcodec/h2645_parse.c	2026-12-30 04:21:22.931563577 -0800
+@@ -493,6 +493,11 @@
+     }
+ 
+     size = FFMIN(size + size / 16 + 32, INT_MAX);
++    /* Every picture larger than all before it took a new buffer, above 512 kB from the
++     * system. On a TV each of those held up the GPU's driver. So once, at the first
++     * large one, with room for the largest. */
++    if (size > 96 << 10)
++        size = FFMAX(size, 1 << 20);
+ 
+     if (rbsp->rbsp_buffer_ref)
+         av_buffer_unref(&rbsp->rbsp_buffer_ref);
+@@ -503,6 +508,10 @@
+     if (!rbsp->rbsp_buffer)
+         goto fail;
+     rbsp->rbsp_buffer_alloc_size = size;
++    if (size == 1 << 20) {
++        for (unsigned int i = 0; i < size; i += 4096)
++            ((volatile uint8_t *)rbsp->rbsp_buffer)[i] = 0; /* has its pages from now on */
++    }
+ 
+     if (use_ref) {
+         rbsp->rbsp_buffer_ref = av_buffer_create(rbsp->rbsp_buffer, size,
+--- a/libavcodec/h264_slice.c	2026-12-30 04:21:22.917404345 -0800
++++ b/libavcodec/h264_slice.c	2026-12-30 04:21:22.931975390 -0800
+@@ -183,6 +183,28 @@
+         return AVERROR(ENOMEM);
+     }
+ 
++    /* The tables of all pictures that can be in use, now: 13 MB of them came at once
++     * where a file first needed more, seconds after the start. */
++    if (h->ps.sps->bit_depth_luma > 8 && mb_array_size >= 80 * 45) {
++        void *kept[4][10] = { { NULL } };
++        int threads = FFMAX(h->avctx->thread_count, 1);
++        int num = FFMIN(h->ps.sps->ref_frame_count / threads + 2, 10);
++        for (int i = 0; i < num; i++) {
++            kept[0][i] = av_refstruct_pool_get(h->qscale_table_pool);
++            kept[1][i] = av_refstruct_pool_get(h->mb_type_pool);
++            kept[2][i] = av_refstruct_pool_get(h->ref_index_pool);
++        }
++        for (int i = 0; i < FFMIN(2 * num, 10); i++) {
++            uint8_t *m = kept[3][i] = av_refstruct_pool_get(h->motion_val_pool);
++            for (size_t n = 0; m && n < 2 * (b4_array_size + 4) * sizeof(int16_t); n += 4096)
++                ((volatile uint8_t *)m)[n] = 0;
++        }
++        for (int k = 0; k < 4; k++) {
++            for (int i = 0; i < 10; i++)
++                av_refstruct_unref(&kept[k][i]);
++        }
++    }
++
+     return 0;
+ }
+ 

@@ -359,6 +359,7 @@ typedef struct MPContext {
     // When the decoder started building its lead after a seek (Fluxa).
     double restart_lead_since;
     int restart_lead_first;     // decoded frames there were then
+    double drawn_since;         // when the start began to wait for the first picture
     int restart_lead_check;     // pictures until the log says how many are left
     int play_dir;
     // Factors to multiply with opts->playback_speed to get the total audio or
@@ -387,6 +388,7 @@ typedef struct MPContext {
     double delay;
     // AV sync: time in seconds until next frame should be shown
     double time_frame;
+    int64_t time_frame_at;      // when that was true, mp_time_ns()
     // How much video timing has been changed to make it match the audio
     // timeline. Used for status line information only.
     double total_avsync_change;

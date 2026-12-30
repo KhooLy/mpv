@@ -24,6 +24,9 @@
 #include "common/msg.h"
 #include "options/m_config.h"
 #include "hwdec.h"
+#if HAVE_TIZEN_ESPLUS
+#include "video/out/tizen_esplus.h"
+#endif
 
 extern const struct ra_hwdec_driver ra_hwdec_vaapi;
 extern const struct ra_hwdec_driver ra_hwdec_videotoolbox;
@@ -359,6 +362,10 @@ void ra_hwdec_ctx_load_fmt(struct ra_hwdec_ctx *ctx, struct mp_hwdec_devices *de
 struct ra_hwdec *ra_hwdec_get(struct ra_hwdec_ctx *ctx, int imgfmt)
 {
     for (int n = 0; n < ctx->num_hwdecs; n++) {
+#if HAVE_TIZEN_ESPLUS
+        if (imgfmt == IMGFMT_ESPLUS && !!ctx->hwdecs[n]->driver->mapper != esplus_pictures())
+            continue;
+#endif
         if (ra_hwdec_test_format(ctx->hwdecs[n], imgfmt))
             return ctx->hwdecs[n];
     }

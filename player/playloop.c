@@ -295,6 +295,7 @@ void reset_playback_state(struct MPContext *mpctx)
     mpctx->restart_complete = false;
     end_rebuffer(mpctx);
     mpctx->restart_lead_since = -1;
+    mpctx->drawn_since = -1;
     mpctx->paused_for_cache = false;
     mpctx->cache_buffer = 100;
     mpctx->cache_update_pts = MP_NOPTS_VALUE;
@@ -1442,6 +1443,33 @@ static void handle_playback_restart(struct MPContext *mpctx)
         mpctx->video_status < STATUS_READY)
         return;
 
+#if HAVE_TIZEN_ESPLUS
+    // The app opens the TV's video path at the first picture, which takes 0.3 to 0.5 s.
+    // With the sound running by then, the first ten pictures were over before one could be
+    // shown, and the next ones came in a rush. Pictures the TV decodes only come with the
+    // sound: not for those.
+    const char *drawn = getenv("MPV_START_DRAWN");
+    if (drawn && drawn[0] == '1' && mpctx->video_status == STATUS_READY &&
+        !atomic_load(&esplus_drawn) && mpctx->video_out && mpctx->video_out->params &&
+        mpctx->video_out->params->imgfmt != IMGFMT_ESPLUS)
+    {
+        double now = mp_time_sec();
+        if (mpctx->drawn_since < 0)
+            mpctx->drawn_since = now;
+        if (now - mpctx->drawn_since < 1.2) {
+            mp_set_timeout(mpctx, 0.005);
+            return;
+        }
+        MP_WARN(mpctx, "the first picture was not drawn in 1.2 s, starting without it\n");
+        atomic_store(&esplus_drawn, true);
+    }
+    if (mpctx->drawn_since >= 0) {
+        MP_INFO(mpctx, "the start waited %.0f ms for the first picture\n",
+                (mp_time_sec() - mpctx->drawn_since) * 1e3);
+        mpctx->drawn_since = -1;
+    }
+#endif
+
     // Fluxa (Tizen): before playback starts after a seek or at the start,
     // let the decoder queue MPV_RESTART_LEAD decoded frames (waiting 1 s at
     // most), so a busy stretch decoded on the CPU does not drop the first
@@ -1455,6 +1483,7 @@ static void handle_playback_restart(struct MPContext *mpctx)
 #if HAVE_TIZEN_ESPLUS
         if (esplus_sound_only()) {
             lead = MPMAX(lead, ESPLUS_JUMP_LEAD);
+            lead = MPMAX(lead, mp_decoder_wrapper_get_jump_lead(mpctx->vo_chain->track->dec));
             if ((atomic_load(&esplus_fix) & ESPLUS_FIX_OVERLAP) && mpctx->ao &&
                 mpctx->vo_chain->filter->container_fps > 0)
                 due = ao_get_ahead(mpctx->ao) + 1 / mpctx->vo_chain->filter->container_fps;
@@ -1485,6 +1514,7 @@ static void handle_playback_restart(struct MPContext *mpctx)
             if (queued < lead && overlap)
                 MP_INFO(mpctx, "the sound starts already: the rest takes %.0f ms, the second "
                         "picture is due in %.0f\n", rest * 1e3, due * 1e3);
+            mp_decoder_wrapper_playing(dec);
             mpctx->restart_lead_check = 3;
             mpctx->restart_lead_since = -1;
         }

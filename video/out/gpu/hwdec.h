@@ -79,6 +79,7 @@ struct ra_hwdec_mapper {
     // map() had no new picture and left an older one in tex; its time.
     bool stayed;
     double stayed_pts;
+    double first_pts;           // of the first picture of this player of the TV
 
     // The textures are the TV's own memory, which it only lends: tv_empty is set
     // until the first one came, tv_generation is the player they belong to.

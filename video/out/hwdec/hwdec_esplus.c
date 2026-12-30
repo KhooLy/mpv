@@ -58,7 +58,8 @@ static int init(struct ra_hwdec *hw)
         else if (gl && gl_check_extension(gl->extensions, es2[0]))
             hw->glsl_extensions = es2;
     }
-    if (esplus_pictures() != textures) {
+    // With the pictures wanted both load: which one is used depends on the video.
+    if (textures && !esplus_pictures_wanted()) {
         esplus_put(p->sink.session);
         p->sink.session = NULL;
         return -1;

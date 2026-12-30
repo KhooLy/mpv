@@ -174,8 +174,16 @@ static void *make_surface(struct mp_log *log, int *row_texels, int rows, tbm_inf
             fn.destroy(surface);
             return NULL;
         }
-        if (info->planes[0].stride == (uint32_t)*row_texels * 4)
+        if (info->planes[0].stride == (uint32_t)*row_texels * 4) {
+            // Its pages come into our memory only when they are first written: 1500 for each
+            // buffer, in the decoder's threads and up to 20 s after the start. So all of them now.
+            if (atomic_load(&esplus_fix) & ESPLUS_FIX_EARLY_BUFFERS) {
+                size_t size = (size_t)info->planes[0].stride * rows;
+                for (size_t n = 0; n < size; n += 4096)
+                    ((volatile uint8_t *)info->planes[0].ptr)[n] = 0;
+            }
             return surface;
+        }
         TRACE("stride %u for %d texels\n", info->planes[0].stride, *row_texels);
         fn.unmap(surface);
         fn.destroy(surface);

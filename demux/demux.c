@@ -48,6 +48,7 @@
 #include "timeline.h"
 #include "stheader.h"
 #include "cue.h"
+#include "video/out/tizen_esplus.h"
 #include "video/out/tizen_steps.h"
 
 // Demuxer list
@@ -2628,11 +2629,13 @@ static bool read_packet(struct demux_internal *in)
         eof = !demux->desc->read_packet(demux, &pkt);
 
     // While the video runs and enough is loaded: three times what it needs, no more. A few
-    // ms at a time.
+    // ms at a time. With the video on the CPU as well: three cores decoded large pictures, and
+    // loading at full speed took the one that was left for the GPU's driver.
+    bool cpu = (atomic_load(&esplus_fix) & ESPLUS_FIX_CPU_READ) && esplus_sound_only();
     if (pkt && !read_more && ready > CALM_READY_SEC && !isinf(ready) &&
-        esplus_runs_for(ESPLUS_FIX_CALM_READ) >= 0)
+        (cpu || esplus_runs_for(ESPLUS_FIX_CALM_READ) >= 0))
     {
-        double rate = MPMAX(CALM_RATE, 3 * total_fw_bytes / ready);
+        double rate = MPMAX(CALM_RATE, (cpu ? 1.5 : 3) * total_fw_bytes / ready);
         in->calm_next = MPMAX(in->calm_next, now) + (int64_t)(pkt->len / rate * 1e9);
         int64_t wait = in->calm_next - mp_time_ns();
         if (wait > 4000000)

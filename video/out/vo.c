@@ -1326,6 +1326,8 @@ static bool render_frame(struct vo *vo)
 
     if (in->dropped_frame) {
         in->drop_count += 1;
+        MP_INFO(vo, "a picture was left out: %.1f ms after its time, %.1f long, pts %.3f\n",
+                (now - pts) / 1e6, duration / 1e6, frame->current ? frame->current->pts : -1);
         wakeup_core(vo);
     } else {
         in->rendering = true;

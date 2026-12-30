@@ -321,8 +321,15 @@ void reinit_video_chain_src(struct MPContext *mpctx, struct track *track)
         track->vo_c = vo_c;
         vo_c->is_coverart = !!track->attached_picture;
         vo_c->is_sparse = track->stream->still_image || vo_c->is_coverart;
-        if (!vo_chain_init_decoder(mpctx, vo_c))
+        if (!vo_chain_init_decoder(mpctx, vo_c)) {
+#if HAVE_TIZEN_ESPLUS
+            if (esplus_refused()) { // say so, instead of sound with a black screen
+                mpctx->error_playing = MPV_ERROR_UNSUPPORTED;
+                mpctx->stop_play = PT_ERROR;
+            }
+#endif
             goto err_out;
+        }
     }
 
     update_vo_chain_el_pair(mpctx);
@@ -735,7 +742,22 @@ static void update_avsync_before_frame(struct MPContext *mpctx)
     } else if (mpctx->display_sync_active || vo->opts->video_sync == VS_NONE) {
         // don't touch the timing
     } else if (mpctx->audio_status == STATUS_PLAYING && !ao_untimed(mpctx->ao)) {
-        double buffered_audio = ao_get_delay(mpctx->ao);
+        double buffered_audio = 0;
+        int64_t least = INT64_MAX;
+        // Asked again if this thread was off its core meanwhile.
+        for (int n = 0; n < 5 && least > MP_TIME_MS_TO_NS(1) / 2; n++) {
+            int64_t from = mp_time_ns();
+            double delay = ao_get_delay(mpctx->ao);
+            int64_t took = mp_time_ns() - from;
+            if (took < least) {
+                least = took;
+                buffered_audio = delay;
+                mpctx->time_frame_at = from + took / 2;
+            }
+        }
+        // time_frame is true at that moment from here on.
+        mpctx->time_frame -= (mpctx->time_frame_at - mpctx->last_time) / 1e9;
+        mpctx->last_time = mpctx->time_frame_at;
 #if HAVE_TIZEN_ESPLUS
         first_frame |= start_clock.snap;
 #endif
@@ -1304,7 +1326,7 @@ static bool first_subtitles_ready(struct MPContext *mpctx, double pts)
             ready &= sub_control(track->d_sub, SD_CTRL_PREPARE, &pts) != CONTROL_FALSE;
     }
     double waited = (mp_time_ns() - since) / 1e6;
-    if (!ready && waited < 250) {
+    if (!ready && waited < (esplus_sound_only() ? 900 : 250)) {
         mp_set_timeout(mpctx, 0.004);
         return false;
     }
@@ -1498,6 +1520,7 @@ void write_video(struct MPContext *mpctx)
     }
 #endif
     mpctx->time_frame -= get_relative_time(mpctx);
+    mpctx->time_frame_at = mpctx->last_time;
     update_avsync_before_frame(mpctx);
 
     // Enforce timing subtitles to video frames.
@@ -1518,7 +1541,15 @@ void write_video(struct MPContext *mpctx)
 #endif
 
     double time_frame = MPMAX(mpctx->time_frame, -1);
-    int64_t pts = mp_time_ns() + (int64_t)(time_frame * 1e9);
+    // Not from now: getting the subtitles took up to 48 ms where thousands of lines begin, or
+    // the thread had no core. The picture was then planned as much too late.
+    int64_t pts = mpctx->time_frame_at + (int64_t)(time_frame * 1e9);
+    static int told;
+    int64_t since = mp_time_ns() - mpctx->time_frame_at;
+    if (since > MP_TIME_MS_TO_NS(10) && told < 100) {
+        told++;
+        MP_INFO(mpctx, "%.0f ms between a picture's time and its plan\n", since / 1e6);
+    }
 #if HAVE_TIZEN_ESPLUS
     // Pictures the TV decodes for us are timed by its own clock.
     if (mpctx->next_frames[0]->imgfmt == IMGFMT_ESPLUS && esplus_pictures() &&

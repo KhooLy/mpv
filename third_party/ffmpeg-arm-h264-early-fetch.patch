@@ -1,0 +1,80 @@
+--- a/libavcodec/h264_cabac.c
++++ b/libavcodec/h264_cabac.c
+@@ -1920,6 +1920,59 @@
+  * Decode a macroblock.
+  * @return 0 if OK, ER_AC_ERROR / ER_DC_ERROR / ER_MV_ERROR if an error is noticed
+  */
++/* Ask for the blocks of the reference pictures as soon as the motion vectors are known:
++ * the residual is decoded in the meantime. prefetch_motion() guesses 4 macroblocks ahead
++ * and takes one 64 byte line for them, which is only half of it with more than 8 bits.
++ * Bit 0: macroblocks with a residual, bit 1: skipped ones. */
++int ff_h264_early_fetch = 3;
++
++/* Not __builtin_prefetch(): GCC sees a function without an effect then, and drops the call. */
++#if ARCH_ARM
++#define FETCH(p) __asm__ volatile ("pld [%0]" : : "r"(p))
++#else
++#define FETCH(p) ((void)(p))
++#endif
++
++static av_always_inline void early_fetch(const uint8_t *at, ptrdiff_t stride, int bytes, int rows)
++{
++    const int two = (((uintptr_t)at & 63) + bytes) > 64;
++    do {
++        FETCH(at);
++        if (two)
++            FETCH(at + bytes - 1);
++        at += stride;
++    } while (--rows);
++}
++
++static av_noinline void fetch_references(const H264Context *h, H264SliceContext *sl, int mb_type)
++{
++    const int whole = IS_16X16(mb_type) || IS_SKIP(mb_type) && !IS_DIRECT(mb_type);
++    const int size  = whole ? 16 : 8;
++    if (!h->pixel_shift || CHROMA444(h) || MB_FIELD(sl) || h->picture_structure != PICT_FRAME)
++        return;
++    for (int list = 0; list < sl->list_count; list++) {
++        for (int i = 0; i < (whole ? 1 : 4); i++) {
++            const int n   = scan8[4 * i];
++            const int ref = sl->ref_cache[list][n];
++            if (ref < 0)
++                continue;
++            const H264Ref *from = &sl->ref_list[list][ref];
++            const int mx = sl->mv_cache[list][n][0] + 4 * (16 * sl->mb_x + 8 * (i & 1));
++            const int my = sl->mv_cache[list][n][1] + 4 * (16 * sl->mb_y + 8 * (i >> 1));
++            const int up = my & 3 ? 2 : 0, left = mx & 3 ? 2 : 0;
++            if (!from->data[0])
++                continue;
++            early_fetch(from->data[0] + ((mx >> 2) - left) * 2 + ((my >> 2) - up) * sl->linesize,
++                        sl->linesize, 2 * (size + (left ? 5 : 0)), size + (up ? 5 : 0));
++            if (CHROMA(h) && !CHROMA422(h)) {
++                const ptrdiff_t off = (mx >> 3) * 2 + (my >> 3) * sl->uvlinesize;
++                early_fetch(from->data[1] + off, sl->uvlinesize, size + 2, size / 2 + 1);
++                early_fetch(from->data[2] + off, sl->uvlinesize, size + 2, size / 2 + 1);
++            }
++        }
++    }
++}
++
+ int ff_h264_decode_mb_cabac(const H264Context *h, H264SliceContext *sl)
+ {
+     const SPS *sps = h->ps.sps;
+@@ -1949,6 +2002,8 @@
+             }
+ 
+             decode_mb_skip(h, sl);
++            if (ff_h264_early_fetch & 2)
++                fetch_references(h, sl, h->cur_pic.mb_type[mb_xy]);
+ 
+             h->cbp_table[mb_xy] = 0;
+             h->chroma_pred_mode_table[mb_xy] = 0;
+@@ -2328,6 +2383,8 @@
+    if( IS_INTER( mb_type ) ) {
+         h->chroma_pred_mode_table[mb_xy] = 0;
+         write_back_motion(h, sl, mb_type);
++        if (ff_h264_early_fetch & 1)
++            fetch_references(h, sl, mb_type);
+    }
+ 
+     if( !IS_INTRA16x16( mb_type ) ) {

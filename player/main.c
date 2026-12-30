@@ -15,6 +15,7 @@
  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -65,6 +66,9 @@
 #include "misc/thread_tools.h"
 #include "sub/osd.h"
 #include "video/out/vo.h"
+#if HAVE_TIZEN_ESPLUS
+#include "video/out/tizen_steps.h"
+#endif
 
 #include "core.h"
 #include "client.h"
@@ -221,6 +225,9 @@ void mp_destroy(struct MPContext *mpctx)
     mp_mutex_destroy(&mpctx->abort_lock);
     talloc_free(mpctx->mconfig); // destroy before dispatch
     talloc_free(mpctx);
+#if HAVE_TIZEN_ESPLUS
+    esplus_keep_freed(false);
+#endif
 }
 
 static bool handle_help_options(struct MPContext *mpctx)
@@ -283,8 +290,30 @@ static void set_cache_defaults(struct MPContext *mpctx)
 }
 #endif
 
+#if HAVE_TIZEN_ESPLUS
+#include <malloc.h>
+
+// glibc makes the memory of threads usable in steps of 4 to 30 kB, 14 to 55 times a second
+// while a 60 Mbit/s file loads. Each step locks the memory of the whole program, and the GPU's
+// driver needs that lock to start each job: pictures came 60 to 100 ms late. So each area of
+// 1 MB becomes usable at once. Pages nobody touched cost nothing.
+static void calm_malloc(void)
+{
+    static atomic_flag done = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set(&done))
+        return;
+    // Setting one ends glibc's own adjusting, so this is where it would have ended up.
+    mallopt(M_MMAP_THRESHOLD, 512 << 10);
+    mallopt(M_TRIM_THRESHOLD, 4 << 20);
+    mallopt(M_TOP_PAD, 1 << 20);
+}
+#endif
+
 struct MPContext *mp_create(void)
 {
+#if HAVE_TIZEN_ESPLUS
+    calm_malloc();
+#endif
     if (!check_locale()) {
         // Normally, we never print anything (except if the "terminal" option
         // is enabled), so this is an exception.

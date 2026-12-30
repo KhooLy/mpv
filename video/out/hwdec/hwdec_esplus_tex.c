@@ -662,6 +662,8 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
     p->now = im;
     mapper->stayed = false;
     mapper->tv_empty = false;
+    if (mapper->tv_generation != generation)
+        mapper->first_pts = pts;
     mapper->tv_generation = generation;
     for (int n = 0; n < 2; n++)
         mapper->tex[n] = p->now.tex[n];

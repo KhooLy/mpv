@@ -507,7 +507,7 @@ static OPT_STRING_VALIDATE_FUNC(validate_target_gamut);
 const struct m_sub_options gl_video_conf = {
     .opts = (const m_option_t[]) {
         {"esplus-test", OPT_INT(esplus_test), M_RANGE(0, 240)},
-        {"esplus-fix", OPT_INT(esplus_fix), M_RANGE(0, 32767)},
+        {"esplus-fix", OPT_INT(esplus_fix), M_RANGE(0, INT_MAX)},
         {"esplus-rest", OPT_INT(esplus_rest), M_RANGE(0, 350)},
         {"gpu-dumb-mode", OPT_CHOICE(dumb_mode,
             {"auto", 0}, {"yes", 1}, {"no", -1})},
@@ -3627,6 +3627,21 @@ static void pass_draw_osd(struct gl_video *p, int osd_flags, int frame_flags,
     pass_draw_osd_parts(p, frame_flags, fbo, cms);
 }
 
+static double subs_pts(struct gl_video *p, struct mp_image *mpi, double pts)
+{
+#if HAVE_TIZEN_ESPLUS
+    // After a jump in HEVC the TV puts the time of its first picture on the one after it
+    // (seen in every jump tried, at times on the next two as well). H.264 is right.
+    struct ra_hwdec_mapper *m = p->hwdec_mapper;
+    if (m && m->tv_pictures && atomic_load(&esplus_hevc) && pts != MP_NOPTS_VALUE && mpi->nominal_fps > 0 &&
+        (atomic_load(&esplus_fix) & ESPLUS_FIX_FIRST_SUBS) &&
+        esplus_first_is_wrong() &&
+        (m->tv_generation != esplus_picture_generation() || pts == m->first_pts))
+        return pts + 1.0 / mpi->nominal_fps;
+#endif
+    return pts;
+}
+
 // The subtitles of the picture that was just uploaded, alone, for
 // pass_yuv_target() to put on top of it. Drawn again only if they changed.
 static void pass_draw_sub_layer(struct gl_video *p, int frame_flags)
@@ -3750,7 +3765,7 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
                  id != p->image.id && mpi->pts != MP_NOPTS_VALUE;
     p->yuv.sub = 0;
     if (early) {
-        p->osd_pts = mpi->pts;
+        p->osd_pts = subs_pts(p, mpi, mpi->pts);
         if (p->prepared == id) {
             p->yuv.prepared++;
             p->yuv.head_start += start - p->prepared_at;
@@ -4199,13 +4214,16 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
         return pts;
     if (p->esplus_lead_read && p->esplus_lead_for != (void *)img->planes[3]) {
         const char *e2 = getenv("MPV_ESPLUS_SUB_LEAD");
-        if (e2 && strcmp(e2, "auto") == 0)
+        if (e2 && (strcmp(e2, "auto") == 0 || esplus_tv_shows_it()))
             p->esplus_lead_read = false;   // new video: read its delay
     }
     if (!p->esplus_lead_read) {
         p->esplus_lead_for = (void *)img->planes[3];
         p->esplus_lead_read = true;
         const char *env = getenv("MPV_ESPLUS_SUB_LEAD");
+        // "off" was meant for subtitles in the picture.
+        if (esplus_tv_shows_it() && env && !strcmp(env, "off"))
+            env = "auto";
         p->esplus_lead_on = env && env[0] && strcmp(env, "off") != 0;
         p->esplus_lead_ms = p->esplus_lead_on ? atoi(env) : 0;
         p->esplus_lead_auto = false;
@@ -4458,7 +4476,7 @@ bool gl_video_prepare_yuv(struct gl_video *p, struct vo_frame *frame)
     p->components = 0;
     p->num_saved_imgs = 0;
     p->use_linear = false;
-    p->osd_pts = mpi->pts;
+    p->osd_pts = subs_pts(p, mpi, mpi->pts);
     int64_t start = mp_time_ns();
     esplus_steps_begin(p->log, "the subtitles of the next picture");
     pass_draw_sub_layer(p, RENDER_FRAME_DEF & ~(RENDER_FRAME_SUBS | RENDER_FRAME_OSD));
@@ -4486,6 +4504,7 @@ bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
     // Not p->opts: in dumb mode, the usual one here, that has only a few options.
     atomic_store(&esplus_fix, ((struct gl_video_opts *)p->opts_cache->opts)->esplus_fix);
     atomic_store(&esplus_rest, ((struct gl_video_opts *)p->opts_cache->opts)->esplus_rest);
+    esplus_keep_freed(atomic_load(&esplus_fix) & ESPLUS_FIX_KEEP_FREED);
 #endif
     esplus_steps_begin(p->log, "a picture");
     p->yuv_target = true;
@@ -4789,8 +4808,8 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
         pass_record(p, &perf);
 
         if (ok) {
-            if (p->hwdec_mapper->stayed)
-                p->osd_pts = p->hwdec_mapper->stayed_pts;
+            p->osd_pts = subs_pts(p, mpi, p->hwdec_mapper->stayed ?
+                                  p->hwdec_mapper->stayed_pts : mpi->pts);
             struct ra_tex **tex = p->hwdec_mapper->tex;
             for (int n = 0; n < p->plane_count; n++) {
                 vimg->planes[n] = (struct texplane){
@@ -5310,6 +5329,9 @@ void gl_video_set_osd_source(struct gl_video *p, struct osd_state *osd)
 struct gl_video *gl_video_init(struct ra *ra, struct mp_log *log,
                                struct mpv_global *g)
 {
+#if HAVE_TIZEN_ESPLUS
+    atomic_store(&esplus_drawn, false);
+#endif
     struct gl_video *p = talloc_ptrtype(NULL, p);
     *p = (struct gl_video) {
         .zc_check = -1,
