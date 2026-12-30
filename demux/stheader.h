@@ -135,6 +135,8 @@ struct mp_codec_params {
     // Usually corresponds to AVCodec.long_name
     const char *_Atomic decoder_desc;
 
+    atomic_bool esplus_failed;
+
     // Usually a FourCC, exact meaning depends on codec.
     unsigned int codec_tag;
 

@@ -23,7 +23,7 @@ jobs:
         run: |
           brew update
           if brew list ffmpeg &> /dev/null; then brew unlink ffmpeg; fi
-          brew install -q pkgconf python freetype fribidi little-cms2 luajit libass \
+          brew install -q pkgconf python freetype fribidi little-cms2 luajit harfbuzz libunibreak \
             ffmpeg-full meson uchardet xxhash zimg
           brew link ffmpeg-full
 

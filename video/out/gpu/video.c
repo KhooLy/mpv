@@ -4313,6 +4313,11 @@ void gl_video_render_frame(struct gl_video *p, struct vo_frame *frame,
             p->osd_pts = frame->current->pts;
 #if HAVE_TIZEN_ESPLUS
             p->osd_pts = esplus_sub_pts(p, frame);
+#else
+            if (p->hwdec_overlay->driver->overlay_pts && p->osd_pts != MP_NOPTS_VALUE) {
+                p->osd_pts = p->hwdec_overlay->driver->overlay_pts(p->hwdec_overlay,
+                                                                  p->osd_pts);
+            }
 #endif
         }
 

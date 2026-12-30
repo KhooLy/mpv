@@ -829,22 +829,22 @@ static bool pack_libass(struct mp_sub_packer *p, struct sub_bitmaps *res)
     return true;
 }
 
-static bool pack_rgba(struct mp_sub_packer *p, struct sub_bitmaps *res)
+static bool pack_rgba(struct mp_sub_packer *p, struct sub_bitmaps *res, int num_scaled)
 {
     struct mp_rect bb_list[MP_SUB_BB_LIST_MAX];
-    int num_bb = mp_get_sub_bb_list(res, bb_list, MP_SUB_BB_LIST_MAX);
+    int num_bb = mp_get_sub_bb_list(res, bb_list, MP_SUB_BB_LIST_MAX - num_scaled);
 
     struct sub_bitmaps imgs = {
         .change_id = res->change_id,
         .format = SUBBITMAP_BGRA,
         .parts = p->rgba_imgs,
-        .num_parts = num_bb,
+        .num_parts = num_scaled + num_bb,
         .video_color_space = res->video_color_space,
     };
 
-    for (int n = 0; n < imgs.num_parts; n++) {
-        imgs.parts[n].w = bb_list[n].x1 - bb_list[n].x0;
-        imgs.parts[n].h = bb_list[n].y1 - bb_list[n].y0;
+    for (int n = 0; n < num_bb; n++) {
+        imgs.parts[num_scaled + n].w = bb_list[n].x1 - bb_list[n].x0;
+        imgs.parts[num_scaled + n].h = bb_list[n].y1 - bb_list[n].y0;
     }
 
     if (!pack(p, &imgs, IMGFMT_BGRA))
@@ -854,9 +854,18 @@ static bool pack_rgba(struct mp_sub_packer *p, struct sub_bitmaps *res)
     uint8_t *base = imgs.packed->planes[0];
     int stride = imgs.packed->stride[0];
 
+    for (int n = 0; n < num_scaled; n++) {
+        struct sub_bitmap *b = &imgs.parts[n];
+        uint8_t *dst = base + stride * b->src_y + b->src_x * 4;
+        memcpy_pic(dst, b->bitmap, b->w * 4, b->h, stride, b->stride);
+        fill_padding_4(dst, b->w, b->h, stride, padding);
+        b->bitmap = dst;
+        b->stride = stride;
+    }
+
     for (int n = 0; n < num_bb; n++) {
         struct mp_rect bb = bb_list[n];
-        struct sub_bitmap *b = &imgs.parts[n];
+        struct sub_bitmap *b = &imgs.parts[num_scaled + n];
 
         b->x = bb.x0;
         b->y = bb.y0;
@@ -886,6 +895,27 @@ static bool pack_rgba(struct mp_sub_packer *p, struct sub_bitmaps *res)
     *res = imgs;
     return true;
 }
+
+#if HAVE_ASS_PICTURES
+static void add_images(struct mp_sub_packer *p, struct sub_bitmaps *res, ASS_Image *img)
+{
+    for (; img; img = img->next) {
+        if (img->w == 0 || img->h == 0)
+            continue;
+        MP_TARRAY_GROW(p, p->cached_parts, res->num_parts);
+        res->parts = p->cached_parts;
+        struct sub_bitmap *b = &res->parts[res->num_parts];
+        b->bitmap = img->bitmap;
+        b->stride = img->stride;
+        b->libass.color = img->color;
+        b->dw = b->w = img->w;
+        b->dh = b->h = img->h;
+        b->x = img->dst_x;
+        b->y = img->dst_y;
+        res->num_parts++;
+    }
+}
+#endif
 
 // Pack the contents of image_lists[0] to image_lists[num_image_lists-1] into
 // a single image, and make *out point to it. *out is completely overwritten.
@@ -968,7 +998,7 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
 
     bool r = false;
     if (format == SUBBITMAP_BGRA) {
-        r = pack_rgba(p, &res);
+        r = pack_rgba(p, &res, 0);
     } else {
         r = pack_libass(p, &res);
     }
@@ -1099,6 +1129,45 @@ void mp_sub_packer_pack_nv(struct mp_sub_packer *p, const struct nv_part *parts,
     };
 
     if (!pack_libass(p, &res))
+        return;
+
+    *out = res;
+    p->cached_subs = res;
+    p->cached_subs.change_id = 0;
+    p->cached_subs_valid = true;
+}
+#endif
+
+#if HAVE_ASS_PICTURES
+void mp_sub_packer_pack_pictures(struct mp_sub_packer *p, ASS_Picture *pictures,
+                                 ASS_Image *images, bool changed, bool video_color_space,
+                                 struct sub_bitmaps *out)
+{
+    if (p->cached_subs_valid && !changed && p->cached_subs.format == SUBBITMAP_BGRA) {
+        *out = p->cached_subs;
+        return;
+    }
+
+    *out = (struct sub_bitmaps){.change_id = 1};
+    p->cached_subs_valid = false;
+
+    int num = 0;
+    for (ASS_Picture *pic = pictures; pic && num < MP_SUB_BB_LIST_MAX / 2; pic = pic->next) {
+        p->rgba_imgs[num++] = (struct sub_bitmap){
+            .bitmap = (void *)pic->pixels, .stride = pic->stride * 4,
+            .w = pic->w, .h = pic->h,
+            .x = pic->dst_x, .y = pic->dst_y, .dw = pic->dst_w, .dh = pic->dst_h,
+        };
+    }
+
+    struct sub_bitmaps res = {
+        .change_id = 1,
+        .format = SUBBITMAP_LIBASS,
+        .parts = p->cached_parts,
+        .video_color_space = video_color_space,
+    };
+    add_images(p, &res, images);
+    if (!pack_rgba(p, &res, num))
         return;
 
     *out = res;

@@ -27,6 +27,7 @@
 #include <libavformat/version.h>
 #include <libavutil/avstring.h>
 #include <libavutil/error.h>
+#include <libavutil/md5.h>
 #include <libavutil/mem.h>
 #include <libavutil/opt.h>
 
@@ -48,6 +49,7 @@
 #include "options/m_config.h"
 #include "options/m_option.h"
 #include "options/path.h"
+#include "osdep/io.h"
 #include "osdep/threads.h"
 #include "osdep/timer.h"
 
@@ -84,6 +86,7 @@ struct curl_opts {
     double connect_timeout;
     int64_t buffer_size;
     int64_t max_request_size;
+    char *index_cache;
 };
 
 // Older lavf has a bug with nested IO cleanup, so don't enable curl by default.
@@ -117,6 +120,7 @@ const struct m_sub_options curl_conf = {
             M_RANGE(2 * CURL_MAX_WRITE_SIZE, M_MAX_MEM_BYTES)},
         {"max-request-size", OPT_BYTE_SIZE(max_request_size),
             M_RANGE(0, M_MAX_MEM_BYTES)},
+        {"index-cache", OPT_STRING(index_cache), .flags = M_OPT_FILE},
         {0}
     },
     .defaults = &(const struct curl_opts) {
@@ -156,6 +160,30 @@ struct curl_ctx {
     atomic_bool failed;
 };
 
+// The ends of a file hold what a demuxer reads before it can seek: headers and
+// the first packets at the start, the seek index at the end. Both are kept so
+// that going back to them costs no request.
+#define HEAD_KEEP (512 * 1024)
+#define TAIL_KEEP (512 * 1024)
+#define INDEX_MAGIC "mpvidx02"
+
+struct segment {
+    uint8_t *data;
+    int64_t start;
+    size_t len;
+};
+
+struct index_header {
+    char magic[8];
+    int64_t size;
+    int64_t tail_start;
+    uint32_t head_len;
+    uint32_t tail_len;
+    uint32_t mime_len;
+    uint32_t name_len;
+    uint32_t target_len;
+};
+
 // Per-stream state, owned by the curl thread.
 struct priv {
     struct mp_log *log;
@@ -170,6 +198,9 @@ struct priv {
     struct curl_slist *headers;
     char *url;
     const struct curl_scheme *scheme;
+    bool pinned; // range requests go straight to the redirect target
+    bool pin_failed;
+    char *target; // where the original URL redirected to
 
     // Stream parameters
     bool seekable;
@@ -206,6 +237,20 @@ struct priv {
     bool stream_error;   // unrecoverable error
     atomic_bool aborted; // canceled by user (mp_cancel)
     struct mp_icy *icy;  // ICY metadata state, dormant until Icy-MetaInt seen
+    struct segment head_seg, tail_seg;
+    bool tail_pending;
+
+    // Consumer side. The transfer is only moved when a read needs it.
+    int64_t read_pos;
+    int64_t ring_pos; // offset of the next byte in the ring, -1 if none
+    bool use_index;
+    bool from_index; // no request has confirmed the loaded index yet
+    size_t saved_head_len;
+    bool target_stale; // the saved target stopped working and was replaced
+    char *index_path;
+    char *mime;
+
+    CURL *tail_curl;
 };
 
 // Curl thread
@@ -228,6 +273,10 @@ struct cmd {
 
 static void start_request(struct priv *p);
 static void on_done(struct priv *p, CURLcode code);
+static void start_tail(struct priv *p);
+static void on_tail_done(struct priv *p, CURLcode code);
+static void stop_tail(struct priv *p);
+static void note_redirect(struct priv *p);
 
 static void run_cmd(void *arg)
 {
@@ -237,8 +286,10 @@ static void run_cmd(void *arg)
     case CMD_ADD:
         MP_TRACE(c->p, "starting curl request at %" PRIu64 "\n", c->p->request_start);
         start_request(c->p);
+        start_tail(c->p);
         break;
     case CMD_REMOVE:
+        stop_tail(c->p);
         if (c->p->active) {
             MP_TRACE(c->p, "removing curl handle\n");
             curl_multi_remove_handle(ctx->multi, c->p->curl);
@@ -372,6 +423,10 @@ static MP_THREAD_VOID curl_thread(void *arg)
             curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &p);
             mp_assert(p);
             curl_multi_remove_handle(ctx->multi, msg->easy_handle);
+            if (msg->easy_handle == p->tail_curl) {
+                on_tail_done(p, msg->data.result);
+                continue;
+            }
             p->active = false;
             on_done(p, msg->data.result);
         }
@@ -460,6 +515,15 @@ static size_t write_callback(char *ptr, size_t size, size_t nmemb, void *userdat
 
     mp_icy_process(p->icy, ptr, bytes, ring_write, p);
 
+    struct segment *head = &p->head_seg;
+    if (p->use_index && p->seekable && head->len < HEAD_KEEP &&
+        p->request_start + p->request_received == head->len)
+    {
+        size_t keep = MPMIN(bytes, HEAD_KEEP - head->len);
+        memcpy(head->data + head->len, ptr, keep);
+        head->len += keep;
+    }
+
     p->paused = false;
     p->request_received += bytes;
 
@@ -532,6 +596,9 @@ static void finalize_probe(struct priv *p)
                p->content_size, p->seekable, ctype ? ctype : "-");
     }
 
+    if (p->stream_ok)
+        note_redirect(p);
+
     mp_mutex_lock(&p->mtx);
     p->probed = true;
     mp_cond_broadcast(&p->cond);
@@ -557,15 +624,34 @@ static void check_http_reply(struct priv *p, long resp, int64_t range_start,
         return;
     }
     if (!is_http_success(resp)) {
-        MP_ERR(p, "HTTP error %ld\n", resp);
+        if (p->pinned) {
+            MP_VERBOSE(p, "HTTP error %ld from the redirect target\n", resp);
+        } else {
+            MP_ERR(p, "HTTP error %ld\n", resp);
+        }
         p->reply_rejected = true;
         return;
+    }
+    if (p->from_index) {
+        if (range_total != p->content_size) {
+            MP_ERR(p, "The file behind this URL changed\n");
+            p->reply_rejected = true;
+            return;
+        }
+        p->from_index = false;
     }
     int64_t start = resp == 206 ? range_start : 0;
     if (start != p->request_start) {
         MP_ERR(p, "Server sent back unexpected reply with offset %" PRId64
                " (expected %" PRIu64 ")\n", start, p->request_start);
         p->reply_rejected = true;
+        return;
+    }
+    if (p->pin_failed && !p->target_stale) {
+        note_redirect(p);
+        mp_mutex_lock(&p->mtx);
+        p->target_stale = true;
+        mp_mutex_unlock(&p->mtx);
     }
 }
 
@@ -759,6 +845,49 @@ static void request_failed(struct priv *p)
     mp_mutex_unlock(&p->mtx);
 }
 
+// Skip the redirect on later requests. Custom headers stay with the original
+// host, since libcurl only strips credentials from redirects it follows itself.
+static bool may_pin(struct priv *p)
+{
+    return p->scheme->proto == MP_CURL_PROTO_HTTP &&
+           !(p->net_opts->http_header_fields && p->net_opts->http_header_fields[0]);
+}
+
+static void note_redirect(struct priv *p)
+{
+    long redirects = 0;
+    char *target = NULL;
+    curl_easy_getinfo(p->curl, CURLINFO_REDIRECT_COUNT, &redirects);
+    curl_easy_getinfo(p->curl, CURLINFO_EFFECTIVE_URL, &target);
+    if (redirects > 0 && target && may_pin(p))
+        p->target = talloc_strdup(p, target);
+}
+
+static void pin_redirect(struct priv *p)
+{
+    if (p->pinned || p->pin_failed || !p->seekable || !p->target)
+        return;
+    p->pinned = check_setopt(p, "CURLOPT_URL",
+                             curl_easy_setopt(p->curl, CURLOPT_URL, p->target));
+}
+
+static bool unpin_redirect(struct priv *p)
+{
+    if (!p->pinned)
+        return false;
+    MP_VERBOSE(p, "Redirect target stopped working, using the original URL\n");
+    p->pinned = false;
+    p->pin_failed = true;
+    return check_setopt(p, "CURLOPT_URL",
+                        curl_easy_setopt(p->curl, CURLOPT_URL, p->url));
+}
+
+static void drop_index(struct priv *p)
+{
+    unlink(p->index_path);
+    atomic_store(&p->s->broken, true);
+}
+
 static void start_request(struct priv *p)
 {
     if (p->finished) {
@@ -812,6 +941,9 @@ static void start_request(struct priv *p)
         request_failed(p);
         return;
     }
+
+    if (p->probed)
+        pin_redirect(p);
 
     p->request_received = 0;
     p->reply_end = -1;
@@ -876,6 +1008,12 @@ static void on_done(struct priv *p, CURLcode code)
     p->rate_ns = 0;
     p->rate_bytes = 0;
     p->rate_resume = false;
+    bool failed = p->reply_rejected ? !p->finished : code != CURLE_OK;
+    if (failed && !aborted && !received && unpin_redirect(p)) {
+        start_request(p);
+        return;
+    }
+
     if (p->reply_rejected && !aborted) {
         // The reply check cut the transfer short, so the curl result means
         // nothing. This is either the end of a file of unknown size or an
@@ -884,6 +1022,8 @@ static void on_done(struct priv *p, CURLcode code)
         if (p->finished) {
             p->stream_eof = true;
         } else {
+            if (p->from_index)
+                drop_index(p);
             p->stream_error = true;
         }
         mp_cond_broadcast(&p->cond);
@@ -935,10 +1075,196 @@ static void on_done(struct priv *p, CURLcode code)
         log_curl_error(p, "transfer failed", code);
 
 error:
+    if (p->from_index)
+        drop_index(p);
     mp_mutex_lock(&p->mtx);
     p->stream_error = true;
     mp_cond_broadcast(&p->cond);
     mp_mutex_unlock(&p->mtx);
+}
+
+static size_t tail_write(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    struct priv *p = userdata;
+    size_t bytes = size * nmemb;
+    long resp = 0;
+    curl_easy_getinfo(p->tail_curl, CURLINFO_RESPONSE_CODE, &resp);
+    if (resp != 206 || p->tail_seg.len + bytes > TAIL_KEEP)
+        return CURL_WRITEFUNC_ERROR;
+    memcpy(p->tail_seg.data + p->tail_seg.len, ptr, bytes);
+    p->tail_seg.len += bytes;
+    return bytes;
+}
+
+static bool wants_tail(struct priv *p)
+{
+    if (!p->use_index)
+        return false;
+    bstr path = bstr_split(bstr_split(bstr0(p->url), "#", NULL), "?", NULL);
+    static const char *const exts[] = {
+        ".mkv", ".mka", ".webm", ".mp4", ".m4v", ".m4a", ".mov",
+    };
+    for (int i = 0; i < MP_ARRAY_SIZE(exts); i++) {
+        if (bstr_endswith(path, bstr0(exts[i])))
+            return true;
+    }
+    return false;
+}
+
+static void start_tail(struct priv *p)
+{
+    if (!wants_tail(p) ||
+        atomic_load_explicit(&p->ctx->failed, memory_order_relaxed))
+        return;
+    CURL *c = curl_easy_duphandle(p->curl);
+    if (!c)
+        return;
+    char range[32];
+    snprintf(range, sizeof(range), "-%d", TAIL_KEEP);
+    curl_easy_setopt(c, CURLOPT_RANGE, range);
+    curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "identity");
+    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, NULL);
+    curl_easy_setopt(c, CURLOPT_HEADERDATA, NULL);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, tail_write);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, p);
+    p->tail_curl = c;
+    if (curl_multi_add_handle(p->ctx->multi, c) != CURLM_OK) {
+        curl_easy_cleanup(c);
+        p->tail_curl = NULL;
+        return;
+    }
+    mp_mutex_lock(&p->mtx);
+    p->tail_pending = true;
+    mp_mutex_unlock(&p->mtx);
+}
+
+static void on_tail_done(struct priv *p, CURLcode code)
+{
+    int64_t start, end, total;
+    parse_content_range(p->tail_curl, &start, &end, &total);
+    bool whole = code == CURLE_OK && start >= 0 && total == end + 1 &&
+                 (int64_t)p->tail_seg.len == total - start;
+    MP_DBG(p, "file end %s\n", whole ? "kept" : "not available");
+    curl_easy_cleanup(p->tail_curl);
+    p->tail_curl = NULL;
+    mp_mutex_lock(&p->mtx);
+    p->tail_seg.start = start;
+    if (!whole || (p->content_size >= 0 && total != p->content_size))
+        p->tail_seg.len = 0;
+    p->tail_pending = false;
+    mp_cond_broadcast(&p->cond);
+    mp_mutex_unlock(&p->mtx);
+}
+
+static void stop_tail(struct priv *p)
+{
+    if (!p->tail_curl)
+        return;
+    curl_multi_remove_handle(p->ctx->multi, p->tail_curl);
+    curl_easy_cleanup(p->tail_curl);
+    p->tail_curl = NULL;
+    mp_mutex_lock(&p->mtx);
+    p->tail_seg.len = 0;
+    p->tail_pending = false;
+    mp_cond_broadcast(&p->cond);
+    mp_mutex_unlock(&p->mtx);
+}
+
+static char *index_path(struct priv *p)
+{
+    uint8_t md5[16];
+    av_md5_sum(md5, (const uint8_t *)p->url, strlen(p->url));
+    char name[2 * sizeof(md5) + 5];
+    for (int i = 0; i < sizeof(md5); i++)
+        snprintf(name + 2 * i, 3, "%02x", md5[i]);
+    strcat(name, ".idx");
+    char *dir = mp_get_user_path(p, p->global, p->opts->index_cache);
+    return mp_path_join(p, dir, name);
+}
+
+static bool load_index(struct priv *p)
+{
+    FILE *f = fopen(p->index_path, "rb");
+    if (!f)
+        return false;
+    struct index_header h;
+    bool ok = fread(&h, sizeof(h), 1, f) == 1 &&
+              !memcmp(h.magic, INDEX_MAGIC, sizeof(h.magic)) &&
+              h.head_len > 0 && h.head_len <= HEAD_KEEP &&
+              h.tail_len <= TAIL_KEEP && h.mime_len < 256 && h.name_len < 4096 &&
+              h.target_len < 16384 &&
+              h.tail_start >= 0 && h.tail_start + h.tail_len == h.size;
+    char *mime = NULL, *name = NULL, *target = NULL;
+    if (ok) {
+        mime = talloc_zero_size(p, h.mime_len + 1);
+        name = talloc_zero_size(p, h.name_len + 1);
+        target = talloc_zero_size(p, h.target_len + 1);
+        ok = fread(mime, 1, h.mime_len, f) == h.mime_len &&
+             fread(name, 1, h.name_len, f) == h.name_len &&
+             fread(target, 1, h.target_len, f) == h.target_len &&
+             fread(p->head_seg.data, 1, h.head_len, f) == h.head_len &&
+             fread(p->tail_seg.data, 1, h.tail_len, f) == h.tail_len;
+    }
+    fclose(f);
+    if (!ok)
+        return false;
+    p->head_seg.len = p->saved_head_len = h.head_len;
+    p->tail_seg.len = h.tail_len;
+    p->tail_seg.start = h.tail_start;
+    p->content_size = h.size;
+    p->mime = mime;
+    p->server_filename = name[0] ? name : NULL;
+    p->target = target[0] && may_pin(p) ? target : NULL;
+    return true;
+}
+
+static void save_index(struct priv *p)
+{
+    if (!p->use_index)
+        return;
+    mp_mutex_lock(&p->mtx);
+    struct index_header h = {
+        .size = p->content_size,
+        .tail_start = p->tail_seg.start,
+        .head_len = p->head_seg.len,
+        .tail_len = p->tail_seg.len,
+    };
+    bool worth = p->seekable && !p->stream_error && !p->tail_pending &&
+                 (h.head_len > p->saved_head_len || p->target_stale) && h.tail_len &&
+                 h.tail_start + h.tail_len == h.size;
+    mp_mutex_unlock(&p->mtx);
+    if (!worth)
+        return;
+
+    void *tmp = talloc_new(NULL);
+    memcpy(h.magic, INDEX_MAGIC, sizeof(h.magic));
+    const char *mime = p->mime ? p->mime : "";
+    const char *name = p->server_filename ? p->server_filename : "";
+    h.mime_len = strlen(mime);
+    h.name_len = strlen(name);
+    const char *target = p->target ? p->target : "";
+    h.target_len = strlen(target);
+
+    mp_mkdirp(mp_get_user_path(tmp, p->global, p->opts->index_cache));
+    char *part = talloc_asprintf(tmp, "%s.part", p->index_path);
+    FILE *f = fopen(part, "wb");
+    if (f) {
+        // Bytes below the recorded lengths are never written again.
+        bool ok = fwrite(&h, sizeof(h), 1, f) == 1 &&
+                  fwrite(mime, 1, h.mime_len, f) == h.mime_len &&
+                  fwrite(name, 1, h.name_len, f) == h.name_len &&
+                  fwrite(target, 1, h.target_len, f) == h.target_len &&
+                  fwrite(p->head_seg.data, 1, h.head_len, f) == h.head_len &&
+                  fwrite(p->tail_seg.data, 1, h.tail_len, f) == h.tail_len;
+        ok = fclose(f) == 0 && ok;
+        if (ok) {
+            unlink(p->index_path);
+            if (rename(part, p->index_path) == 0)
+                p->saved_head_len = h.head_len;
+        }
+        unlink(part);
+    }
+    talloc_free(tmp);
 }
 
 static void on_cancel(void *ctx)
@@ -1074,6 +1400,36 @@ static bool setup_curl(struct priv *p)
 
 // stream_curl implementation
 
+static struct segment *covering(struct priv *p, int64_t pos)
+{
+    if (pos < p->head_seg.len)
+        return &p->head_seg;
+    struct segment *tail = &p->tail_seg;
+    if (!p->tail_pending && tail->len && pos >= tail->start &&
+        pos < tail->start + (int64_t)tail->len)
+        return tail;
+    return NULL;
+}
+
+// Caller holds p->mtx and len <= p->count.
+static void ring_read(struct priv *p, void *dst, size_t len)
+{
+    if (dst) {
+        size_t head_chunk = MPMIN(p->buffer_size - p->head, len);
+        memcpy(dst, p->buffer + p->head, head_chunk);
+        memcpy((char *)dst + head_chunk, p->buffer, len - head_chunk);
+    }
+    p->head = (p->head + len) % p->buffer_size;
+    p->count -= len;
+    p->ring_pos += len;
+}
+
+static bool wants_unpause(struct priv *p)
+{
+    return p->paused && !p->stream_eof && !p->stream_error &&
+           p->buffer_size - p->count >= p->buffer_size / 2;
+}
+
 static int curl_fill_buffer(struct stream *s, void *buffer, int max_len)
 {
     struct priv *p = s->priv;
@@ -1081,6 +1437,43 @@ static int curl_fill_buffer(struct stream *s, void *buffer, int max_len)
         return 0;
 
     mp_mutex_lock(&p->mtx);
+
+    while (p->tail_pending && p->content_size > 0 &&
+           p->read_pos >= p->content_size - TAIL_KEEP &&
+           p->read_pos >= p->head_seg.len &&
+           !atomic_load_explicit(&p->aborted, memory_order_relaxed))
+    {
+        mp_cond_wait(&p->cond, &p->mtx);
+    }
+
+    struct segment *seg = covering(p, p->read_pos);
+    if (seg) {
+        size_t offset = p->read_pos - seg->start;
+        size_t copy = MPMIN((size_t)max_len, seg->len - offset);
+        memcpy(buffer, seg->data + offset, copy);
+        p->read_pos += copy;
+        mp_mutex_unlock(&p->mtx);
+        return copy;
+    }
+
+    // Bytes already in the ring are skipped over instead of requested again.
+    if (p->ring_pos >= 0 && p->read_pos > p->ring_pos &&
+        p->read_pos <= p->ring_pos + (int64_t)p->count)
+    {
+        ring_read(p, NULL, p->read_pos - p->ring_pos);
+    }
+
+    if (p->read_pos != p->ring_pos) {
+        mp_mutex_unlock(&p->mtx);
+        save_index(p);
+        cmd_sync(p, CMD_SEEK, p->read_pos, true);
+        p->ring_pos = p->read_pos;
+        mp_mutex_lock(&p->mtx);
+    } else if (wants_unpause(p)) {
+        mp_mutex_unlock(&p->mtx);
+        cmd_async(p, CMD_UNPAUSE);
+        mp_mutex_lock(&p->mtx);
+    }
 
     while (p->count == 0 && !p->stream_eof && !p->stream_error &&
            !atomic_load_explicit(&p->aborted, memory_order_relaxed))
@@ -1090,15 +1483,11 @@ static int curl_fill_buffer(struct stream *s, void *buffer, int max_len)
 
     size_t copy = MPMIN((size_t)max_len, p->count);
     if (copy > 0) {
-        size_t head_chunk = MPMIN(p->buffer_size - p->head, copy);
-        memcpy(buffer, p->buffer + p->head, head_chunk);
-        memcpy((char *)buffer + head_chunk, p->buffer, copy - head_chunk);
-        p->head = (p->head + copy) % p->buffer_size;
-        p->count -= copy;
+        ring_read(p, buffer, copy);
+        p->read_pos = p->ring_pos;
     }
 
-    bool unpause = p->paused && !p->stream_eof && !p->stream_error &&
-                   p->buffer_size - p->count >= p->buffer_size / 2;
+    bool unpause = wants_unpause(p);
 
     mp_mutex_unlock(&p->mtx);
 
@@ -1113,7 +1502,7 @@ static int curl_seek(struct stream *s, int64_t pos)
     struct priv *p = s->priv;
     if (pos < 0)
         return 0;
-    cmd_sync(p, CMD_SEEK, pos, true);
+    p->read_pos = pos;
     return 1;
 }
 
@@ -1167,6 +1556,7 @@ static void curl_close(struct stream *s)
         mp_cancel_set_cb(s->cancel, NULL, NULL);
     if (p->curl) {
         cmd_sync(p, CMD_REMOVE, 0, false);
+        save_index(p);
         curl_easy_cleanup(p->curl);
         p->curl = NULL;
     }
@@ -1231,7 +1621,25 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
     if (s->cancel)
         mp_cancel_set_cb(s->cancel, on_cancel, p);
 
-    cmd_sync(p, CMD_ADD, 0, false);
+    p->read_pos = p->ring_pos = p->start_offset;
+    p->use_index = p->opts->index_cache && p->opts->index_cache[0] &&
+                   p->scheme->proto == MP_CURL_PROTO_HTTP &&
+                   !p->start_offset && !p->request_end;
+    if (p->use_index) {
+        p->head_seg.data = talloc_size(p, HEAD_KEEP);
+        p->tail_seg.data = talloc_size(p, TAIL_KEEP);
+        p->index_path = index_path(p);
+        if (load_index(p)) {
+            MP_VERBOSE(p, "Opening from the saved index\n");
+            p->from_index = p->probed = p->stream_ok = p->seekable = true;
+            p->ring_pos = -1;
+        }
+    }
+
+    if (p->from_index)
+        pin_redirect(p);
+    else
+        cmd_sync(p, CMD_ADD, 0, false);
 
     mp_mutex_lock(&p->mtx);
     while (!p->probed && !atomic_load_explicit(&p->aborted, memory_order_relaxed))
@@ -1247,13 +1655,15 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
     char *content_type = NULL;
     curl_easy_getinfo(p->curl, CURLINFO_CONTENT_TYPE, &content_type);
     bstr mime = bstr_strip(bstr_split(bstr0(content_type), ";", NULL));
-    if (mime.len)
-        s->mime_type = bstrto0(s, mime);
+    if (mime.len && !p->from_index)
+        p->mime = bstrto0(p, mime);
+    if (p->mime && p->mime[0])
+        s->mime_type = talloc_strdup(s, p->mime);
     s->server_filename = talloc_strdup(s, p->server_filename);
 
     const char *effective_url = NULL;
     curl_easy_getinfo(p->curl, CURLINFO_EFFECTIVE_URL, &effective_url);
-    s->effective_url = talloc_strdup(s, effective_url);
+    s->effective_url = talloc_strdup(s, effective_url ? effective_url : p->url);
 
     s->seekable = p->seekable;
     s->is_network = true;

@@ -95,7 +95,7 @@ swresample_files = [
 ]
 swresample_objects = libmpv.extract_objects(swresample_files)
 swresample = executable('swresample', 'swresample.c', include_directories: incdir,
-                        dependencies: [libavcodec, libavutil, libswresample, libplacebo],
+                        dependencies: [libavcodec, libavutil, libswresample, libplacebo, zlib],
                         objects: swresample_objects, link_with: [img_utils, test_utils])
 test('swresample', swresample)
 

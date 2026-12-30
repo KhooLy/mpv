@@ -11,203 +11,50 @@ env:
 
 jobs:
   linux:
-    # mpv master needs FFmpeg >=60.31; ubuntu-22.04 only has 58.x.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cache apt packages
-        uses: actions/cache@v4
-        with:
-          path: ~/.apt-cache
-          key: apt-noble-v1-${{ hashFiles('.github/workflows/build-libmpv.yml') }}
-          restore-keys: apt-noble-v1-
-
-      - name: Cache pip downloads
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/pip
-          key: pip-meson-${{ runner.os }}
-
       - name: Install build dependencies
         run: |
           sudo sed -i 's|mirror://mirrors.ubuntu.com/mirrors.txt|http://archive.ubuntu.com/ubuntu/|; s|mirror+file:/etc/apt/apt-mirrors.txt|http://archive.ubuntu.com/ubuntu/|' /etc/apt/sources.list.d/ubuntu.sources
-          mkdir -p ~/.apt-cache
           sudo apt-get update
-          sudo apt-get -o Dir::Cache::Archives="$HOME/.apt-cache" install --no-install-recommends -y \
-            ninja-build pkg-config python3-pip patchelf \
-            libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev \
-            libswscale-dev libswresample-dev \
-            libluajit-5.1-dev \
-            libass-dev libegl1-mesa-dev libgl1-mesa-dev libgles2-mesa-dev \
-            libdrm-dev libgbm-dev libpulse-dev libasound2-dev \
-            libpipewire-0.3-dev libwayland-dev wayland-protocols \
-            libxkbcommon-dev libx11-dev libxext-dev libxrandr-dev libxcb1-dev \
-            libvulkan-dev glslang-tools libshaderc-dev
-          sudo chown -R "$(id -u):$(id -g)" ~/.apt-cache
-          # --preserve-env=HOME so pip's cache hits the runner's home, not root's.
-          sudo --preserve-env=HOME pip install meson
+          sudo apt-get install --no-install-recommends -y \
+            cmake nasm ninja-build pkg-config python3-pip python3-jinja2 patchelf \
+            libfreetype-dev libharfbuzz-dev libfribidi-dev libfontconfig-dev libunibreak-dev \
+            zlib1g-dev libegl1-mesa-dev libgl1-mesa-dev libgles2-mesa-dev libgbm-dev \
+            libdrm-dev libva-dev libasound2-dev libpulse-dev libpipewire-0.3-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcb1-dev glslang-tools libshaderc-dev
+          sudo pip install --break-system-packages meson
 
-      - name: Install Vulkan headers and loader
-        run: |
-          for repo in Vulkan-Headers Vulkan-Loader; do
-            git clone --depth 1 --branch "$VULKAN_SDK_TAG" "https://github.com/KhronosGroup/$repo.git" "/tmp/$repo"
-            cmake -S "/tmp/$repo" -B "/tmp/$repo/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib
-            sudo cmake --build "/tmp/$repo/build" --target install
-          done
-          sudo ldconfig
-          pkg-config --exact-version="${VULKAN_SDK_TAG#vulkan-sdk-}" vulkan || pkg-config --modversion vulkan
-
-      - name: Build libplacebo
-        run: |
-          git clone --filter=blob:none https://github.com/haasn/libplacebo.git /tmp/libplacebo
-          cd /tmp/libplacebo
-          git checkout "$LIBPLACEBO_REV"
-          git submodule update --init --depth 1
-          git apply "$GITHUB_WORKSPACE/third_party/libplacebo-sampler-rect.patch"
-          meson setup build -Dtests=true -Dvulkan=enabled -Ddemos=false --prefix=/tmp/libplacebo-install
-          ninja -C build
-          meson test -C build --print-errorlogs
-          ninja -C build install
-
-      - name: Install libplacebo
-        run: |
-          sudo cp -a /tmp/libplacebo-install/. /usr/
-          sudo ldconfig
-
-      - name: Install nv-codec-headers
-        run: |
-          git clone --depth 1 --branch n12.2.72.0 https://github.com/FFmpeg/nv-codec-headers.git /tmp/nv-codec-headers
-          sudo make -C /tmp/nv-codec-headers install
-
-      - name: Setup ccache
-        uses: hendrikmuhs/ccache-action@v1.2
+      - uses: actions/cache@v4
         with:
-          key: mpv-linux
-          create-symlink: true
+          path: linux-build
+          key: linux-${{ hashFiles('ci/linux/build.sh') }}
 
-      - name: Build mpv
+      - name: Build libmpv
         run: |
-          meson setup build -Dlibmpv=true -Dgpl=false -Dvulkan=enabled -Dcuda-hwaccel=enabled -Dcuda-interop=enabled
-          ninja -C build
-          grep -q "List of enabled features:.*vulkan" build/meson-logs/meson-log.txt
+          rm -rf linux-build/mpv
+          ci/linux/build.sh
 
-      - name: Download linuxdeploy
+      - name: Bundle dependencies
         run: |
           curl -fL -o linuxdeploy.AppImage \
             https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
           chmod +x linuxdeploy.AppImage
-
-      - name: Package
-        run: |
-          LIBMPV="$(basename "$(ls build/libmpv.so.2.*.* | head -n 1)")"
-          mkdir -p AppDir/usr/lib
-          cp -L "build/$LIBMPV" AppDir/usr/lib/
-
+          mkdir -p AppDir/usr/lib out
+          cp linux-build/out/libmpv.so.2 AppDir/usr/lib/
           ./linuxdeploy.AppImage --appimage-extract-and-run \
             --appdir=AppDir \
-            --library="AppDir/usr/lib/$LIBMPV"
-
-          mkdir -p out
+            --library=AppDir/usr/lib/libmpv.so.2
           cp -aL AppDir/usr/lib/. out/
-          ln -sf "$LIBMPV" out/libmpv.so.2
-          ln -sf libmpv.so.2 out/libmpv.so
-
           for f in out/*.so*; do
-            [ -L "$f" ] && continue
             patchelf --set-rpath '$ORIGIN' "$f"
           done
 
       - uses: actions/upload-artifact@v4
         with:
           name: libmpv-linux-x86_64
-          path: out/
-
-  macos:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15-intel
-            architecture: x86_64
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install build dependencies
-        run: |
-          brew install meson ninja pkg-config ffmpeg libass xxhash dav1d dylibbundler ccache molten-vk vulkan-loader vulkan-headers
-
-      - name: Build patched libplacebo
-        run: |
-          export XXHASH_PREFIX="$(brew --prefix xxhash)"
-          export DAV1D_PREFIX="$(brew --prefix dav1d)"
-          export CPPFLAGS="-I${XXHASH_PREFIX}/include -I${DAV1D_PREFIX}/include ${CPPFLAGS:-}"
-          export LDFLAGS="-L${XXHASH_PREFIX}/lib -L${DAV1D_PREFIX}/lib ${LDFLAGS:-}"
-          echo "Using xxhash from ${XXHASH_PREFIX}"
-          echo "Using dav1d from ${DAV1D_PREFIX}"
-          git clone --filter=blob:none https://github.com/haasn/libplacebo.git /tmp/libplacebo
-          cd /tmp/libplacebo
-          git checkout "$LIBPLACEBO_REV"
-          git submodule update --init --depth 1
-          git apply "$GITHUB_WORKSPACE/third_party/libplacebo-sampler-rect.patch"
-          meson setup build -Dtests=true -Ddemos=false -Dopengl=enabled -Dvulkan=enabled -Dprefix=/tmp/libplacebo-install
-          meson compile -C build
-          meson install -C build
-          export PKG_CONFIG_PATH="/tmp/libplacebo-install/lib/pkgconfig:$(brew --prefix)/lib/pkgconfig"
-          test "$(pkg-config --variable=prefix libplacebo)" = /tmp/libplacebo-install
-          tests="$(meson test -C build --list | grep -Ev '^libplacebo:(vulkan|compositor)\.c$')"
-          meson test -C build --print-errorlogs $tests
-          echo "PKG_CONFIG_PATH=/tmp/libplacebo-install/lib/pkgconfig:$(brew --prefix)/lib/pkgconfig" >> "$GITHUB_ENV"
-          echo "LDFLAGS=-L/tmp/libplacebo-install/lib" >> "$GITHUB_ENV"
-          echo "CPPFLAGS=-I/tmp/libplacebo-install/include" >> "$GITHUB_ENV"
-
-      - name: Setup ccache
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: mpv-macos
-          create-symlink: true
-
-      - name: Build mpv
-        run: |
-          export PKG_CONFIG_PATH="/tmp/libplacebo-install/lib/pkgconfig:$(brew --prefix)/lib/pkgconfig"
-          test "$(pkg-config --variable=prefix libplacebo)" = /tmp/libplacebo-install
-          meson setup build -Dlibmpv=true -Dgpl=false -Dvideotoolbox-gl=enabled
-          meson introspect --dependencies build
-          test "$(pkg-config --variable=prefix libplacebo)" = /tmp/libplacebo-install
-          ninja -C build
-          otool -L build/libmpv.2.dylib
-          otool -L /tmp/libplacebo-install/lib/libplacebo*.dylib
-          otool -L build/libmpv.2.dylib | grep -F libplacebo
-
-      - name: Package
-        run: |
-          mkdir -p out
-          cp -L build/libmpv.2.dylib out/libmpv.dylib
-          dylibbundler --bundle-deps --fix-file out/libmpv.dylib \
-            --dest-dir out/ --install-path @loader_path/ --overwrite-files
-          cp -L "$(brew --prefix molten-vk)/lib/libMoltenVK.dylib" out/
-          ls out/libplacebo*.dylib
-
-      - name: Verify portable libraries
-        run: |
-          test -f out/libmpv.dylib
-          test -f out/libMoltenVK.dylib
-          for dylib in out/*.dylib; do
-            file "$dylib"
-            otool -L "$dylib"
-            architectures="$(lipo -archs "$dylib")"
-            echo "$dylib: $architectures"
-            echo "$architectures" | grep -qw "${{ matrix.architecture }}"
-            if otool -arch "${{ matrix.architecture }}" -L "$dylib" | tail -n +3 | grep -Eq '(/opt/homebrew/|/usr/local/|/tmp/libplacebo-install/)'; then
-              echo "non-portable dependency found in $dylib" >&2
-              exit 1
-            fi
-          done
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: libmpv-macos-${{ matrix.architecture }}
           path: out/
 
   windows:
@@ -236,7 +83,10 @@ jobs:
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-ffmpeg
-            mingw-w64-ucrt-x86_64-libass
+            mingw-w64-ucrt-x86_64-freetype
+            mingw-w64-ucrt-x86_64-harfbuzz
+            mingw-w64-ucrt-x86_64-fribidi
+            mingw-w64-ucrt-x86_64-zlib
             mingw-w64-ucrt-x86_64-libplacebo
             mingw-w64-ucrt-x86_64-luajit
             mingw-w64-ucrt-x86_64-angleproject
@@ -285,30 +135,37 @@ jobs:
           name: libmpv-windows-x86_64
           path: out/
 
-  apple-xcframework:
-    runs-on: macos-15-intel
+  apple:
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
         run: brew install -q meson nasm pkgconf
 
-      - uses: actions/cache@v4
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
         with:
-          path: ios-build
-          key: deps-apple-${{ hashFiles('ci/apple-native/build-ios.sh') }}
+          key: mpv-macos
+          create-symlink: true
+          max-size: 2G
 
-      - name: Build libmpv for every Apple SDK
+      - name: Route clang through ccache
         run: |
-          for sdk in iphoneos iphonesimulator appletvos appletvsimulator; do
-            rm -rf "ios-build/$sdk/mpv"
+          for compiler in clang clang++; do
+            ln -sf "$(command -v ccache)" "/usr/local/bin/$compiler"
+          done
+
+      - name: Build libmpv for iOS and tvOS
+        run: |
+          for sdk in iphoneos appletvos; do
             ci/apple-native/build-ios.sh "$sdk"
           done
 
       - name: Create xcframework
         run: |
           args=""
-          for sdk in iphoneos iphonesimulator appletvos appletvsimulator; do
+          for sdk in iphoneos appletvos; do
             args="$args -library ios-build/$sdk/out/libmpv.a -headers ios-build/$sdk/out/include"
           done
           mkdir -p out-xcframework
@@ -319,14 +176,9 @@ jobs:
           name: libmpv-apple.xcframework
           path: out-xcframework/
 
-  macos-arm64:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-
       - name: Install macOS desktop dependencies
         run: |
-          brew install meson ninja pkg-config ffmpeg libass xxhash dav1d dylibbundler ccache molten-vk vulkan-loader vulkan-headers
+          brew install meson ninja pkg-config ffmpeg freetype harfbuzz fribidi libunibreak xxhash dav1d dylibbundler ccache molten-vk vulkan-loader vulkan-headers
 
       - name: Build patched libplacebo
         run: |
@@ -340,7 +192,6 @@ jobs:
           cd /tmp/libplacebo
           git checkout "$LIBPLACEBO_REV"
           git submodule update --init --depth 1
-          git apply "$GITHUB_WORKSPACE/third_party/libplacebo-sampler-rect.patch"
           meson setup build -Dtests=true -Ddemos=false -Dopengl=enabled -Dvulkan=enabled -Dprefix=/tmp/libplacebo-install
           meson compile -C build
           meson install -C build
@@ -351,12 +202,6 @@ jobs:
           echo "PKG_CONFIG_PATH=/tmp/libplacebo-install/lib/pkgconfig:$(brew --prefix)/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "LDFLAGS=-L/tmp/libplacebo-install/lib" >> "$GITHUB_ENV"
           echo "CPPFLAGS=-I/tmp/libplacebo-install/include" >> "$GITHUB_ENV"
-
-      - name: Setup ccache
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: mpv-macos
-          create-symlink: true
 
       - name: Build mpv
         run: |
@@ -399,6 +244,109 @@ jobs:
         with:
           name: libmpv-macos-arm64
           path: out/
+
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: mpv-x86_64
+          create-args: >-
+            --platform osx-64
+            pkg-config ffmpeg freetype harfbuzz fribidi zlib xxhash dav1d lcms2
+            moltenvk libvulkan-loader libvulkan-headers shaderc
+
+      - name: Describe the Intel cross build
+        shell: bash -el {0}
+        run: |
+          placebo=/tmp/libplacebo-x86_64-install
+          flags="'-I$placebo/include', '-I$CONDA_PREFIX/include'"
+          link="'-L$placebo/lib', '-L$CONDA_PREFIX/lib', '-Wl,-rpath,$CONDA_PREFIX/lib'"
+          cat > "$RUNNER_TEMP/x86_64.txt" <<CROSS
+          [binaries]
+          c = ['clang', '-arch', 'x86_64']
+          cpp = ['clang++', '-arch', 'x86_64']
+          objc = ['clang', '-arch', 'x86_64']
+          ar = 'ar'
+          strip = 'strip'
+          nasm = 'nasm'
+          pkg-config = '$CONDA_PREFIX/bin/pkg-config'
+
+          [built-in options]
+          c_args = [$flags]
+          c_link_args = [$link]
+          cpp_args = [$flags]
+          cpp_link_args = [$link]
+          objc_args = [$flags]
+          objc_link_args = [$link]
+
+          [properties]
+          needs_exe_wrapper = false
+          pkg_config_libdir = ['$placebo/lib/pkgconfig', '$CONDA_PREFIX/lib/pkgconfig', '$CONDA_PREFIX/share/pkgconfig']
+
+          [host_machine]
+          system = 'darwin'
+          subsystem = 'macos'
+          kernel = 'xnu'
+          cpu_family = 'x86_64'
+          cpu = 'x86_64'
+          endian = 'little'
+          CROSS
+
+      - name: Build patched libplacebo for Intel
+        shell: bash -el {0}
+        run: |
+          unset CPPFLAGS LDFLAGS PKG_CONFIG_PATH
+          git clone --filter=blob:none https://github.com/haasn/libplacebo.git /tmp/libplacebo-x86_64
+          cd /tmp/libplacebo-x86_64
+          git checkout "$LIBPLACEBO_REV"
+          git submodule update --init --depth 1
+          meson setup build --cross-file "$RUNNER_TEMP/x86_64.txt" -Dtests=true -Ddemos=false -Dopengl=enabled -Dvulkan=enabled -Dprefix=/tmp/libplacebo-x86_64-install
+          meson compile -C build
+          meson install -C build
+          tests="$(meson test -C build --list | grep -Ev '^libplacebo:(vulkan|compositor)\.c$')"
+          meson test -C build --print-errorlogs $tests
+
+      - name: Build mpv for Intel
+        shell: bash -el {0}
+        run: |
+          unset CPPFLAGS LDFLAGS PKG_CONFIG_PATH
+          meson setup build-x86_64 --cross-file "$RUNNER_TEMP/x86_64.txt" -Dlibmpv=true -Dgpl=false -Dvideotoolbox-gl=enabled \
+            -Dswift-flags="-target x86_64-apple-macos15.0"
+          meson introspect --dependencies build-x86_64
+          ninja -C build-x86_64
+          otool -L build-x86_64/libmpv.2.dylib
+          otool -L /tmp/libplacebo-x86_64-install/lib/libplacebo*.dylib
+          otool -L build-x86_64/libmpv.2.dylib | grep -F libplacebo
+
+      - name: Package Intel
+        shell: bash -el {0}
+        run: |
+          mkdir -p out-x86_64
+          cp -L build-x86_64/libmpv.2.dylib out-x86_64/libmpv.dylib
+          dylibbundler --bundle-deps --fix-file out-x86_64/libmpv.dylib \
+            --dest-dir out-x86_64/ --install-path @loader_path/ --overwrite-files \
+            --search-path "$CONDA_PREFIX/lib" --search-path /tmp/libplacebo-x86_64-install/lib
+          cp -L "$CONDA_PREFIX/lib/libMoltenVK.dylib" out-x86_64/
+          ls out-x86_64/libplacebo*.dylib
+
+      - name: Verify portable Intel libraries
+        run: |
+          test -f out-x86_64/libmpv.dylib
+          test -f out-x86_64/libMoltenVK.dylib
+          for dylib in out-x86_64/*.dylib; do
+            file "$dylib"
+            otool -L "$dylib"
+            architectures="$(lipo -archs "$dylib")"
+            echo "$dylib: $architectures"
+            echo "$architectures" | grep -qw "x86_64"
+            if otool -arch "x86_64" -L "$dylib" | tail -n +3 | grep -Eq '(/opt/homebrew/|/usr/local/|/tmp/libplacebo-x86_64-install/|/micromamba/)'; then
+              echo "non-portable dependency found in $dylib" >&2
+              exit 1
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libmpv-macos-x86_64
+          path: out-x86_64/
 
 
   android:
@@ -521,7 +469,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, macos, windows, apple-xcframework, macos-arm64, android-bundle, tv]
+    needs: [linux, windows, apple, android-bundle, tv]
     runs-on: ubuntu-latest
     permissions:
       contents: write

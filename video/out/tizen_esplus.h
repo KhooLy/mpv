@@ -11,6 +11,13 @@ enum esplus_stream {
     ESPLUS_VIDEO = 1,
 };
 
+enum esplus_audio_codec {
+    ESPLUS_PCM_S16,
+    ESPLUS_PCM_S32,
+    ESPLUS_AC3,
+    ESPLUS_EAC3,
+};
+
 enum esplus_submit {
     ESPLUS_OK,
     ESPLUS_AGAIN,
@@ -23,6 +30,10 @@ struct esplus_video_info {
     int fps_num, fps_den;
     const uint8_t *codec_data;
     int codec_data_len;
+    float prim[8];
+    float min_luma, max_luma;
+    int max_cll, max_fall;
+    bool full_range;
 };
 
 struct esplus_sink {
@@ -43,8 +54,11 @@ void esplus_set_roi(struct esplus *e, int x, int y, int w, int h);
 void esplus_expect(enum esplus_stream type, bool expected);
 
 bool esplus_video_open(struct esplus *e, const struct esplus_video_info *info);
-// bits: 16 (PCM S16LE) or 32 (PCM S32LE: 24-bit lossless audio, unpacked).
-bool esplus_audio_open(struct esplus *e, int rate, int channels, int bits);
+// PCM: 16 bits (S16LE) or 32 (S32LE: 24-bit lossless audio, unpacked).
+bool esplus_audio_open(struct esplus *e, enum esplus_audio_codec codec,
+                       int rate, int channels);
+// The last prepare failed because of the sound.
+bool esplus_audio_refused(void);
 // Multichannel PCM ladder (MPV_ESPLUS_AUDIO=surround): the most channels and
 // bits the TV has not refused yet in this process. A prepare that fails with
 // more than stereo S16 steps it down and logs "the TV refused this audio"
@@ -57,12 +71,15 @@ void esplus_set_wakeup(struct esplus *e, enum esplus_stream type,
 
 enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
                                  const void *data, int len, double pts,
-                                 double duration);
+                                 double duration, const void *hdr10p,
+                                 int hdr10p_len);
+bool esplus_audio_starved(struct esplus *e);
 void esplus_submit_eos(struct esplus *e, enum esplus_stream type);
 
 void esplus_flush(struct esplus *e, enum esplus_stream type);
 void esplus_seek(double target, bool retry);
-bool esplus_check_playback(double *timeout, double *retry_target);
+bool esplus_check_playback(double *timeout, double *retry_target,
+                           bool *started_video);
 void esplus_play(struct esplus *e, bool play);
 void esplus_pause(struct esplus *e, bool paused);
 void esplus_poll(struct esplus *e);
@@ -126,3 +143,4 @@ double esplus_time_nowait(struct esplus *e);
 // The TV's own model of how much later its video plane reaches the screen
 // than the graphics plane, in ms (read-only display-driver queries), or -1.
 int esplus_display_delay_ms(struct esplus *e);
+double esplus_rolling_time(struct esplus *e);

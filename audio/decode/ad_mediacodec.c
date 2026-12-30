@@ -15,6 +15,7 @@
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
 #include <libavcodec/avcodec.h>
+#include <libavutil/intreadwrite.h>
 
 #include "audio/aframe.h"
 #include "audio/chmap.h"
@@ -68,6 +69,7 @@ struct priv {
     int samplerate;
     struct mp_chmap channels;
     int format;
+    bool vorbis;
     struct demux_packet *pending;
     bool pending_eof;
     bool sent_eof;
@@ -292,6 +294,11 @@ static bool queue_input(struct mp_filter *da, int32_t index)
 {
     struct priv *p = da->priv;
 
+    size_t capacity = 0;
+    uint8_t *buffer = p->api.get_input_buffer(p->decoder, index, &capacity);
+    if (!buffer)
+        return true;
+
     if (p->pending_eof) {
         if (p->api.queue_input_buffer(p->decoder, index, 0, 0, 0,
                 AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != AMEDIA_OK)
@@ -302,15 +309,17 @@ static bool queue_input(struct mp_filter *da, int32_t index)
     }
 
     struct demux_packet *packet = p->pending;
-    size_t capacity = 0;
-    uint8_t *buffer = p->api.get_input_buffer(p->decoder, index, &capacity);
-    if (!buffer || packet->len > capacity) {
+    size_t len = packet->len;
+    size_t size = len + (p->vorbis ? 4 : 0);
+    if (size > capacity) {
         MP_ERR(da, "MediaCodec input buffer is too small for audio packet\n");
         return false;
     }
-    memcpy(buffer, packet->buffer, packet->len);
+    memcpy(buffer, packet->buffer, len);
+    if (p->vorbis)
+        memset(buffer + len, 0xFF, 4);
     media_status_t status = p->api.queue_input_buffer(
-        p->decoder, index, 0, packet->len, packet_pts_us(packet), 0);
+        p->decoder, index, 0, size, packet_pts_us(packet), 0);
     if (status != AMEDIA_OK) {
         MP_ERR(da, "MediaCodec failed to queue an audio packet: %d\n", status);
         return false;
@@ -359,9 +368,12 @@ static void process(struct mp_filter *da)
         struct mp_aframe *frame = NULL;
         if (!(out.info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG) && out.info.size > 0)
             frame = receive_output(p, &out);
-        p->api.release_output_buffer(p->decoder, out.index, false);
-        bool eof = out.info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM;
-        p->eos_received = eof;
+        bool stale = p->api.release_output_buffer(p->decoder, out.index,
+                                                  false) != AMEDIA_OK;
+        if (stale)
+            TA_FREEP(&frame);
+        p->eos_received = !stale &&
+            (out.info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
         if (frame)
             mp_pin_in_write(da->ppins[1], MAKE_FRAME(MP_FRAME_AUDIO, frame));
         mp_filter_internal_mark_progress(da);
@@ -444,6 +456,16 @@ static bool split_xiph_headers(const uint8_t *data, int size,
     return true;
 }
 
+static void set_flac_input_size(struct priv *p, AMediaFormat *format,
+                                const uint8_t *streaminfo)
+{
+    int blocksize = AV_RB16(streaminfo + 2);
+    int channels = ((streaminfo[12] >> 1) & 7) + 1;
+    int bits = (((streaminfo[12] & 1) << 4) | (streaminfo[13] >> 4)) + 1;
+    p->api.format_set_int32(format, "max-input-size",
+                            blocksize * channels * (bits / 8 + 1) + 1024);
+}
+
 static bool set_codec_config(struct priv *p, AMediaFormat *format,
                              struct mp_codec_params *codec)
 {
@@ -483,12 +505,14 @@ static bool set_codec_config(struct priv *p, AMediaFormat *format,
         return true;
     }
     case AV_CODEC_ID_FLAC: {
-        if (extra_size >= 4 && memcmp(extra, "fLaC", 4) == 0) {
+        if (extra_size >= 42 && memcmp(extra, "fLaC", 4) == 0) {
+            set_flac_input_size(p, format, extra + 8);
             p->api.format_set_buffer(format, "csd-0", extra, extra_size);
             return true;
         }
         if (extra_size < 34)
             return false;
+        set_flac_input_size(p, format, extra);
         uint8_t csd[42] = {'f', 'L', 'a', 'C', 0x80, 0, 0, 34};
         memcpy(csd + 8, extra, 34);
         p->api.format_set_buffer(format, "csd-0", csd, sizeof(csd));
@@ -511,6 +535,7 @@ static bool init(struct mp_filter *da, struct mp_codec_params *codec)
     p->samplerate = codec->samplerate;
     p->channels = codec->channels;
     p->format = AF_FORMAT_S16;
+    p->vorbis = mp_codec_to_av_codec_id(codec->codec) == AV_CODEC_ID_VORBIS;
 
     AMediaFormat *format = p->api.format_new();
     if (!format)

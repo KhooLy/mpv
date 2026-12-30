@@ -41,6 +41,14 @@
 #define OUTBUF_SIZE 65536
 #define TRUEHD_MAJOR_SYNC_WARN_INTERVAL 6000
 
+struct raw_params {
+    int format;
+    int rate;
+    int channels;
+    uint8_t adts[7];
+    bool have_adts;
+};
+
 struct spdifContext {
     struct mp_log   *log;
     struct mp_codec_params *codec;
@@ -52,9 +60,7 @@ struct spdifContext {
     bool             need_close;
     bool             use_dts_hd;
     bool             raw;
-    int              raw_rate;
-    uint8_t          adts[7];
-    bool             have_adts;
+    struct raw_params raw_params;
     bool             codec_params_probed;
     int              codec_profile;
     int              codec_rate;
@@ -220,56 +226,95 @@ static bool codec_params_warning_needed(struct spdifContext *spdif_ctx,
     }
 }
 
-static bool make_adts(struct spdifContext *ctx)
+static bool parse_raw(struct mp_codec_params *c, struct raw_params *r)
 {
-    struct mp_codec_params *c = ctx->codec;
+    static const int rates[] = {
+        96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000,
+        11025, 8000, 7350,
+    };
+
+    *r = (struct raw_params){
+        .rate = c->samplerate,
+        .channels = c->channels.num,
+    };
+
+    if (strcmp(c->codec, "mp3") == 0) {
+        r->format = AF_FORMAT_S_MP3_RAW;
+        return r->rate > 0 && r->channels >= 1 && r->channels <= 2;
+    }
+
+    r->format = AF_FORMAT_S_AAC_RAW;
+    if (!c->extradata_size) {
+        int profile = c->lav_codecpar ? c->lav_codecpar->profile : AV_PROFILE_UNKNOWN;
+        if (profile == AV_PROFILE_AAC_HE)
+            r->format = AF_FORMAT_S_AAC_HE_RAW;
+        if (profile == AV_PROFILE_AAC_HE_V2)
+            r->format = AF_FORMAT_S_AAC_HE_V2_RAW;
+        return r->rate > 0 && r->channels >= 1 && r->channels <= 8;
+    }
+
     if (c->extradata_size < 2)
         return false;
     uint8_t *e = c->extradata;
     int type = e[0] >> 3;
     int freq = ((e[0] & 7) << 1) | (e[1] >> 7);
     int chans = (e[1] >> 3) & 15;
-    if (type == 31 || freq == 15)
+    if (freq >= MP_ARRAY_SIZE(rates) || chans < 1 || chans > 7)
         return false;
-    if (type == 5 || type == 29)
-        type = 2;
-    uint8_t *h = ctx->adts;
+    r->rate = rates[freq];
+    r->channels = chans == 7 ? 8 : chans;
+
+    if (type == 5 || type == 29) {
+        if (c->extradata_size < 3)
+            return false;
+        int ext = ((e[1] & 7) << 1) | (e[2] >> 7);
+        if (ext >= MP_ARRAY_SIZE(rates))
+            return false;
+        r->rate = rates[ext];
+        r->format = AF_FORMAT_S_AAC_HE_RAW;
+        if (type == 29) {
+            r->format = AF_FORMAT_S_AAC_HE_V2_RAW;
+            r->channels = 2;
+        }
+    } else if (type != 2) {
+        return false;
+    }
+
+    uint8_t *h = r->adts;
     h[0] = 0xFF;
     h[1] = 0xF1;
-    h[2] = ((type - 1) << 6) | (freq << 2) | (chans >> 2);
+    h[2] = (1 << 6) | (freq << 2) | (chans >> 2);
     h[3] = (chans & 3) << 6;
     h[4] = 0;
     h[5] = 0x1F;
     h[6] = 0xFC;
+    r->have_adts = true;
     return true;
 }
 
 static struct mp_aframe *pack_raw(struct mp_filter *da, struct demux_packet *mpkt)
 {
     struct spdifContext *ctx = da->priv;
+    struct raw_params *r = &ctx->raw_params;
 
     if (!ctx->fmt) {
-        ctx->raw_rate = ctx->codec->samplerate > 0 ? ctx->codec->samplerate : 48000;
         ctx->fmt = mp_aframe_create();
         talloc_steal(ctx, ctx->fmt);
         struct mp_chmap chmap;
-        mp_chmap_from_channels(&chmap, 2);
+        mp_chmap_from_channels(&chmap, r->channels);
         mp_aframe_set_chmap(ctx->fmt, &chmap);
-        mp_aframe_set_format(ctx->fmt, ctx->codec_id == AV_CODEC_ID_AAC ?
-                             AF_FORMAT_S_AAC_RAW : AF_FORMAT_S_MP3_RAW);
-        mp_aframe_set_rate(ctx->fmt, ctx->raw_rate);
+        mp_aframe_set_format(ctx->fmt, r->format);
+        mp_aframe_set_rate(ctx->fmt, r->rate);
         ctx->sstride = mp_aframe_get_sstride(ctx->fmt);
-        if (ctx->codec_id == AV_CODEC_ID_AAC)
-            ctx->have_adts = make_adts(ctx);
     }
 
-    int align = af_format_sample_alignment(mp_aframe_get_format(ctx->fmt));
-    int samples = ctx->codec_id == AV_CODEC_ID_AAC ? 1024 : 1152;
+    int align = af_format_sample_alignment(r->format);
+    int samples = r->format == AF_FORMAT_S_MP3_RAW ? 1152 : align;
     if (mpkt->duration > 0)
-        samples = lrint(mpkt->duration * ctx->raw_rate);
+        samples = lrint(mpkt->duration * r->rate);
     samples = MPMAX((samples + align - 1) / align * align, align);
 
-    bool adts = ctx->have_adts &&
+    bool adts = r->have_adts &&
                 !(mpkt->len >= 2 && mpkt->buffer[0] == 0xFF &&
                   (mpkt->buffer[1] & 0xF0) == 0xF0);
     int size = mpkt->len + (adts ? 7 : 0);
@@ -292,7 +337,7 @@ static struct mp_aframe *pack_raw(struct mp_filter *da, struct demux_packet *mpk
     AV_WL32(d + 4, samples);
     d += 8;
     if (adts) {
-        memcpy(d, ctx->adts, 7);
+        memcpy(d, r->adts, 7);
         d[3] |= size >> 11;
         d[4] = (size >> 3) & 0xFF;
         d[5] |= (size & 7) << 5;
@@ -560,8 +605,9 @@ static bool find_codec(const char *name)
 // codec is the libavcodec name of the source audio codec.
 // pref is a ","-separated list of names, some of them which do not match with
 // libavcodec names (like dts-hd).
-struct mp_decoder_list *select_spdif_codec(const char *codec, const char *pref)
+struct mp_decoder_list *select_spdif_codec(struct mp_codec_params *c, const char *pref)
 {
+    const char *codec = c->codec;
     struct mp_decoder_list *list = talloc_zero(NULL, struct mp_decoder_list);
 
     if (!find_codec(codec))
@@ -582,7 +628,10 @@ struct mp_decoder_list *select_spdif_codec(const char *codec, const char *pref)
         }
     }
 
-    if (offload && (strcmp(codec, "aac") == 0 || strcmp(codec, "mp3") == 0)) {
+    struct raw_params raw;
+    if (offload && (strcmp(codec, "aac") == 0 || strcmp(codec, "mp3") == 0) &&
+        parse_raw(c, &raw))
+    {
         char name[80];
         snprintf(name, sizeof(name), "spdif_raw_%s", codec);
         mp_add_decoder(list, codec, name, "compressed offload pass-through");
@@ -630,7 +679,7 @@ static struct mp_decoder *create(struct mp_filter *parent,
     if (strcmp(decoder, "spdif_dts_hd") == 0)
         spdif_ctx->use_dts_hd = true;
     if (strncmp(decoder, "spdif_raw_", 10) == 0)
-        spdif_ctx->raw = true;
+        spdif_ctx->raw = parse_raw(codec, &spdif_ctx->raw_params);
 
     spdif_ctx->codec_id = mp_codec_to_av_codec_id(codec->codec);
 

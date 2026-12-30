@@ -21,6 +21,12 @@
 
 #include <libavutil/common.h>
 
+#include "config.h"
+
+#if HAVE_ASS_GPU
+#include <ass/ass.h>
+#endif
+
 #include "common/common.h"
 
 #include "stream/stream.h"
@@ -320,6 +326,10 @@ static struct sub_bitmaps *render_object(struct osd_state *osd,
     if (!sub_formats[format] || osd->opts->force_rgba_osd)
         format = SUBBITMAP_BGRA;
 
+    if (obj->type == OSDTYPE_SUB && sub_formats[SUBBITMAP_ASS_GPU] &&
+        !osd->opts->force_rgba_osd)
+        format = SUBBITMAP_ASS_GPU;
+
     struct sub_bitmaps *res = NULL;
 
     check_obj_resize(osd, osdres, obj);
@@ -616,6 +626,12 @@ static void *get_list_block(void *parent, size_t size)
     talloc_set_destructor(b, free_list_block);
     return mem;
 }
+#if HAVE_ASS_GPU
+static void unref_scene(void *ref)
+{
+    ass_scene_unref(*(ASS_Scene **)ref);
+}
+#endif
 
 // Copy *in and return a new allocation of it. Free with talloc_free(). This
 // will contain a refcounted copy of the image data.
@@ -636,6 +652,16 @@ struct sub_bitmaps *sub_bitmaps_copy(struct sub_bitmap_copy_cache **p_cache,
 
     struct sub_bitmaps *res = talloc(NULL, struct sub_bitmaps);
     *res = *in;
+
+#if HAVE_ASS_GPU
+    if (in->format == SUBBITMAP_ASS_GPU) {
+        ASS_Scene **ref = talloc(res, ASS_Scene *);
+        *ref = ass_scene_ref(in->scene);
+        talloc_set_destructor(ref, unref_scene);
+        res->parts = talloc_memdup(res, in->parts, sizeof(in->parts[0]) * in->num_parts);
+        return res;
+    }
+#endif
 
     // Note: the p_cache thing is a lie and unused.
 

@@ -53,6 +53,7 @@
 #if HAVE_TIZEN_ESPLUS
 #include "video/out/tizen_esplus.h"
 #endif
+#include "tune.h"
 
 #define MAX_QUEUE 60
 #define MAX_WORKERS 4
@@ -89,6 +90,7 @@
 #define PENDING_DUE_MS 2800
 // Lines that start up to this much later are taken along.
 #define PENDING_BATCH_MS 250
+#define PACKED_AHEAD_SEC 1.5
 
 struct render_entry {
     double pts;
@@ -175,6 +177,10 @@ struct sd_ass_priv {
     int *seen_table;
     int seen_table_size;
     bool check_animated;
+    bool has_pictures, had_pictures;
+    bool had_scene;
+    struct sub_bitmap *scene_parts;
+    double packed_pts;
 
     mp_mutex mu;
     mp_cond cv;
@@ -324,6 +330,7 @@ const struct m_sub_options mp_sub_filter_opts = {
 };
 
 static void mangle_colors(struct sd *sd, struct sub_bitmaps *parts);
+static void tune_colors(struct sd *sd, struct sub_bitmaps *parts);
 static void async_pause(struct sd *sd);
 static void async_resume(struct sd *sd);
 static void sync_events(struct sd *sd, long long until);
@@ -576,6 +583,9 @@ static void enable_output(struct sd *sd, bool enable)
     } else {
         ctx->ass_renderer = ass_renderer_init(ctx->ass_library);
         set_frame_threads(ctx->ass_renderer, sd, true);
+#if HAVE_ASS_PICTURES
+        ass_set_pictures(ctx->ass_renderer, 1);
+#endif
 
         mp_ass_configure_fonts(ctx->ass_renderer, sd->opts->sub_style,
                                sd->global, sd->log);
@@ -705,6 +715,7 @@ static int init(struct sd *sd)
     mp_mutex_init(&ctx->mu);
     mp_cond_init(&ctx->cv);
     ctx->step = 1.0 / 24;
+    ctx->packed_pts = MP_NOPTS_VALUE;
     ctx->render_scale = 1.0;
 
     // Note: accept "null" as alias for "ass", so EDL delay_open subtitle
@@ -965,12 +976,52 @@ static bool check_packet_seen(struct sd *sd, struct demux_packet *packet)
 
 #define UNKNOWN_DURATION (INT_MAX / 1000)
 
+static bool decode_packed(struct sd *sd, struct demux_packet *packet)
+{
+#if HAVE_ASS_PICTURES
+    struct sd_ass_priv *ctx = sd->priv;
+    if (ctx->converter || ctx->num_filters)
+        return false;
+    if (!ctx->has_pictures) {
+        workers_stop(sd);
+        ctx->has_pictures = true;
+    }
+    if (!ass_process_packed_chunk(ctx->ass_track, packet->buffer, packet->len,
+                                  floor(packet->pts * 1000 + 1e-6),
+                                  floor(packet->duration * 1000 + 1e-6)))
+        return false;
+    ctx->packed_pts = packet->pts;
+    packet->animated = -1;
+    return true;
+#else
+    return false;
+#endif
+}
+
 static void decode_inner(struct sd *sd, struct demux_packet *packet)
 {
     struct sd_ass_priv *ctx = sd->priv;
     ASS_Track *track = ctx->ass_track;
 
     packet->sub_duration = packet->duration;
+
+    if (packet->is_packed) {
+        if (decode_packed(sd, packet))
+            return;
+        bstr data = demux_packet_inflate(NULL, packet);
+        struct demux_packet full = {
+            .pts = packet->pts, .duration = packet->duration, .pos = packet->pos,
+            .buffer = data.start, .len = data.len,
+        };
+        full.seen = check_packet_seen(sd, &full);
+        if (data.len)
+            filter_and_add(sd, &full);
+        packet->animated = full.animated;
+        packet->seen = full.seen;
+        packet->seen_pos = full.seen_pos;
+        talloc_free(data.start);
+        return;
+    }
 
     if (ctx->converter) {
         if (!sd->opts->sub_clear_on_seek && check_packet_seen(sd, packet))
@@ -1105,6 +1156,9 @@ static void configure_ass(struct sd *sd, struct mp_osd_res *dim,
     ass_set_use_margins(priv, set_use_margins);
     ass_set_line_position(priv, set_sub_pos);
     ass_set_shaper(priv, opts->sub_shaper);
+#if HAVE_ASS_FAST
+    ass_set_fast(priv, opts->ass_fast);
+#endif
     int set_force_flags = 0;
     if (total_override) {
         set_force_flags |= ASS_OVERRIDE_BIT_FONT_NAME
@@ -2071,7 +2125,8 @@ static bool accepts_packet(struct sd *sd, double pts)
 {
     struct sd_ass_priv *ctx = sd->priv;
     if (!ctx->num_workers || !ctx->num_pending)
-        return true;
+        return ctx->packed_pts == MP_NOPTS_VALUE || pts == MP_NOPTS_VALUE ||
+               ctx->packed_pts < pts + PACKED_AHEAD_SEC; // no pictures: always
     if (mp_mutex_trylock(&ctx->mu))
         return true; // the picture may be waiting for this thread
     int64_t idle = mp_time_ns() - ctx->req_time;
@@ -2369,6 +2424,31 @@ static void log_stats(struct sd *sd, double rs)
     }
 #endif
 }
+#if HAVE_ASS_GPU
+static void fill_scene(struct sd_ass_priv *ctx, ASS_Scene *scene, int changed,
+                       bool video_color_space, struct sub_bitmaps *res)
+{
+    const ASS_ScenePart *parts;
+    int n = scene ? ass_scene_parts(scene, &parts) : 0;
+    MP_TARRAY_GROW(ctx, ctx->scene_parts, n);
+    for (int i = 0; i < n; i++) {
+        ctx->scene_parts[i] = (struct sub_bitmap){
+            .x = parts[i].dst_x, .y = parts[i].dst_y,
+            .w = parts[i].w, .h = parts[i].h,
+            .dw = parts[i].w, .dh = parts[i].h,
+            .libass.color = parts[i].color,
+        };
+    }
+    *res = (struct sub_bitmaps){
+        .format = SUBBITMAP_ASS_GPU,
+        .parts = ctx->scene_parts,
+        .num_parts = n,
+        .scene = scene,
+        .change_id = changed,
+        .video_color_space = video_color_space,
+    };
+}
+#endif
 
 static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
                                        int format, double pts)
@@ -2384,6 +2464,9 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
     struct sub_bitmaps *res = &(struct sub_bitmaps){0};
     double rs = 1.0;
     bool synced = false;
+#if HAVE_ASS_GPU
+    ASS_Scene *scene = NULL;
+#endif
 
     // Always update the osd_res
     struct mp_osd_res old_osd = ctx->osd;
@@ -2476,8 +2559,14 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
     }
 #endif
 
+    bool gpu = format == SUBBITMAP_ASS_GPU && !ctx->has_pictures && rs >= 1.0;
+    if (format == SUBBITMAP_ASS_GPU)
+        format = SUBBITMAP_LIBASS;
+    if (gpu)
+        workers_stop(sd);
+
     // The render-ahead workers run the Nuvio split and engine too.
-    bool async_ok = !no_ass && opts->ass_prune_delay < 0 && opts->ass_render_threads != 0 &&
+    bool async_ok = !gpu && !no_ass && !ctx->has_pictures && opts->ass_prune_delay < 0 && opts->ass_render_threads != 0 &&
                     (ctx->num_workers || opts->ass_render_threads > 0 ||
                      !converted || ctx->sync_ema > ASYNC_ENABLE_SEC);
     if (async_ok && !ctx->num_workers)
@@ -2500,6 +2589,7 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
         if (hit) {
             if (r && !converted)
                 mangle_colors(sd, r);
+            tune_colors(sd, r);
             log_stats(sd, rs);
             return r;
         }
@@ -2513,6 +2603,9 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
 
     int changed;
     int64_t t0 = mp_time_ns();
+#if HAVE_ASS_GPU
+    ass_set_scenes(renderer, gpu);
+#endif
 #ifdef HAVE_NV_ENGINE
     if (nv_on) {
         if (!ctx->nv_main)
@@ -2552,7 +2645,36 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
                                      changed || changed_b, !converted, res);
     } else
 #endif
+    {
+#if HAVE_ASS_PICTURES
+    ASS_Picture *pictures = ass_get_pictures(renderer);
+#if HAVE_ASS_GPU
+    if (gpu && pictures) {
+        gpu = false;
+        ctx->has_pictures = true;
+        ass_set_scenes(renderer, 0);
+        imgs = ass_render_frame(renderer, track, ts, &changed);
+        pictures = ass_get_pictures(renderer);
+    }
+    changed |= ctx->had_scene != gpu;
+    ctx->had_scene = gpu;
+    scene = gpu ? ass_get_scene(renderer) : NULL;
+    if (gpu) {
+        fill_scene(ctx, scene, changed, !converted, res);
+    } else
+#endif
+    if (pictures) {
+        mp_sub_packer_pack_pictures(ctx->packer, pictures, imgs,
+                                    changed || !ctx->had_pictures, !converted, res);
+    } else {
+        changed |= ctx->had_pictures;
+        mp_sub_packer_pack_ass(ctx->packer, &imgs, 1, changed, !converted, format, res);
+    }
+    ctx->had_pictures = pictures;
+#else
     mp_sub_packer_pack_ass(ctx->packer, &imgs, 1, changed, !converted, format, res);
+#endif
+    }
     }
 #ifdef HAVE_NV_ENGINE
 rendered:;
@@ -2569,6 +2691,9 @@ rendered:;
 done:
     // mangle_colors() modifies the color field, so copy the thing _before_.
     res = sub_bitmaps_copy(&ctx->copy_cache, res);
+#if HAVE_ASS_GPU
+    ass_scene_unref(scene);
+#endif
     upscale_parts(res, rs);
 
     if (synced && ctx->num_workers) {
@@ -2581,6 +2706,7 @@ done:
 
     if (!converted && res)
         mangle_colors(sd, res);
+    tune_colors(sd, res);
 
     log_stats(sd, rs);
 
@@ -2650,6 +2776,32 @@ static bool is_whitespace_only(bstr b)
     return true;
 }
 
+static void append_ass_full(void *ta_parent, bstr *b, ASS_Track *track,
+                            ASS_Event *event)
+{
+    long long s = event->Start;
+    long long e = s + event->Duration;
+
+    ASS_Style *style = (event->Style < 0 || event->Style >= track->n_styles) ? NULL : &track->styles[event->Style];
+
+    int sh = (s / 60 / 60 / 1000);
+    int sm = (s / 60 / 1000) % 60;
+    int ss = (s / 1000) % 60;
+    int sc = (s / 10) % 100;
+    int eh = (e / 60 / 60 / 1000);
+    int em = (e / 60 / 1000) % 60;
+    int es = (e / 1000) % 60;
+    int ec = (e / 10) % 100;
+
+    bstr_xappend_asprintf(ta_parent, b, "Dialogue: %d,%d:%02d:%02d.%02d,%d:%02d:%02d.%02d,%s,%s,%04d,%04d,%04d,%s,%s",
+        event->Layer,
+        sh, sm, ss, sc,
+        eh, em, es, ec,
+        (style && style->Name) ? style->Name : "", event->Name,
+        event->MarginL, event->MarginR, event->MarginV,
+        event->Effect, event->Text);
+}
+
 static bstr get_text_buf(struct sd *sd, double pts, enum sd_text_type type)
 {
     struct sd_ass_priv *ctx = sd->priv;
@@ -2675,27 +2827,7 @@ static bstr get_text_buf(struct sd *sd, double pts, enum sd_text_type type)
                 if (type == SD_TEXT_TYPE_PLAIN) {
                     ass_to_plaintext(b, event->Text);
                 } else if (type == SD_TEXT_TYPE_ASS_FULL) {
-                    long long s = event->Start;
-                    long long e = s + event->Duration;
-
-                    ASS_Style *style = (event->Style < 0 || event->Style >= track->n_styles) ? NULL : &track->styles[event->Style];
-
-                    int sh = (s / 60 / 60 / 1000);
-                    int sm = (s / 60 / 1000) % 60;
-                    int ss = (s / 1000) % 60;
-                    int sc = (s / 10) % 100;
-                    int eh = (e / 60 / 60 / 1000);
-                    int em = (e / 60 / 1000) % 60;
-                    int es = (e / 1000) % 60;
-                    int ec = (e / 10) % 100;
-
-                    bstr_xappend_asprintf(NULL, b, "Dialogue: %d,%d:%02d:%02d.%02d,%d:%02d:%02d.%02d,%s,%s,%04d,%04d,%04d,%s,%s",
-                        event->Layer,
-                        sh, sm, ss, sc,
-                        eh, em, es, ec,
-                        (style && style->Name) ? style->Name : "", event->Name,
-                        event->MarginL, event->MarginR, event->MarginV,
-                        event->Effect, event->Text);
+                    append_ass_full(NULL, b, track, event);
                 } else {
                     bstr_xappend(NULL, b, bstr0(event->Text));
                 }
@@ -2793,6 +2925,7 @@ static void fill_plaintext(struct sd *sd, double pts)
 static void reset_inner(struct sd *sd)
 {
     struct sd_ass_priv *ctx = sd->priv;
+    ctx->packed_pts = MP_NOPTS_VALUE;
     if (sd->opts->sub_clear_on_seek || ctx->clear_once) {
         ass_flush_events(ctx->ass_track);
         ctx->nv_events++;
@@ -2856,8 +2989,12 @@ static struct sub_lines *get_lines(struct sd *sd)
             talloc_steal(res, plain);
         }
 
+        bstr full = {0};
+        append_ass_full(res, &full, track, event);
+
         struct sub_line line = {
             .text  = plain,
+            .ass_full = full.start,
             .start = event->Start / 1000.0,
             .end   = event->Duration == UNKNOWN_DURATION * 1000
                          ? MP_NOPTS_VALUE
@@ -2930,6 +3067,7 @@ static int control(struct sd *sd, enum sd_ctrl cmd, void *arg)
         mp_mutex_lock(&ctx->mu);
         still_drop(ctx); // may look different now
         mp_mutex_unlock(&ctx->mu);
+        ctx->last_kind = 0;
         ctx->ass_configured = false; // ass always needs to be reconfigured
         async_resume(sd);
         return CONTROL_OK;
@@ -3095,4 +3233,22 @@ bstr sd_ass_to_plaintext(char **out, const char *in)
     ass_to_plaintext(&b, in);
     *out = b.start;
     return b;
+}
+
+static void tune_colors(struct sd *sd, struct sub_bitmaps *parts)
+{
+    struct sub_tune tune = sub_tune_get(sd->opts);
+    if (!tune.on || !parts || parts->format == SUBBITMAP_BGRA)
+        return;
+    uint32_t from = 0, to = 0;
+    for (int n = 0; n < parts->num_parts; n++) {
+        uint32_t c = parts->parts[n].libass.color;
+        if (!n || c >> 8 != from) {
+            int rgb[3] = {c >> 24, (c >> 16) & 0xff, (c >> 8) & 0xff};
+            sub_tune_apply(&tune, rgb);
+            from = c >> 8;
+            to = (uint32_t) rgb[0] << 24 | rgb[1] << 16 | rgb[2] << 8;
+        }
+        parts->parts[n].libass.color = to | (c & 0xff);
+    }
 }

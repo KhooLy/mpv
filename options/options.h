@@ -117,6 +117,11 @@ struct mp_subtitle_opts {
     bool sub_scale_signs;
     float sub_gauss;
     bool sub_gray;
+    float sub_brightness;
+    float sub_contrast;
+    float sub_gamma;
+    float sub_saturation;
+    float sub_temperature;
     bool ass_enabled;
     float sub_line_spacing;
     bool ass_use_margins;
@@ -133,6 +138,7 @@ struct mp_subtitle_opts {
     double ass_prune_delay;
     int ass_render_threads;
     int ass_frame_threads;
+    bool ass_fast;
     bool ass_adaptive_scale;
     double ass_render_scale;
     double ass_late_frames;
@@ -390,6 +396,7 @@ typedef struct MPOpts {
     double thumbnail_delay;
     int thumbnail_workers;
     int thumbnail_hwdec;
+    char *thumbnail_cache;
     struct filter_opts *filter_opts;
     struct dec_wrapper_opts *dec_wrapper;
     char **sub_name;

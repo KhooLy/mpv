@@ -1777,6 +1777,44 @@ static void update_watch_progress(struct MPContext *mpctx)
     }
 }
 
+#if HAVE_TIZEN_ESPLUS
+static bool recover_esplus_video(struct MPContext *mpctx, bool started_video)
+{
+    struct track *track = mpctx->current_track[0][STREAM_VIDEO];
+    if (!track || !track->stream || !mpctx->vo_chain)
+        return false;
+    struct mp_codec_params *codec = track->stream->codec;
+    const char *decoder = codec->decoder;
+    if (!decoder || strcmp(decoder, "esplus") != 0 || codec->esplus_failed)
+        return false;
+
+    double position = started_video ? get_current_time(mpctx) : mpctx->last_seek_pts;
+    const char *name = codec->codec;
+    MP_WARN(mpctx, "Tizen hardware decoding failed for %s; reopening with FFmpeg.\n",
+            name ? name : "video");
+    codec->esplus_failed = true;
+    bool restore_audio = mpctx->ao_chain != NULL;
+    if (restore_audio) {
+        uninit_audio_chain(mpctx);
+        uninit_audio_out(mpctx);
+    }
+    uninit_video_chain(mpctx);
+    reinit_video_chain(mpctx);
+    if (restore_audio)
+        reinit_audio_chain(mpctx);
+    if (!mpctx->vo_chain)
+        return false;
+    if (mpctx->demuxer && mpctx->demuxer->seekable) {
+        if (position == MP_NOPTS_VALUE)
+            position = get_start_time(mpctx, mpctx->play_dir);
+        queue_seek(mpctx, MPSEEK_ABSOLUTE, position, MPSEEK_EXACT, 0);
+        execute_queued_seek(mpctx);
+    }
+    mp_set_timeout(mpctx, 0);
+    return true;
+}
+#endif
+
 void run_playloop(struct MPContext *mpctx)
 {
     error_report_update(mpctx);
@@ -1834,6 +1872,13 @@ void run_playloop(struct MPContext *mpctx)
 
     handle_loop_file(mpctx);
 
+    if (mpctx->demuxer && !mpctx->stop_play &&
+        demux_source_broken(mpctx->demuxer))
+    {
+        mpctx->error_playing = MPV_ERROR_LOADING_FAILED;
+        mpctx->stop_play = PT_ERROR;
+    }
+
     handle_keep_open(mpctx);
 
     handle_sstep(mpctx);
@@ -1847,8 +1892,11 @@ void run_playloop(struct MPContext *mpctx)
     if (!mpctx->stop_play && !mpctx->seek.type) {
         double timeout = INFINITY;
         double retry_target = MP_NOPTS_VALUE;
-        if (!esplus_check_playback(&timeout, &retry_target)) {
-            mpctx->stop_play = PT_ERROR;
+        bool started_video = false;
+        if (!esplus_check_playback(&timeout, &retry_target, &started_video)) {
+            // Refused sound: the app opens the file again with less. The video is fine.
+            if (esplus_audio_refused() || !recover_esplus_video(mpctx, started_video))
+                mpctx->stop_play = PT_ERROR;
         } else if (retry_target != MP_NOPTS_VALUE) {
             mp_seek(mpctx, (struct seek_params){
                 .type = MPSEEK_ABSOLUTE,

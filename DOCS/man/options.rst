@@ -2195,10 +2195,22 @@ Audio
     accepts DoP at the resulting PCM rate (176.4 kHz for DSD64, 352.8 kHz for
     DSD128, and so on).
 
-    On Android, ``auto`` selects the codecs the current audio output accepts,
-    based on the HDMI audio plug state and ``AudioTrack`` direct playback
-    queries. If DTS-HD is not supported but DTS is, the DTS core is sent.
-    This is the default on Android.
+    ``auto`` selects the codecs the current audio output accepts. If DTS-HD is
+    not supported but DTS is, the DTS core is sent. This is the default on
+    Android, Linux, Windows and macOS. On Android it is based on the HDMI audio
+    plug state and ``AudioTrack`` direct playback queries. With ``--ao=pipewire`` and ``--ao=pulse`` it uses
+    the codecs enabled for the sink, and with ``--ao=alsa`` the capabilities
+    (ELD) reported by the HDMI device, which requires selecting an ``hdmi``,
+    ``hw`` or ``plughw`` device with ``--audio-device``. With ``--ao=wasapi``
+    the device is asked for each format. ``--ao=coreaudio`` can only detect
+    AC3. If the output cannot be
+    queried, nothing is passed through.
+
+    Except on Android, ``auto`` decodes to PCM while something needs decoded
+    audio: a volume other than 100, mute, ReplayGain, a playback speed or pitch
+    other than 1, ``--af``, ``--audio-downmix``, ``--audio-night-mode``,
+    ``--audio-stable-volume`` or an explicit ``--audio-channels`` layout.
+    Set ``--audio-spdif=`` to never pass through audio.
     With ``--ao=avfoundation``, ``auto`` selects ``ac3,eac3``: the system
     decodes them itself when the output cannot take them, and keeps Dolby
     Atmos for AirPods spatial audio and HDMI receivers.
@@ -2238,12 +2250,17 @@ Audio
     Encode multichannel PCM to AC3 at 640 kbps and send it as compressed
     passthrough. This is useful for S/PDIF or HDMI ARC receivers that accept
     AC3 but not multichannel PCM. Audio that is already passed through is not
-    affected. ``auto`` enables it on Android when the output accepts AC3 but
-    reports at most 2 PCM channels, or reports no DTS support. The latter
+    affected. ``auto`` enables it when the output accepts AC3 but reports at
+    most 2 PCM channels (see ``--audio-spdif=auto`` for how this is detected),
+    or, on Android, reports no DTS support. The latter
     usually means a TV forwarding audio over ARC, which downmixes multichannel
     PCM to stereo even when its EDID claims more channels. ``eac3`` encodes to E-AC3 instead, for
-    outputs that take E-AC3 but not AC3 or multichannel PCM. Requires FFmpeg's
-    ``ac3`` or ``eac3`` encoder (default: auto on Android, no elsewhere).
+    outputs that take E-AC3 but not AC3 or multichannel PCM. If the output
+    rejects the encoded audio, PCM is used instead. Requires FFmpeg's
+    ``ac3`` or ``eac3`` encoder Like
+    ``--audio-spdif=auto``, ``auto`` sends PCM instead while the volume is
+    changed or a channel layout is set (default: auto on Android, Linux,
+    Windows and macOS, no elsewhere).
 
 ``--ad=<decoder1,decoder2,...[-]>``
     Specify a priority list of audio decoders to be used, according to their
@@ -2281,7 +2298,8 @@ Audio
     Select the audio decoder family. ``auto`` (default) uses FFmpeg and only
     falls back to a platform decoder for codecs FFmpeg cannot open. ``native``
     prefers the Android MediaCodec or Apple AudioConverter decoder and falls
-    back to FFmpeg if the platform decoder cannot be initialized. ``ffmpeg``
+    back to FFmpeg if the platform decoder cannot be initialized or fails while
+    decoding. ``ffmpeg``
     never uses the platform decoders.
 
     Native decoders still return PCM to mpv's audio filter/output contract.
@@ -2294,7 +2312,9 @@ Audio
     fallback to decoded PCM if the output device rejects them. ``passthrough``
     requires the compressed path and fails instead of falling back to PCM; if
     ``--audio-spdif`` is empty it uses ``ac3,dts,dts-hd,eac3,truehd``. ``pcm``
-    disables passthrough and always decodes to PCM.
+    disables passthrough and ``--audio-ac3-transcode``, and always decodes to
+    PCM. External audio added with a playback rate other than 1 is always
+    decoded, since compressed audio cannot be stretched.
 
     Passthrough is intentionally incompatible with audio filters and software
     volume control; the receiver must perform the final decode/render step.
@@ -2834,6 +2854,24 @@ Subtitles
     :1:     render each frame on one thread.
     :2-16:  use this many threads per renderer.
 
+``--sub-ass-gpu=<no|yes|auto>``
+    Draw the shapes and blur of ASS subtitles with GPU compute shaders. Needs
+    ``--vo=gpu-next``.
+
+    :no:    draw them on the CPU.
+    :yes:   draw them on the GPU, and use the CPU when the GPU can't.
+    :auto:  like ``yes``, but go back to the CPU for a while when the GPU is too
+            busy to keep up (default).
+
+    The CPU is always used for secondary subtitles, and with ``--blend-subs`` or
+    a subtitle render scale below 1.
+
+``--sub-ass-fast=<yes|no>``
+    Draw moving ASS text from saved copies of its letters instead of drawing it
+    from scratch in every frame. Lighter on weak CPUs, and text can look slightly
+    different while it moves. Works with and without ``--sub-ass-gpu``. Has no
+    effect in builds that use libass instead of betterass. Default: no.
+
 ``--sub-ass-adaptive-scale=<yes|no>``
     Render ASS subtitles at a lower resolution while rendering is too slow to
     keep up with the video, and scale the result up. Text and effects get
@@ -3176,6 +3214,16 @@ Subtitles
     .. note::
 
         Never applied to text subtitles.
+
+``--sub-brightness=<-100-100>``, ``--sub-contrast=<-100-100>``, ``--sub-gamma=<-100-100>``, ``--sub-saturation=<-100-100>``, ``--sub-temperature=<-100-100>``
+    Adjust the colors of subtitles only (default: 0, which changes nothing).
+    Meant for TVs that show the video on its own hardware plane and apply their
+    picture settings to that plane only, so that subtitles stop matching the
+    video. ``--sub-temperature`` makes subtitles warmer above 0 and cooler below.
+
+    Image subtitles pick up a change with the next subtitle. Has no effect on
+    ASS subtitles that contain color emoji or embedded pictures while one of
+    those is on screen.
 
 ``--sub-file-paths=<path-list>``
     Specify extra directories to search for subtitles matching the video.
@@ -5302,7 +5350,17 @@ Screenshot
 ``--thumbnail-url=<url>``
     Read thumbnails from this URL instead of the file being played, for
     example a lower bitrate rendition of the same video. It must have the
-    same duration. The cache key is derived from this URL. Disabled if unset.
+    same duration. Disabled if unset.
+
+``--thumbnail-cache=<file>``
+    Keep the thumbnails of the current file in this file, as JPEG sheets of 25
+    thumbnails each. It is written once, when all thumbnails are done or when
+    generation is stopped, and read when generation starts. If it holds every
+    thumbnail, the video is not opened a second time at all. It is ignored if it
+    was made with a different ``--thumbnail-width``, ``--thumbnail-interval``,
+    ``--thumbnail-max`` or ``--thumbnail-keyframes``. mpv neither picks the name
+    nor deletes the file, so the caller must use one name per video and clean up.
+    Disabled if unset.
 
 ``--thumbnail-http-header-fields=<field1,field2,...>``
     HTTP header fields used when reading ``--thumbnail-url``, replacing
@@ -6220,6 +6278,13 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     Size of the per-stream producer-side ring buffer that decouples the
     network thread from the consumer (default: 4 MiB, minimum: 32 KiB).
     Lower values may reduce in-flight data and reduce latency.
+
+``--curl-index-cache=<dir>``
+    Keep the first and last 512 KiB of each HTTP file opened by URL in this
+    directory. The end of MKV and MP4 files is then fetched alongside the start
+    on the first open, and opening the same URL again reads both from disk. The
+    saved copy is dropped when the file size no longer matches. Default: empty
+    (disabled).
 
 ``--curl-max-request-size=<bytes>``
     For seekable streams, split the transfer into Range requests of at most
@@ -7568,14 +7633,6 @@ them.
     :contentBackground:     The standard macOS content background material.
     :underWindowBackground: The standard macOS under window background material.
     :underPageBackground:   The standard macOS under page background material.
-                            (deprecated in macOS 10.14+)
-    :dark:                  The standard macOS dark material.
-                            (deprecated in macOS 10.14+)
-    :light:                 The standard macOS light material.
-    :mediumLight:           The standard macOS mediumLight material.
-                            (deprecated in macOS 10.14+)
-    :ultraDark:             The standard macOS ultraDark material.
-                            (deprecated in macOS 10.14+)
 
 ``--macos-title-bar-color=<color>``
     Sets the color of the title bar (default: completely transparent). Is
@@ -7843,7 +7900,9 @@ them.
     ``--target-*`` options override the metadata in both modes.
 
     .. note::
-        The ICC profile always takes precedence over any metadata.
+        The display ICC profile always takes precedence over any metadata.
+        An ICC profile embedded in the file takes the place of its color tags
+        (see ``--use-embedded-icc-profile``).
 
     .. note::
         It is highly recommended to use ``--target-colorspace-hint=<auto|yes>``
@@ -8119,7 +8178,8 @@ them.
 
     ``auto`` behaves like ``both``, with possible platform-specific adjustments
     to ensure a consistent appearance. Depending on the platform, the sRGB EOTF
-    used by the system compositor may differ.
+    used by the system compositor may differ. With a display ICC profile that
+    has the piecewise sRGB curve, sRGB input is linearized with that curve too.
 
     The default is ``auto``. (Only for ``--vo=gpu-next``)
 
@@ -8420,15 +8480,27 @@ them.
     (``--vo=gpu-next`` only)
 
 ``--use-embedded-icc-profile``
-    Load the embedded ICC profile contained in media files such as PNG images.
-    (Default: yes). Note that this option only works when also using a display
-    ICC profile (``--icc-profile`` or ``--icc-profile-auto``), and also
-    requires LittleCMS 2 support.
+    Use the ICC profile embedded in media files such as PNG images as their
+    colorspace, in place of the color tags (Default: yes). Requires LittleCMS 2
+    support.
+
+    With ``--vo=gpu``, this only works when also using a display ICC profile
+    (``--icc-profile`` or ``--icc-profile-auto``).
 
 ``--icc-profile=<file>``
     Load an ICC profile and use it to transform video RGB to screen output.
     Needs LittleCMS 2 support compiled in. This option overrides the
     ``--target-prim``, ``--target-trc`` and ``--icc-profile-auto`` options.
+
+    .. note::
+        With a display ICC profile (this option or ``--icc-profile-auto``) the
+        output is in the colorspace of the display. A system that color manages
+        the window converts it again, from the colorspace of the window (see
+        ``--target-colorspace-hint``). The colors are only right if that is the
+        colorspace of the display, which mpv cannot ensure on every platform.
+        Don't mix display ICC profiles with system color management, unless you
+        know what you are doing and ensure that swapchain colorspace matches the
+        display profile.
 
 ``--icc-profile-auto``
     Automatically select the ICC display profile currently specified by the
@@ -8486,7 +8558,7 @@ them.
     the case, setting this option might help. This only affects BT.1886
     content. The default of ``no`` means to use the profile values. The special
     value ``inf`` causes the BT.1886 curve to be treated as a pure power gamma
-    2.4 function.
+    2.4 function. (Only for ``--vo=gpu``)
 
 ``--icc-use-luma``
     Use ICC profile luminance value. (Only for ``--vo=gpu-next``)

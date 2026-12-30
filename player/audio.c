@@ -100,12 +100,61 @@ static void update_speed_filters(struct MPContext *mpctx)
     mp_output_chain_set_audio_speed(ao_c->filter, speed, resample, drop);
 }
 
+static bool volume_modified(struct MPContext *mpctx)
+{
+    struct MPOpts *opts = mpctx->opts;
+    struct track *track = mpctx->ao_chain->track;
+    bool has_rgain = track && track->stream && track->stream->codec->replaygain_data;
+    return opts->softvol_mute || opts->softvol_volume != 100 || opts->softvol_gain ||
+           (opts->rgain_mode && has_rgain) || opts->rgain_fallback;
+}
+
+static bool filters_enabled(struct MPContext *mpctx)
+{
+    struct MPOpts *opts = mpctx->opts;
+    for (int n = 0; opts->af_settings && opts->af_settings[n].name; n++) {
+        if (opts->af_settings[n].enabled)
+            return true;
+    }
+    return opts->audio_downmix || opts->audio_night_mode || opts->audio_stable_volume;
+}
+
+static bool update_processing(struct MPContext *mpctx)
+{
+    struct ao_chain *ao_c = mpctx->ao_chain;
+    bool needs_pcm = false, needs_decoding = false;
+    if (ao_c->auto_output && !HAVE_ANDROID) {
+        needs_pcm = volume_modified(mpctx) ||
+                    mpctx->opts->audio_output_channels.num_chmaps > 0;
+        needs_decoding = needs_pcm || filters_enabled(mpctx) ||
+                         mpctx->opts->playback_speed != 1 ||
+                         mpctx->opts->playback_pitch != 1;
+    }
+    bool changed = needs_pcm != ao_c->needs_pcm ||
+                   needs_decoding != ao_c->needs_decoding;
+    ao_c->needs_pcm = needs_pcm;
+    ao_c->needs_decoding = needs_decoding;
+    return changed;
+}
+
+static bool passthrough_allowed(struct MPContext *mpctx, struct track *track)
+{
+    struct ao_chain *ao_c = mpctx->ao_chain;
+    bool retimed = track->ts_rate > 0 && track->ts_rate != 1.0;
+    if (retimed || !mp_decoder_wrapper_should_try_passthrough(track->dec))
+        return false;
+    return ao_c->spdif_strict || !ao_c->needs_decoding ||
+           !mp_audio_spdif_is_auto(mpctx->global);
+}
+
 static bool want_ac3_transcode(struct MPContext *mpctx)
 {
     struct ao_chain *ao_c = mpctx->ao_chain;
     const char *dec = ao_c->track && ao_c->track->stream ?
                       ao_c->track->stream->codec->decoder : NULL;
     if (dec && strncmp(dec, "spdif_", 6) == 0)
+        return false;
+    if (ao_c->transcode_failed || mp_audio_output_pcm_only(mpctx->global))
         return false;
     bool eac3 = mpctx->opts->audio_ac3_transcode == 3;
     if (!avcodec_find_encoder(eac3 ? AV_CODEC_ID_EAC3 : AV_CODEC_ID_AC3)) {
@@ -119,15 +168,25 @@ static bool want_ac3_transcode(struct MPContext *mpctx)
     case 1:
     case 3:
         return true;
-    case 2: {
-#if HAVE_ANDROID
-        struct mp_jni_audio_caps caps;
-        mp_jni_audio_caps(mpctx->log, &caps);
-        return caps.ac3 && (caps.max_channels <= 2 || !(caps.dts || caps.dtshd));
-#endif
-    }
+    case 2:
+        return ao_c->caps.ac3 && !ao_c->needs_pcm &&
+               (ao_c->caps.max_channels <= 2 || ao_c->caps.pcm_downmixed);
     }
     return false;
+}
+
+static bool update_output_caps(struct MPContext *mpctx)
+{
+    struct ao_chain *ao_c = mpctx->ao_chain;
+    struct ao_caps old = ao_c->caps;
+    ao_c->auto_output = mpctx->opts->audio_ac3_transcode == 2 ||
+                        mp_audio_spdif_is_auto(mpctx->global);
+    if (ao_c->auto_output)
+        ao_query_caps(mpctx->global, &ao_c->caps);
+    update_processing(mpctx);
+    return old.ac3 != ao_c->caps.ac3 || old.eac3 != ao_c->caps.eac3 ||
+           old.dts != ao_c->caps.dts || old.dtshd != ao_c->caps.dtshd ||
+           old.truehd != ao_c->caps.truehd;
 }
 
 static int recreate_audio_filters(struct MPContext *mpctx)
@@ -527,10 +586,11 @@ static int reinit_audio_filters_and_output(struct MPContext *mpctx)
     mp_aframe_get_chmap(out_fmt, &out_channels);
 
     int ao_flags = 0;
-    bool spdif_fallback = af_fmt_is_spdif(out_format) &&
+    bool transcode_fallback = af_fmt_is_spdif(out_format) && ao_c->transcode;
+    bool spdif_fallback = af_fmt_is_spdif(out_format) && !transcode_fallback &&
                           ao_c->spdif_passthrough && !ao_c->spdif_strict;
 
-    if (opts->ao_null_fallback && !spdif_fallback)
+    if (opts->ao_null_fallback && !spdif_fallback && !transcode_fallback)
         ao_flags |= AO_INIT_NULL_FALLBACK;
 
     if (opts->audio_stream_silence)
@@ -576,6 +636,17 @@ static int reinit_audio_filters_and_output(struct MPContext *mpctx)
     }
 
     if (!mpctx->ao) {
+        if (transcode_fallback) {
+            MP_WARN(mpctx, "Output rejected transcoded audio, using PCM.\n");
+            ao_c->transcode_failed = true;
+            if (recreate_audio_filters(mpctx) < 0)
+                goto init_error;
+            reset_audio_state(mpctx);
+            mp_output_chain_reset_harder(ao_c->filter);
+            mp_wakeup_core(mpctx);
+            return 0;
+        }
+
         // If spdif was used, try to fallback to PCM.
         if (spdif_fallback && ao_c->track && ao_c->track->dec) {
             MP_VERBOSE(mpctx, "Falling back to PCM output.\n");
@@ -641,12 +712,11 @@ int init_audio_decoder(struct MPContext *mpctx, struct track *track)
         goto init_error;
 
     if (track->ao_c) {
-        track->ao_c->spdif_passthrough =
-            mp_decoder_wrapper_should_try_passthrough(track->dec);
-        mp_decoder_wrapper_set_spdif_flag(
-            track->dec, track->ao_c->spdif_passthrough);
         track->ao_c->spdif_strict =
             mp_decoder_wrapper_is_strict_passthrough(track->dec);
+        track->ao_c->spdif_passthrough = passthrough_allowed(mpctx, track);
+        mp_decoder_wrapper_set_spdif_flag(
+            track->dec, track->ao_c->spdif_passthrough);
     }
 
     if (!mp_decoder_wrapper_reinit(track->dec))
@@ -729,6 +799,7 @@ void reinit_audio_chain_src(struct MPContext *mpctx, struct track *track)
     ao_c->log = mpctx->log;
     ao_c->filter =
         mp_output_chain_create(mpctx->filter_root, MP_OUTPUT_CHAIN_AUDIO);
+    update_output_caps(mpctx);
     ao_c->spdif_passthrough = true;
     ao_c->last_out_pts = MP_NOPTS_VALUE;
     ao_c->delay = mpctx->opts->audio_delay;
@@ -908,6 +979,11 @@ void reload_audio_output(struct MPContext *mpctx)
 
     ao_reset(mpctx->ao);
     uninit_audio_out(mpctx);
+    bool caps_changed = false;
+    if (mpctx->ao_chain) {
+        mpctx->ao_chain->transcode_failed = false;
+        caps_changed = update_output_caps(mpctx);
+    }
     reinit_audio_filters(mpctx); // mostly to issue refresh seek
 
     struct ao_chain *ao_c = mpctx->ao_chain;
@@ -922,13 +998,18 @@ void reload_audio_output(struct MPContext *mpctx)
     // to PCM again if necessary).
     if (ao_c && ao_c->track) {
         struct mp_decoder_wrapper *dec = ao_c->track->dec;
-        if (dec && ao_c->spdif_failed) {
-            ao_c->spdif_passthrough = true;
+        bool allowed = dec && passthrough_allowed(mpctx, ao_c->track);
+        if (dec && (allowed != ao_c->spdif_passthrough ||
+                    (allowed && caps_changed)))
+        {
+            ao_c->spdif_passthrough = allowed;
             ao_c->spdif_failed = false;
-            mp_decoder_wrapper_set_spdif_flag(ao_c->track->dec, true);
+            mp_decoder_wrapper_set_spdif_flag(ao_c->track->dec, allowed);
             if (!mp_decoder_wrapper_reinit(dec)) {
                 MP_ERR(mpctx, "Error reinitializing audio.\n");
                 error_on_track(mpctx, ao_c->track);
+            } else {
+                recreate_audio_filters(mpctx);
             }
         }
     }
@@ -1034,6 +1115,9 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
     struct MPOpts *opts = mpctx->opts;
 
     if (mpctx->ao && ao_query_and_reset_events(mpctx->ao, AO_EVENT_RELOAD))
+        reload_audio_output(mpctx);
+
+    if (mpctx->ao && mpctx->ao_chain && update_processing(mpctx))
         reload_audio_output(mpctx);
 
     update_throttle(mpctx);

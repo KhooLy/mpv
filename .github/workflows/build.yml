@@ -408,7 +408,7 @@ jobs:
           if brew list ffmpeg &> /dev/null; then brew unlink ffmpeg; fi
           if brew list openssl@1.1 &> /dev/null; then brew rm openssl@1.1; fi
           brew install -q autoconf automake curl pkgconf libtool python freetype fribidi little-cms2 \
-            luajit libass meson rust uchardet mujs molten-vk vulkan-loader vulkan-headers \
+            luajit harfbuzz libunibreak meson rust uchardet mujs molten-vk vulkan-loader vulkan-headers \
             libarchive libbluray libcaca libcdio-paranoia libdvdnav libdvdread libsixel rubberband vapoursynth zimg
           brew install -q --only-dependencies libplacebo
           brew deps ffmpeg-full | grep -v "^libplacebo$" | xargs brew install -q
@@ -559,7 +559,11 @@ jobs:
               gcc \
               git \
               g++ \
-              libass-dev \
+              fontconfig-dev \
+              freetype-dev \
+              fribidi-dev \
+              harfbuzz-dev \
+              libunibreak-dev \
               lua5.2-dev \
               pulseaudio-dev \
               libplacebo-dev \
@@ -794,7 +798,10 @@ jobs:
             ffmpeg:p
             lcms2:p
             libarchive:p
-            libass:p
+            freetype:p
+            fribidi:p
+            harfbuzz:p
+            libunibreak:p
             libcdio-paranoia:p
             libdvdnav:p
             libdvdread:p

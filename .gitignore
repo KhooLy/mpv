@@ -2,6 +2,7 @@
 !/subprojects/packagefiles
 !/subprojects/*.wrap
 /android-build
+/linux-build
 /ios-build
 /ci/android/testapp/.gradle
 /ci/android/testapp/build

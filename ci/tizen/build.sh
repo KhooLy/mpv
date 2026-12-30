@@ -109,8 +109,8 @@ if [ ! -f "$work/ffmpeg/.done" ]; then
             --enable-static --disable-shared --enable-pic --enable-neon \
             --disable-programs --disable-doc --disable-autodetect --disable-devices \
             --enable-version3 --enable-network --enable-mbedtls --enable-libxml2 \
-            --disable-encoders --enable-encoder=mjpeg,png \
-            --disable-muxers --enable-muxer=image2,mjpeg \
+            --disable-encoders --enable-encoder=mjpeg,png,ac3 \
+            --disable-muxers --enable-muxer=image2,mjpeg,spdif \
             --enable-swresample --enable-swscale --enable-avfilter &&
         make -j"$jobs" install)
     touch "$work/ffmpeg/.done"
@@ -171,7 +171,7 @@ meson_dep libass -Dfontconfig=disabled -Ddirectwrite=disabled -Dcoretext=disable
     -Dcheckasm=disabled -Dfuzz=disabled -Drequire-system-font-provider=false \
     "-Dc_args=-march=armv7-a -mfpu=neon -mfloat-abi=softfp -fPIC -D__NO_STRING_INLINES -DASS_EVENT_THREADS -DASS_NV_ARMV7_NOVA=1"
 
-fetch libplacebo https://github.com/haasn/libplacebo.git master
+fetch libplacebo https://github.com/haasn/libplacebo.git master libplacebo-gles-compute.patch
 meson_dep libplacebo -Dtests=false -Ddemos=false -Dbench=false -Dfuzz=false \
     -Dvulkan=disabled -Dopengl=enabled -Dd3d11=disabled -Dshaderc=disabled \
     -Dglslang=disabled -Dlcms=disabled -Dlibdovi=disabled -Dxxhash=disabled \
@@ -181,7 +181,7 @@ static="libxml2.a:libmbedtls.a:libmbedx509.a:libmbedcrypto.a:libstdc++.a"
 [ -f "$work/mpv/build.ninja" ] || meson setup "$work/mpv" "$src" \
     --cross-file "$work/cross.ini" --prefix "$prefix" --libdir lib \
     --buildtype release --default-library shared \
-    -Dlibmpv=true -Dcplayer=false -Dgpl=true -Dbuild-date=false -Dtests=false \
+    -Dass-renderer=libass -Dlibmpv=true -Dcplayer=false -Dgpl=true -Dbuild-date=false -Dtests=false \
     -Dlua=disabled -Djavascript=disabled -Dcplugins=disabled -Diconv=disabled \
     -Dlcms2=disabled -Dlibarchive=disabled -Dlibavdevice=disabled \
     -Dlibbluray=disabled -Ddvdnav=disabled -Ddvda=disabled -Dcdda=disabled -Dlibcurl=disabled \

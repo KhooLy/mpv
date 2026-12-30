@@ -1,4 +1,5 @@
 #include <dlfcn.h>
+#include <math.h>
 
 #include "options/m_config.h"
 #include "options/options.h"
@@ -8,6 +9,9 @@
 
 struct priv {
     struct esplus_sink sink;
+    double latency;
+    double drift;
+    bool tracking;
 };
 
 static void window_size(void *window, int *w, int *h)
@@ -27,6 +31,20 @@ static void window_size(void *window, int *w, int *h)
         *h = gh;
     }
     dlclose(lib);
+}
+
+static double plane_latency(struct mp_log *log)
+{
+    void *lib = dlopen("libavoc.so", RTLD_NOW);
+    int (*get_delay)(int *, int) =
+        lib ? (int (*)(int *, int))dlsym(lib, "avoc_get_delay") : NULL;
+    int ms = 0;
+    if (!get_delay || get_delay(&ms, 2) != 0 || ms < 0 || ms > 500) {
+        mp_warn(log, "The TV does not report its video delay\n");
+        return 0;
+    }
+    mp_verbose(log, "TV video delay: %d ms\n", ms);
+    return ms / 1e3;
 }
 
 static int init(struct ra_hwdec *hw)
@@ -69,6 +87,7 @@ static int init(struct ra_hwdec *hw)
     int w, h;
     window_size(window, &w, &h);
     esplus_set_window(p->sink.session, window, w, h);
+    p->latency = plane_latency(hw->log);
     MP_VERBOSE(hw, "Video plane on window %p (%dx%d)\n", window, w, h);
 
     p->sink.hwctx = (struct mp_hwdec_ctx){
@@ -112,6 +131,22 @@ const struct ra_hwdec_driver ra_hwdec_esplus_tex = {
     .uninit = uninit,
     .mapper = &esplus_tex_mapper,
 };
+static double overlay_pts(struct ra_hwdec *hw, double pts)
+{
+    struct priv *p = hw->priv;
+
+    double t = esplus_rolling_time(p->sink.session);
+    if (t == MP_NOPTS_VALUE || fabs(pts - t) > 1) {
+        p->tracking = false;
+        return pts;
+    }
+    double drift = pts - t;
+    if (!p->tracking || fabs(drift - p->drift) > 0.3)
+        p->drift = drift;
+    p->drift += (drift - p->drift) * 0.05;
+    p->tracking = true;
+    return pts - p->drift - p->latency;
+}
 
 const struct ra_hwdec_driver ra_hwdec_esplus = {
     .name = "esplus",
@@ -121,4 +156,5 @@ const struct ra_hwdec_driver ra_hwdec_esplus = {
     .init = init,
     .uninit = uninit,
     .overlay_frame = overlay_frame,
+    .overlay_pts = overlay_pts,
 };

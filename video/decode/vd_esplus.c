@@ -44,13 +44,20 @@ static const struct {
     int mime;
     const char *bsf;
 } codecs[] = {
+    {"h263", 1, NULL},
+    {"h263p", 1, NULL},
     {"h264", 2, "h264_mp4toannexb"},
     {"hevc", 3, "hevc_mp4toannexb"},
+    {"mpeg1video", 4, NULL},
     {"mpeg2video", 5, NULL},
     {"mpeg4", 6, NULL},
     {"vp8", 7, NULL},
     {"vp9", 8, NULL},
+    {"wmv3", 9, NULL},
+    {"vc1", 9, NULL},
     {"av1", 10, NULL},
+    {"mjpeg", 11, NULL},
+    {"vvc", 12, "vvc_mp4toannexb"},
 };
 
 static void wakeup(void *ctx)
@@ -177,13 +184,72 @@ static bool convert(struct priv *p, struct demux_packet *pkt)
     return ok;
 }
 
+static int hdr10plus_payload(uint8_t *out, int max, const uint8_t *nal, int len)
+{
+    static const uint8_t id[6] = {0xb5, 0x00, 0x3c, 0x00, 0x01, 0x04};
+    uint8_t raw[1024];
+    int n = 0;
+    for (int i = 2; i < len && n < sizeof(raw); i++) {
+        if (i >= 4 && nal[i] == 3 && !nal[i - 1] && !nal[i - 2])
+            continue;
+        raw[n++] = nal[i];
+    }
+    int pos = 0;
+    while (pos + 2 < n) {
+        int type = 0, size = 0;
+        while (pos < n && raw[pos] == 0xff)
+            type += raw[pos++];
+        type += pos < n ? raw[pos++] : 0;
+        while (pos < n && raw[pos] == 0xff)
+            size += raw[pos++];
+        size += pos < n ? raw[pos++] : 0;
+        if (size > n - pos)
+            break;
+        if (type == 4 && size >= sizeof(id) && size <= max &&
+            !memcmp(raw + pos, id, sizeof(id)))
+        {
+            memcpy(out, raw + pos, size);
+            return size;
+        }
+        pos += size;
+    }
+    return 0;
+}
+
+static int find_hdr10plus(uint8_t *out, int max, const uint8_t *data, int len)
+{
+    for (int i = 0; i + 4 < len; i++) {
+        if (data[i] || data[i + 1] || data[i + 2] != 1)
+            continue;
+        const uint8_t *nal = data + i + 3;
+        int type = (nal[0] >> 1) & 0x3f;
+        if (type < 32)
+            break;
+        if (type != 39)
+            continue;
+        int end = i + 3;
+        while (end + 2 < len && (data[end] || data[end + 1] || data[end + 2] > 1))
+            end++;
+        if (end + 2 >= len)
+            end = len;
+        int found = hdr10plus_payload(out, max, nal, data + end - nal);
+        if (found)
+            return found;
+    }
+    return 0;
+}
+
 static enum esplus_submit submit(struct priv *p, struct demux_packet *pkt)
 {
     AVPacket *out = p->use_retimed ? p->retimed : p->out;
     const void *data = p->bsf ? out->data : pkt->buffer;
     int len = p->bsf ? out->size : pkt->len;
     double pts = pkt->pts != MP_NOPTS_VALUE ? pkt->pts : pkt->dts;
-    return esplus_submit(p->esplus, ESPLUS_VIDEO, data, len, pts, pkt->duration);
+    uint8_t hdr10p[512];
+    int hdr10p_len = strcmp(p->codec->codec, "hevc") == 0
+        ? find_hdr10plus(hdr10p, sizeof(hdr10p), data, len) : 0;
+    return esplus_submit(p->esplus, ESPLUS_VIDEO, data, len, pts, pkt->duration,
+                         hdr10p, hdr10p_len);
 }
 
 static void release(void *arg)
@@ -523,6 +589,17 @@ static struct mp_decoder *create(struct mp_filter *parent,
         .fps_num = codec->fps > 0 ? lrint(codec->fps * 1000) : 0,
         .fps_den = codec->fps > 0 ? 1000 : 0,
     };
+    const struct pl_hdr_metadata *hdr = &codec->color.hdr;
+    const float prim[8] = {
+        hdr->prim.red.x, hdr->prim.red.y, hdr->prim.green.x, hdr->prim.green.y,
+        hdr->prim.blue.x, hdr->prim.blue.y, hdr->prim.white.x, hdr->prim.white.y,
+    };
+    memcpy(vi.prim, prim, sizeof(prim));
+    vi.min_luma = hdr->min_luma;
+    vi.max_luma = hdr->max_luma;
+    vi.max_cll = hdr->max_cll;
+    vi.max_fall = hdr->max_fall;
+    vi.full_range = codec->repr.levels == PL_COLOR_LEVELS_FULL;
     if (!p->bsf && codec->extradata_size > 0) {
         vi.codec_data = codec->extradata;
         vi.codec_data_len = codec->extradata_size;

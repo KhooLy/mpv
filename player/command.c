@@ -838,7 +838,6 @@ static int mp_property_watch_progress(void *ctx, struct m_property *prop,
 static int mp_property_platform_caps(void *ctx, struct m_property *prop,
                                      int action, void *arg)
 {
-#if HAVE_ANDROID
     MPContext *mpctx = ctx;
     if (action == M_PROPERTY_GET_TYPE) {
         *(struct m_option *)arg = (struct m_option){.type = CONF_TYPE_NODE};
@@ -847,12 +846,9 @@ static int mp_property_platform_caps(void *ctx, struct m_property *prop,
     if (action != M_PROPERTY_GET)
         return M_PROPERTY_NOT_IMPLEMENTED;
 
-    struct mp_jni_audio_caps ac;
-    mp_jni_audio_caps(mpctx->log, &ac);
-    struct mp_jni_video_caps vc;
-    mp_jni_video_caps(mpctx->log, &vc);
-    float peak;
-    int hdr = mp_jni_display_hdr_types(mpctx->log, &peak);
+    struct ao_caps ac;
+    if (!ao_query_caps(mpctx->global, &ac))
+        return M_PROPERTY_UNAVAILABLE;
 
     struct mpv_node *res = arg;
     node_init(res, MPV_FORMAT_NODE_MAP, NULL);
@@ -864,6 +860,12 @@ static int mp_property_platform_caps(void *ctx, struct m_property *prop,
     node_map_add_flag(a, "truehd", ac.truehd);
     node_map_add_int64(res, "max-channels", ac.max_channels);
     node_map_add_flag(res, "spatial-audio", ac.spatial);
+
+#if HAVE_ANDROID
+    struct mp_jni_video_caps vc;
+    mp_jni_video_caps(mpctx->log, &vc);
+    float peak;
+    int hdr = mp_jni_display_hdr_types(mpctx->log, &peak);
 
     struct mpv_node *d = node_map_add(res, "hdr", MPV_FORMAT_NODE_MAP);
     node_map_add_flag(d, "dolby-vision", hdr & MP_JNI_HDR_DOLBY_VISION);
@@ -885,39 +887,31 @@ static int mp_property_platform_caps(void *ctx, struct m_property *prop,
         if (vc.dv_profiles & (1 << n))
             node_array_add(dv, MPV_FORMAT_INT64)->u.int64 = n;
     }
-    return M_PROPERTY_OK;
-#else
-    return M_PROPERTY_UNAVAILABLE;
 #endif
+    return M_PROPERTY_OK;
 }
 
 static const char *audio_reason(struct MPContext *mpctx, const char *mode,
                                 int src_channels)
 {
     struct ao_chain *ao_c = mpctx->ao_chain;
-#if HAVE_ANDROID
-    struct mp_jni_audio_caps caps;
-    mp_jni_audio_caps(mpctx->log, &caps);
-#endif
     if (strcmp(mode, "passthrough") == 0)
         return "output accepts this codec";
     if (strcmp(mode, "transcode") == 0) {
         if (mpctx->opts->audio_ac3_transcode != 2)
             return "forced by audio-ac3-transcode";
-#if HAVE_ANDROID
-        if (caps.max_channels <= 2)
+        if (ao_c->caps.max_channels <= 2)
             return "output takes AC3 but only stereo PCM";
-#endif
         return "output lacks DTS, likely a TV forwarding over ARC";
     }
-    if (ao_c->spdif_failed)
+    if (ao_c->spdif_failed || ao_c->transcode_failed)
         return "output rejected passthrough";
+    if (ao_c->needs_decoding)
+        return "volume, speed or filters need decoded audio";
     if (src_channels <= 2)
         return "stereo source";
-#if HAVE_ANDROID
-    if (!caps.ac3)
+    if (ao_c->caps.max_channels && !ao_c->caps.ac3)
         return "output accepts no compressed audio";
-#endif
     return "multichannel PCM";
 }
 
@@ -4103,6 +4097,8 @@ static int mp_property_sub_lines(void *ctx, struct m_property *prop,
             node_map_add_double(entry, "start", line->start);
             if (line->end != MP_NOPTS_VALUE)
                 node_map_add_double(entry, "end", line->end);
+            if (line->ass_full)
+                node_map_add_string(entry, "ass-full", line->ass_full);
         }
         talloc_free(lines);
         return M_PROPERTY_OK;
@@ -5126,17 +5122,7 @@ static int set_clipboard(struct MPContext *mpctx, void *arg,
 static int mp_property_thumbnail_info(void *ctx, struct m_property *prop,
                                       int action, void *arg)
 {
-    struct MPContext *mpctx = ctx;
-    switch (action) {
-    case M_PROPERTY_GET_TYPE:
-        *(struct m_option *)arg = (struct m_option){.type = CONF_TYPE_NODE};
-        return M_PROPERTY_OK;
-    case M_PROPERTY_GET:
-    case M_PROPERTY_GET_NODE:
-        return mp_thumbnails_info(mpctx, arg) ? M_PROPERTY_OK
-                                              : M_PROPERTY_UNAVAILABLE;
-    }
-    return M_PROPERTY_NOT_IMPLEMENTED;
+    return mp_thumbnails_info(ctx, action, arg);
 }
 
 static int mp_property_clipboard(void *ctx, struct m_property *prop,

@@ -171,7 +171,7 @@ const struct m_sub_options dec_wrapper_conf = {
         .aspect_method = 2,
         .video_reverse_size = 1 * 1024 * 1024 * 1024,
         .audio_reverse_size = 64 * 1024 * 1024,
-#if HAVE_ANDROID
+#if !HAVE_TIZEN_ESPLUS && !HAVE_WEBOS_STARFISH && !HAVE_AUDIOUNIT
         .audio_spdif = "auto",
 #endif
     },
@@ -195,6 +195,10 @@ struct priv {
 
     struct mp_codec_params *codec;
     struct mp_decoder *decoder;
+    bool video_plane;
+    bool native_audio;
+    char **failed_decoders;
+    int num_failed_decoders;
 
     // Demuxer output.
     struct mp_pin *demux;
@@ -230,7 +234,7 @@ struct priv {
     double start, end;
     struct demux_packet *new_segment;
     struct mp_frame packet;
-    bool packet_fed, preroll_discard;
+    bool packet_fed, eof_fed, preroll_discard;
 
     size_t reverse_queue_byte_size;
     struct mp_frame *reverse_queue;
@@ -371,6 +375,7 @@ static void reset_decoder(struct priv *p)
     p->packets_without_output = 0;
     mp_frame_unref(&p->packet);
     p->packet_fed = false;
+    p->eof_fed = false;
     p->preroll_discard = false;
     talloc_free(p->new_segment);
     p->new_segment = NULL;
@@ -485,24 +490,11 @@ struct mp_decoder_list *audio_decoder_list(void)
     return list;
 }
 
-#if HAVE_AVFOUNDATION
-extern const struct m_sub_options ao_conf;
-
-static bool uses_avfoundation(struct priv *p)
-{
-    struct ao_opts *opts = mp_get_config_group(NULL, p->decf->global, &ao_conf);
-    bool r = opts->audio_driver_list && opts->audio_driver_list[0].name &&
-             strcmp(opts->audio_driver_list[0].name, "avfoundation") == 0;
-    talloc_free(opts);
-    return r;
-}
-#endif
-
 static char *auto_spdif_codecs(struct priv *p)
 {
-#if HAVE_ANDROID
-    struct mp_jni_audio_caps caps;
-    mp_jni_audio_caps(p->log, &caps);
+    struct ao_caps caps;
+    if (!ao_query_caps(p->decf->global, &caps))
+        return NULL;
     char *list = talloc_strdup(NULL, "");
     if (caps.ac3)
         list = talloc_strdup_append(list, "ac3,");
@@ -513,11 +505,6 @@ static char *auto_spdif_codecs(struct priv *p)
     if (caps.truehd)
         list = talloc_strdup_append(list, "truehd,");
     return list;
-#elif HAVE_AVFOUNDATION
-    return uses_avfoundation(p) ? talloc_strdup(NULL, "ac3,eac3") : NULL;
-#else
-    return NULL;
-#endif
 }
 
 static void add_native_audio_decoders(struct mp_decoder_list *list)
@@ -530,11 +517,22 @@ static void add_native_audio_decoders(struct mp_decoder_list *list)
 #endif
 }
 
+static bool has_failed_before(struct priv *p, const char *decoder)
+{
+    for (int n = 0; n < p->num_failed_decoders; n++) {
+        if (strcmp(p->failed_decoders[n], decoder) == 0)
+            return true;
+    }
+    return false;
+}
+
 static bool reinit_decoder(struct priv *p)
 {
     if (p->decoder)
         talloc_free(p->decoder->f);
     p->decoder = NULL;
+    p->video_plane = false;
+    p->native_audio = false;
 
     reset_decoder(p);
     p->has_broken_packet_pts = -10; // needs 10 packets to reach decision
@@ -565,7 +563,7 @@ static bool reinit_decoder(struct priv *p)
             if (p->opts->audio_output_mode == 1 && (!pref || !pref[0]))
                 pref = "ac3,dts,dts-hd,eac3,truehd";
             struct mp_decoder_list *spdif =
-                select_spdif_codec(p->codec->codec, pref);
+                select_spdif_codec(p->codec, pref);
             talloc_free(detected);
             if (spdif->num_entries) {
                 driver = &ad_spdif;
@@ -607,10 +605,20 @@ static bool reinit_decoder(struct priv *p)
 
 #if HAVE_TIZEN_ESPLUS
     if (p->codec->type == STREAM_VIDEO && !list) {
-        p->decoder = vd_esplus.create(p->decf, p->codec, "esplus");
+        p->decoder = vd_mfc.create(p->decf, p->codec, "mfc");
+        if (p->decoder) {
+            p->codec->decoder = talloc_strdup(p->codec, "mfc");
+            p->codec->decoder_desc = talloc_strdup(p->codec, "Tizen MFC hardware decoder");
+            MP_VERBOSE(p, "Selected decoder: mfc\n");
+            update_cached_values(p);
+            return true;
+        }
+        if (!p->decoder && !p->codec->esplus_failed)
+            p->decoder = vd_esplus.create(p->decf, p->codec, "esplus");
         if (p->decoder) {
             p->codec->decoder = talloc_strdup(p->codec, "esplus");
             p->codec->decoder_desc = talloc_strdup(p->codec, "Tizen hardware video plane");
+            p->video_plane = true;
             MP_VERBOSE(p, "Selected decoder: esplus\n");
             update_cached_values(p);
             return true;
@@ -626,6 +634,7 @@ static bool reinit_decoder(struct priv *p)
         if (p->decoder) {
             p->codec->decoder = talloc_strdup(p->codec, "starfish");
             p->codec->decoder_desc = talloc_strdup(p->codec, "webOS hardware video pipeline");
+            p->video_plane = true;
             MP_VERBOSE(p, "Selected decoder: starfish\n");
             update_cached_values(p);
             return true;
@@ -664,6 +673,8 @@ static bool reinit_decoder(struct priv *p)
 
     for (int n = 0; n < list->num_entries; n++) {
         struct mp_decoder_entry *sel = &list->entries[n];
+        if (has_failed_before(p, sel->decoder))
+            continue;
         MP_VERBOSE(p, "Opening decoder %s\n", sel->decoder);
 
         const struct mp_decoder_fns *decoder_driver = driver;
@@ -679,6 +690,9 @@ static bool reinit_decoder(struct priv *p)
 #endif
         p->decoder = decoder_driver->create(p->decf, p->codec, sel->decoder);
         if (p->decoder) {
+            p->native_audio = decoder_driver != driver;
+            if (p->native_audio)
+                mp_filter_set_error_handler(p->decoder->f, p->decf);
             p->codec->decoder = talloc_strdup(p->codec, sel->decoder);
             p->codec->decoder_desc = talloc_strdup(p->codec, sel->desc && sel->desc[0] ? sel->desc : NULL);
             MP_VERBOSE(p, "Selected decoder: %s", sel->decoder);
@@ -743,6 +757,23 @@ bool mp_decoder_wrapper_is_strict_passthrough(struct mp_decoder_wrapper *d)
 {
     struct priv *p = d->f->priv;
     return p->opts->audio_output_mode == 1;
+}
+
+bool mp_audio_output_pcm_only(struct mpv_global *global)
+{
+    struct dec_wrapper_opts *opts = mp_get_config_group(NULL, global, &dec_wrapper_conf);
+    bool r = opts->audio_output_mode == 2;
+    talloc_free(opts);
+    return r;
+}
+
+bool mp_audio_spdif_is_auto(struct mpv_global *global)
+{
+    struct dec_wrapper_opts *opts = mp_get_config_group(NULL, global, &dec_wrapper_conf);
+    bool r = opts->audio_output_mode != 2 && opts->audio_spdif &&
+             strcmp(opts->audio_spdif, "auto") == 0;
+    talloc_free(opts);
+    return r;
 }
 
 bool mp_decoder_wrapper_should_try_passthrough(struct mp_decoder_wrapper *d)
@@ -833,6 +864,12 @@ void mp_decoder_wrapper_set_coverart_flag(struct mp_decoder_wrapper *d, bool c)
     mp_mutex_lock(&p->cache_lock);
     p->attached_picture = c;
     mp_mutex_unlock(&p->cache_lock);
+}
+
+bool mp_decoder_wrapper_is_video_plane(struct mp_decoder_wrapper *d)
+{
+    struct priv *p = d->f->priv;
+    return p->video_plane;
 }
 
 bool mp_decoder_wrapper_get_pts_reset(struct mp_decoder_wrapper *d)
@@ -1581,6 +1618,7 @@ static void feed_packet(struct priv *p)
 
     mp_pin_in_write(p->decoder->f->pins[0], p->packet);
     p->packet_fed = true;
+    p->eof_fed = !packet;
     p->packet = MP_NO_FRAME;
 
     p->packets_without_output += 1;
@@ -1749,6 +1787,23 @@ static void update_queue_config(struct priv *p)
     mp_async_queue_set_config(p->queue, cfg);
 }
 
+static void replace_failed_decoder(struct priv *p)
+{
+    MP_WARN(p, "Decoder %s failed, trying the next one.\n", p->codec->decoder);
+    MP_TARRAY_APPEND(p, p->failed_decoders, p->num_failed_decoders,
+                     talloc_strdup(p, p->codec->decoder));
+
+    struct demux_packet *segment = p->new_segment;
+    struct mp_frame packet = p->eof_fed ? MP_EOF_FRAME : p->packet;
+    p->new_segment = NULL;
+    p->packet = MP_NO_FRAME;
+
+    reinit_decoder(p);
+
+    p->new_segment = segment;
+    p->packet = packet;
+}
+
 static void decf_process(struct mp_filter *f)
 {
     struct priv *p = f->priv;
@@ -1756,6 +1811,9 @@ static void decf_process(struct mp_filter *f)
 
     if (m_config_cache_update(p->opt_cache))
         update_queue_config(p);
+
+    if (p->native_audio && mp_filter_has_failed(p->decoder->f))
+        replace_failed_decoder(p);
 
     feed_packet(p);
     read_frame(p);

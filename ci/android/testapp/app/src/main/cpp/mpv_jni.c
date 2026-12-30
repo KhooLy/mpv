@@ -134,14 +134,12 @@ Java_org_mpv_androidtest_MainActivity_nativeCreate(JNIEnv *env, jclass cls,
         set_option(instance->mpv, "msg-level", "all=info") < 0)
         goto fail;
 
-    if (tone_map_to_sdr || prefer_base_layer) {
-        char lavc_options[96];
-        snprintf(lavc_options, sizeof(lavc_options),
-                 "tone_map_to_sdr=%d,prefer_base_layer=%d",
-                 tone_map_to_sdr ? 1 : 0, prefer_base_layer ? 1 : 0);
-        if (set_option(instance->mpv, "vd-lavc-o", lavc_options) < 0)
-            goto fail;
-    }
+    if (tone_map_to_sdr &&
+        set_option(instance->mpv, "vd-lavc-o", "tone_map_to_sdr=1") < 0)
+        goto fail;
+    if (prefer_base_layer &&
+        set_option(instance->mpv, "hwdec-dolby-vision", "base-layer") < 0)
+        goto fail;
 
     if (extra_opts) {
         const char *opts = (*env)->GetStringUTFChars(env, extra_opts, NULL);

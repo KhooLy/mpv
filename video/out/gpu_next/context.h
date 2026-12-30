@@ -40,6 +40,7 @@ struct gl_next_opts {
     int sub_hdr_peak;
     int image_subs_hdr_peak;
     int border_background;
+    int ass_gpu;
     float background_blur_radius;
     float corner_rounding;
     bool inter_preserve;

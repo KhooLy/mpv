@@ -531,6 +531,7 @@ const struct ao_driver audio_out_wasapi = {
     .description    = "Windows WASAPI audio output (event mode)",
     .name           = "wasapi",
     .init           = init,
+    .get_caps       = wasapi_get_caps,
     .uninit         = uninit,
     .control        = control,
     .reset          = audio_reset,

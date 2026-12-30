@@ -143,6 +143,8 @@ const char *af_fmt_to_str(int format)
     case AF_FORMAT_S_MP3:       return "spdif-mp3";
     case AF_FORMAT_S_TRUEHD:    return "spdif-truehd";
     case AF_FORMAT_S_AAC_RAW:   return "raw-aac";
+    case AF_FORMAT_S_AAC_HE_RAW: return "raw-aac-he";
+    case AF_FORMAT_S_AAC_HE_V2_RAW: return "raw-aac-he-v2";
     case AF_FORMAT_S_MP3_RAW:   return "raw-mp3";
     case AF_FORMAT_S_DOP:       return "dop";
     case AF_FORMAT_DSD:         return "dsd";
@@ -277,7 +279,14 @@ int af_select_best_samplerate(int src_samplerate, const int *available)
 // You get the byte size by multiplying them with sample size and channel count.
 bool af_fmt_is_raw_compressed(int format)
 {
-    return format == AF_FORMAT_S_AAC_RAW || format == AF_FORMAT_S_MP3_RAW;
+    switch (format) {
+    case AF_FORMAT_S_AAC_RAW:
+    case AF_FORMAT_S_AAC_HE_RAW:
+    case AF_FORMAT_S_AAC_HE_V2_RAW:
+    case AF_FORMAT_S_MP3_RAW:
+        return true;
+    }
+    return false;
 }
 
 int af_format_sample_alignment(int format)
@@ -291,6 +300,8 @@ int af_format_sample_alignment(int format)
     case AF_FORMAT_S_MP3:       return 4608 / 4;
     case AF_FORMAT_S_TRUEHD:    return 61440 / 16;
     case AF_FORMAT_S_AAC_RAW:   return 1024;
+    case AF_FORMAT_S_AAC_HE_RAW:
+    case AF_FORMAT_S_AAC_HE_V2_RAW: return 2048;
     case AF_FORMAT_S_MP3_RAW:   return 576;
     default:                    return 1;
     }

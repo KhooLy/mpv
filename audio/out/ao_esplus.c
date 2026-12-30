@@ -12,6 +12,8 @@
 
 #define BUFFER_SECS 0.5
 #define MAX_QUEUED 4
+#define IEC61937_HEADER 4
+#define PASSTHROUGH_CHANNELS 6
 
 struct priv {
     struct esplus *esplus;
@@ -22,7 +24,27 @@ struct priv {
     double media_end;   // where the last packet ended in the file
     bool own_time;      // time stamps count the sound, not the file
     bool playing;
+    enum esplus_audio_codec codec;
+    uint8_t *bitstream;
 };
+
+static int unwrap_burst(struct ao *ao, const uint16_t *burst, int bytes)
+{
+    struct priv *p = ao->priv;
+
+    if (bytes < IEC61937_HEADER * 2 || burst[0] != 0xf872 || burst[1] != 0x4e1f)
+        return 0;
+    int len = p->codec == ESPLUS_AC3 ? burst[3] / 8 : burst[3];
+    if (len <= 0 || len > bytes - IEC61937_HEADER * 2)
+        return 0;
+    MP_TARRAY_GROW(p, p->bitstream, len + 1);
+    for (int n = 0; n < (len + 1) / 2; n++) {
+        uint16_t word = burst[IEC61937_HEADER + n];
+        p->bitstream[n * 2] = word >> 8;
+        p->bitstream[n * 2 + 1] = word & 0xff;
+    }
+    return len;
+}
 
 static void wakeup(void *ctx)
 {
@@ -60,8 +82,14 @@ static void drain_queue(struct ao *ao)
         double len = frame_secs(ao, f);
         uint8_t **data = mp_aframe_get_data_ro(f);
         int bytes = mp_aframe_get_size(f) * ao->sstride;
-        enum esplus_submit r = esplus_submit(p->esplus, ESPLUS_AUDIO, data[0], bytes,
-                                             pts, len);
+        const void *packet = data[0];
+        if (p->codec == ESPLUS_AC3 || p->codec == ESPLUS_EAC3) {
+            bytes = unwrap_burst(ao, packet, bytes);
+            packet = p->bitstream;
+        }
+        enum esplus_submit r = bytes ?
+            esplus_submit(p->esplus, ESPLUS_AUDIO, packet, bytes, pts, len, NULL, 0) :
+            ESPLUS_ERROR;
         if (r == ESPLUS_AGAIN)
             return;
         if (r == ESPLUS_OK && pts != MP_NOPTS_VALUE) {
@@ -86,6 +114,7 @@ static void clear_queue(struct priv *p)
 static int init(struct ao *ao)
 {
     struct priv *p = ao->priv;
+    int channels = PASSTHROUGH_CHANNELS;
 
     // MPV_ESPLUS_AUDIO=surround (Nuvio's "Surround (lossless)"): mpv decodes
     // (TrueHD and DTS-HD MA losslessly) and the TV gets up to 7.1 PCM, 24-bit
@@ -95,22 +124,38 @@ static int init(struct ao *ao)
     int max_ch = 2, bits = 16;
     if (surround)
         esplus_audio_limits(&max_ch, &bits);
+    bool spdif = af_fmt_is_spdif(ao->format);
     int rate = ao->samplerate;
     if (!surround || (rate != 44100 && rate != 48000 && rate != 96000))
         rate = 48000;
 
     struct mp_chmap_sel sel = {0};
-    static const char *const maps[] = {"7.1", "5.1(side)", "5.1"};
-    for (int n = 0; n < MP_ARRAY_SIZE(maps); n++) {
-        struct mp_chmap m;
-        if (mp_chmap_from_str(&m, bstr0(maps[n])) && m.num <= max_ch)
-            mp_chmap_sel_add_map(&sel, &m);
+    if (spdif) {
+        if (ao->format == AF_FORMAT_S_AC3) {
+            p->codec = ESPLUS_AC3;
+        } else if (ao->format == AF_FORMAT_S_EAC3) {
+            p->codec = ESPLUS_EAC3;
+        } else {
+            return -1;
+        }
+        mp_chmap_sel_add_map(&sel, &(struct mp_chmap)MP_CHMAP_INIT_STEREO);
+    } else {
+        static const char *const maps[] = {"7.1", "5.1(side)", "5.1"};
+        for (int n = 0; n < MP_ARRAY_SIZE(maps); n++) {
+            struct mp_chmap m;
+            if (mp_chmap_from_str(&m, bstr0(maps[n])) && m.num <= max_ch)
+                mp_chmap_sel_add_map(&sel, &m);
+        }
+        mp_chmap_sel_add_map(&sel, &(struct mp_chmap)MP_CHMAP_INIT_STEREO);
     }
-    mp_chmap_sel_add_map(&sel, &(struct mp_chmap)MP_CHMAP_INIT_STEREO);
     if (!ao_chmap_sel_adjust2(ao, &sel, &ao->channels, false))
         return -1;
-    ao->format = bits == 32 ? AF_FORMAT_S32 : AF_FORMAT_S16;
-    ao->samplerate = rate;
+    if (!spdif) {
+        ao->format = bits == 32 ? AF_FORMAT_S32 : AF_FORMAT_S16;
+        ao->samplerate = rate;
+        p->codec = bits == 32 ? ESPLUS_PCM_S32 : ESPLUS_PCM_S16;
+        channels = ao->channels.num;
+    }
     ao->device_buffer = BUFFER_SECS * ao->samplerate;
     p->start_pts = p->end_pts = MP_NOPTS_VALUE;
 
@@ -118,16 +163,17 @@ static int init(struct ao *ao)
     if (!p->esplus)
         return -1;
     esplus_set_wakeup(p->esplus, ESPLUS_AUDIO, wakeup, ao);
-    bool ok = esplus_audio_open(p->esplus, ao->samplerate, ao->channels.num, bits);
-    if (!ok && (ao->channels.num > 2 || bits != 16 || rate != 48000)) {
+    bool ok = esplus_audio_open(p->esplus, p->codec, spdif ? 48000 : ao->samplerate, channels);
+    if (!ok && !spdif && (channels > 2 || bits != 16 || rate != 48000)) {
         // Refused at once (not at prepare): plain stereo as before.
         MP_WARN(ao, "the TV refused %d channels %d-bit %d Hz: stereo 16-bit 48 kHz\n",
-                ao->channels.num, bits, rate);
+                channels, bits, rate);
         ao->channels = (struct mp_chmap)MP_CHMAP_INIT_STEREO;
         ao->format = AF_FORMAT_S16;
         ao->samplerate = 48000;
         ao->device_buffer = BUFFER_SECS * ao->samplerate;
-        ok = esplus_audio_open(p->esplus, 48000, 2, 16);
+        p->codec = ESPLUS_PCM_S16;
+        ok = esplus_audio_open(p->esplus, p->codec, 48000, 2);
     }
     if (!ok) {
         esplus_set_wakeup(p->esplus, ESPLUS_AUDIO, NULL, NULL);
@@ -203,7 +249,8 @@ static void get_state(struct ao *ao, struct mp_pcm_state *state)
     double queued = 0;
     for (int n = 0; n < p->num_queued; n++)
         queued += frame_secs(ao, p->queue[n]);
-    if (p->end_pts != MP_NOPTS_VALUE) {
+    bool starved = !p->num_queued && esplus_audio_starved(p->esplus);
+    if (p->end_pts != MP_NOPTS_VALUE && !starved) {
         double now = esplus_time(p->esplus);
         if (now == MP_NOPTS_VALUE)
             now = p->start_pts;
@@ -218,11 +265,18 @@ static void get_state(struct ao *ao, struct mp_pcm_state *state)
         (queued > 0.005 || !esplus_started(p->esplus));
 }
 
+static bool get_caps(struct ao *ao, struct ao_caps *caps)
+{
+    *caps = (struct ao_caps){.ac3 = true, .eac3 = true, .max_channels = 8};
+    return true;
+}
+
 const struct ao_driver audio_out_esplus = {
     .description = "Tizen esplusplayer",
     .name = "esplus",
     .write_frames = true,
     .init = init,
+    .get_caps = get_caps,
     .uninit = uninit,
     .reset = reset,
     .start = start,

@@ -60,6 +60,12 @@ void mp_sub_packer_pack_nv(struct mp_sub_packer *p, const struct nv_part *parts,
                            struct sub_bitmaps *out);
 #endif
 
+#if HAVE_ASS_PICTURES
+void mp_sub_packer_pack_pictures(struct mp_sub_packer *p, ASS_Picture *pictures,
+                                 ASS_Image *images, bool changed, bool video_color_space,
+                                 struct sub_bitmaps *out);
+#endif
+
 #if HAVE_SUBRANDR
 struct sbr_instanced_raster_pass;
 void mp_sub_packer_pack_sbr(struct mp_sub_packer *p, struct sbr_instanced_raster_pass *pass,

@@ -53,6 +53,7 @@
 #include "misc/node.h"
 #include "misc/path_utils.h"
 #include "misc/thread_tools.h"
+#include "options/m_property.h"
 #include "options/options.h"
 #include "options/path.h"
 #include "video/mp_image.h"
@@ -119,6 +120,9 @@ struct thumbnailer {
 
     size_t slot_size;
     struct mp_sws_context *out_sws;
+    enum pl_color_system sys;
+    char *cache;
+    int cached;
     int workers;
     mp_thread *threads;
     int nthreads;
@@ -268,10 +272,26 @@ static uint8_t *scale_frame(struct thumbnailer *t, struct mp_sws_context *sws,
     struct mp_image *src = mp_image_from_av_frame(frame);
     if (!src)
         return NULL;
+    if (thumb_hdr_prepare(src)) {
+        struct mp_image *sdr = thumb_hdr_to_sdr(sws, src, t->w, t->h);
+        talloc_free(src);
+        if (!sdr)
+            return NULL;
+        src = sdr;
+    }
+    mp_image_params_guess_csp(&src->params);
+    enum pl_color_system sys = src->params.repr.sys;
+    if (!pl_color_system_is_ycbcr_like(sys) || sys == PL_COLOR_SYSTEM_DOLBYVISION)
+        sys = PL_COLOR_SYSTEM_BT_601;
     struct mp_image *dst = mp_image_alloc(IMGFMT_420P, t->w, t->h);
     uint8_t *buf = NULL;
+    if (dst)
+        dst->params.repr.sys = sys;
     if (dst && mp_sws_scale(sws, dst, src) >= 0) {
-        buf = talloc_size(t, t->slot_size);
+        mp_mutex_lock(&t->lock);
+        t->sys = sys;
+        mp_mutex_unlock(&t->lock);
+        buf = talloc_size(NULL, t->slot_size);
         uint8_t *p = buf;
         for (int n = 0; n < 3; n++) {
             int pw = n ? t->w / 2 : t->w, ph = n ? t->h / 2 : t->h;
@@ -816,7 +836,9 @@ got:;
     AVFrame *src = frame;
     if (frame->hw_frames_ctx) {
         src = av_frame_alloc();
-        if (!src || av_hwframe_transfer_data(src, frame, 0) < 0) {
+        if (!src || av_hwframe_transfer_data(src, frame, 0) < 0 ||
+            av_frame_copy_props(src, frame) < 0)
+        {
             av_frame_free(&src);
             av_frame_unref(frame);
             return NULL;
@@ -1099,7 +1121,7 @@ static void work(struct thumbnailer *t, struct worker *w)
             break;
         }
         t->state[i] = buf ? SLOT_DONE : SLOT_FAILED;
-        t->slots[i] = buf;
+        t->slots[i] = talloc_steal(t->slots, buf);
         if (buf) {
             t->resident++;
             while (t->resident > t->cap)
@@ -1150,11 +1172,108 @@ static MP_THREAD_VOID worker_thread(void *arg)
     MP_THREAD_RETURN();
 }
 
+static struct thumb_sheets sheets_of(struct thumbnailer *t)
+{
+    return (struct thumb_sheets){
+        .interval = t->interval, .width = t->width, .max_count = t->max_count,
+        .keyframes = t->keyframes, .w = t->w, .h = t->h, .count = t->count,
+        .sys = t->sys, .step = t->step, .times = t->times, .slots = t->slots,
+    };
+}
+
+struct cache_job {
+    struct thumb_sheets sheets;
+    char *path;
+};
+
+static MP_THREAD_VOID cache_thread(void *arg)
+{
+    struct cache_job *job = arg;
+    mp_thread_set_name("thumb-cache");
+    lower_priority();
+    thumb_sheets_save(&job->sheets, job->path, NULL);
+    talloc_free(job);
+    MP_THREAD_RETURN();
+}
+
+static void cache_store(struct thumbnailer *t)
+{
+    if (!t->cache || t->resident <= t->cached)
+        return;
+    struct thumb_sheets sheets = sheets_of(t);
+    double start = mp_time_sec();
+    if (thumb_sheets_save(&sheets, t->cache, t->cancel)) {
+        MP_VERBOSE(t, "Stored %d thumbnails in %.2fs\n", t->resident, mp_time_sec() - start);
+        return;
+    }
+    if (!mp_cancel_test(t->cancel)) {
+        MP_WARN(t, "Could not write %s\n", t->cache);
+        return;
+    }
+    struct cache_job *job = talloc_zero(NULL, struct cache_job);
+    job->sheets = sheets;
+    job->path = talloc_steal(job, t->cache);
+    talloc_steal(job, t->slots);
+    talloc_steal(job, t->times);
+    mp_thread thread;
+    if (mp_thread_create(&thread, cache_thread, job)) {
+        talloc_free(job);
+        return;
+    }
+    mp_thread_detach(thread);
+}
+
+static struct thumb_sheets *cache_load(struct thumbnailer *t)
+{
+    if (!t->cache)
+        return NULL;
+    struct thumb_sheets *s = thumb_sheets_load(t->cache, t->memory > 0 ? t->memory : slot_budget());
+    if (s && (s->interval != t->interval || s->width != t->width ||
+              s->max_count != t->max_count || s->keyframes != t->keyframes))
+        TA_FREEP(&s);
+    return s;
+}
+
+static void cache_adopt(struct thumbnailer *t, struct thumb_sheets *s)
+{
+    t->slots = talloc_steal(t, s->slots);
+    for (int i = 0; i < t->count; i++) {
+        if (t->slots[i])
+            t->state[i] = SLOT_DONE;
+    }
+    t->sys = s->sys;
+    t->done = t->resident = t->cached = s->present;
+    MP_VERBOSE(t, "Loaded %d of %d thumbnails from the cache\n", t->done, t->count);
+}
+
+static bool cache_complete(struct thumbnailer *t, struct thumb_sheets *s)
+{
+    if (!s || s->present < s->count)
+        return false;
+    t->w = s->w;
+    t->h = s->h;
+    t->slot_size = s->w * s->h * 3 / 2;
+    t->step = s->step;
+    t->times = talloc_steal(t, s->times);
+    t->count = t->cap = s->count;
+    t->state = talloc_zero_array(t, uint8_t, t->count);
+    cache_adopt(t, s);
+    mp_mutex_lock(&t->lock);
+    t->ready = true;
+    t->changed = true;
+    mp_mutex_unlock(&t->lock);
+    return true;
+}
+
 static MP_THREAD_VOID thumbnail_thread(void *arg)
 {
     struct thumbnailer *t = arg;
     mp_thread_set_name("thumbnail");
     lower_priority();
+
+    struct thumb_sheets *cached = cache_load(t);
+    if (cache_complete(t, cached))
+        goto out;
 
     mp_stream_lavf_set_thread_headers(t->headers);
     net_setup(t);
@@ -1203,6 +1322,9 @@ static MP_THREAD_VOID thumbnail_thread(void *arg)
         worker_close(&w);
         goto out;
     }
+    if (cached && cached->w == t->w && cached->h == t->h && cached->count == t->count &&
+        !cached->times == !t->times && fabs(cached->step - t->step) < 0.01)
+        cache_adopt(t, cached);
     if (t->state[0] != SLOT_EMPTY)
         talloc_free(grab(t, w.d, w.fc, w.sh, w.avctx, w.sws, w.pkt, w.frame, 0));
 
@@ -1224,8 +1346,10 @@ static MP_THREAD_VOID thumbnail_thread(void *arg)
         mp_thread_join(t->threads[n]);
     MP_VERBOSE(t, "Done in %.2fs\n", mp_time_sec() - start);
     worker_close(&w);
+    cache_store(t);
 
 out:
+    talloc_free(cached);
     avformat_close_input(&t->fc);
     mp_mutex_lock(&t->lock);
     t->finished = true;
@@ -1259,6 +1383,8 @@ void mp_thumbnails_start(struct MPContext *mpctx)
     t->sweep = opts->thumbnail_sweep;
     t->keyframes = opts->thumbnail_keyframes;
     t->delay = opts->thumbnail_delay;
+    if (opts->thumbnail_cache && opts->thumbnail_cache[0])
+        t->cache = mp_get_user_path(t, mpctx->global, opts->thumbnail_cache);
     t->eager = t->delay <= 0;
     t->headers = NULL;
     for (int n = 0; opts->thumbnail_headers && opts->thumbnail_headers[n]; n++) {
@@ -1376,23 +1502,23 @@ void mp_thumbnails_update(struct MPContext *mpctx)
         mp_notify_property(mpctx, "thumbnail-info");
 }
 
-bool mp_thumbnails_info(struct MPContext *mpctx, struct mpv_node *res)
+int mp_thumbnails_info(struct MPContext *mpctx, int action, void *arg)
 {
     struct thumbnailer *t = mpctx->thumbnailer;
     if (!t)
-        return false;
+        return M_PROPERTY_UNAVAILABLE;
     mp_mutex_lock(&t->lock);
     bool ready = t->ready;
-    if (ready) {
-        node_init(res, MPV_FORMAT_NODE_MAP, NULL);
-        node_map_add_int64(res, "w", t->w);
-        node_map_add_int64(res, "h", t->h);
-        node_map_add_int64(res, "count", t->cap);
-        node_map_add_int64(res, "done", t->done);
-        node_map_add_double(res, "interval", t->step);
-    }
+    struct m_sub_property props[] = {
+        {"w",        SUB_PROP_INT64(t->w)},
+        {"h",        SUB_PROP_INT64(t->h)},
+        {"count",    SUB_PROP_INT64(t->cap)},
+        {"done",     SUB_PROP_INT64(t->done)},
+        {"interval", SUB_PROP_DOUBLE(t->step)},
+        {0}
+    };
     mp_mutex_unlock(&t->lock);
-    return ready;
+    return ready ? m_property_read_sub(props, action, arg) : M_PROPERTY_UNAVAILABLE;
 }
 
 void cmd_thumbnail(void *p)
@@ -1443,6 +1569,7 @@ void cmd_thumbnail(void *p)
     src.stride[1] = t->w / 2;
     src.planes[2] = src.planes[1] + t->w / 2 * t->h / 2;
     src.stride[2] = t->w / 2;
+    src.params.repr.sys = t->sys;
     mp_image_params_guess_csp(&src.params);
 
     struct mp_image *img = mp_image_alloc(IMGFMT_BGRA, t->w, t->h);

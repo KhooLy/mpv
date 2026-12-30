@@ -64,6 +64,8 @@ struct priv {
     bool cfg_offload;
     bool offload;
     bool raw;
+    uint8_t header[8];
+    int header_len;
     int burst_left;
     int payload_left;
 
@@ -225,6 +227,8 @@ static struct JNIAudioFormat {
     jint ENCODING_PCM_FLOAT;
     jint ENCODING_IEC61937;
     jint ENCODING_AAC_LC;
+    jint ENCODING_AAC_HE_V1;
+    jint ENCODING_AAC_HE_V2;
     jint ENCODING_MP3;
     jint CHANNEL_OUT_MONO;
     jint CHANNEL_OUT_STEREO;
@@ -242,6 +246,8 @@ static const struct MPJniField AudioFormat_mapping[] = {
     {"ENCODING_PCM_FLOAT", "I", MP_JNI_STATIC_FIELD_AS_INT, OFFSET(ENCODING_PCM_FLOAT), 1},
     {"ENCODING_IEC61937", "I", MP_JNI_STATIC_FIELD_AS_INT, OFFSET(ENCODING_IEC61937), 0},
     {"ENCODING_AAC_LC", "I", MP_JNI_STATIC_FIELD_AS_INT, OFFSET(ENCODING_AAC_LC), 0},
+    {"ENCODING_AAC_HE_V1", "I", MP_JNI_STATIC_FIELD_AS_INT, OFFSET(ENCODING_AAC_HE_V1), 0},
+    {"ENCODING_AAC_HE_V2", "I", MP_JNI_STATIC_FIELD_AS_INT, OFFSET(ENCODING_AAC_HE_V2), 0},
     {"ENCODING_MP3", "I", MP_JNI_STATIC_FIELD_AS_INT, OFFSET(ENCODING_MP3), 0},
     {"CHANNEL_OUT_MONO", "I", MP_JNI_STATIC_FIELD_AS_INT, OFFSET(CHANNEL_OUT_MONO), 1},
     {"CHANNEL_OUT_STEREO", "I", MP_JNI_STATIC_FIELD_AS_INT, OFFSET(CHANNEL_OUT_STEREO), 1},
@@ -599,7 +605,7 @@ static double AudioTrack_getLatency(struct ao *ao)
     if (!p->timestamp_set &&
         p->format != AudioFormat.ENCODING_IEC61937)
         delay += (double)MP_JNI_CALL_INT(p->audiotrack, AudioTrack.getLatency)/1000.0;
-    double limit = p->raw ? 10.0 : 2.0;
+    double limit = p->raw ? 30.0 : 2.0;
     if (delay > limit) {
         //MP_WARN(ao, "getLatency: written=%u playhead=%u diff=%u delay=%f\n", p->written_frames, playhead, diff, delay);
         p->timestamp_fetched = 0;
@@ -616,19 +622,27 @@ static int unpack_raw(struct ao *ao, int len)
     int pos = 0;
     while (pos < len) {
         if (!p->burst_left) {
-            if (len - pos < 8) {
-                pos = len;
+            int part = MPMIN(8 - p->header_len, len - pos);
+            memcpy(p->header + p->header_len, buf + pos, part);
+            p->header_len += part;
+            pos += part;
+            if (p->header_len < 8)
                 break;
+            p->header_len = 0;
+
+            int64_t size = AV_RL32(p->header);
+            int64_t samples = AV_RL32(p->header + 4);
+            int64_t burst = samples * ao->sstride;
+            if (size && size + 8 <= burst && samples <= ao->samplerate) {
+                p->burst_left = burst - 8;
+                p->payload_left = size;
+            } else if (ao->sstride < 8) {
+                p->header_len = 8 - ao->sstride;
+                memmove(p->header, p->header + ao->sstride, p->header_len);
+            } else {
+                p->burst_left = ao->sstride - 8;
+                p->payload_left = 0;
             }
-            int size = AV_RL32(buf + pos);
-            int samples = AV_RL32(buf + pos + 4);
-            if (!samples || size + 8 > samples * ao->sstride) {
-                pos += ao->sstride;
-                continue;
-            }
-            p->burst_left = samples * ao->sstride - 8;
-            p->payload_left = size;
-            pos += 8;
         }
         int n = MPMIN(p->burst_left, len - pos);
         int copy = MPMIN(p->payload_left, n);
@@ -813,6 +827,17 @@ static void uninit(struct ao *ao)
     uninit_jni(ao);
 }
 
+static jint raw_encoding(int format)
+{
+    switch (format) {
+    case AF_FORMAT_S_AAC_RAW:       return AudioFormat.ENCODING_AAC_LC;
+    case AF_FORMAT_S_AAC_HE_RAW:    return AudioFormat.ENCODING_AAC_HE_V1;
+    case AF_FORMAT_S_AAC_HE_V2_RAW: return AudioFormat.ENCODING_AAC_HE_V2;
+    case AF_FORMAT_S_MP3_RAW:       return AudioFormat.ENCODING_MP3;
+    }
+    return 0;
+}
+
 static int init(struct ao *ao)
 {
     struct priv *p = ao->priv;
@@ -828,10 +853,9 @@ static int init(struct ao *ao)
 
     if (af_fmt_is_raw_compressed(ao->format)) {
         p->raw = true;
-        p->format = ao->format == AF_FORMAT_S_AAC_RAW ?
-                    AudioFormat.ENCODING_AAC_LC : AudioFormat.ENCODING_MP3;
+        p->format = raw_encoding(ao->format);
         if (!p->format || !AudioTrack.writeBufferV21)
-            return -1;
+            goto error;
     } else if (af_fmt_is_spdif(ao->format)) {
         p->format = AudioFormat.ENCODING_IEC61937;
         if (!p->format || !AudioTrack.writeShortV23) {
@@ -888,8 +912,10 @@ static int init(struct ao *ao)
     };
     static_assert(MP_ARRAY_SIZE(layout_map) == MP_ARRAY_SIZE(layouts), "");
     if (p->raw) {
-        p->channel_config = AudioFormat.CHANNEL_OUT_STEREO;
-        mp_chmap_from_channels(&ao->channels, 2);
+        if (ao->channels.num < MP_ARRAY_SIZE(layout_map))
+            p->channel_config = layout_map[ao->channels.num];
+        if (!p->channel_config)
+            goto error;
     } else if (p->format == AudioFormat.ENCODING_IEC61937) {
         if (ao->channels.num == 8 && AudioFormat.CHANNEL_OUT_7POINT1_SURROUND) {
             p->channel_config = AudioFormat.CHANNEL_OUT_7POINT1_SURROUND;
@@ -932,8 +958,9 @@ static int init(struct ao *ao)
     }
 
     if (p->raw) {
-        p->size = (int)(0.5 * p->samplerate) * 4;
-        ao->device_buffer = p->size / 4;
+        int frame = af_fmt_to_bytes(ao->format) * ao->channels.num;
+        ao->device_buffer = 0.5 * p->samplerate;
+        p->size = ao->device_buffer * frame;
     } else {
         jint buffer_size = MP_JNI_CALL_STATIC_INT(
             AudioTrack.clazz,
@@ -1029,7 +1056,7 @@ static void stop(struct ao *ao)
     p->playhead_offset = 0;
     p->reset_pending = true;
     p->written_frames = 0;
-    p->burst_left = p->payload_left = 0;
+    p->header_len = p->burst_left = p->payload_left = 0;
     p->timestamp_fetched = 0;
     p->timestamp_set = false;
 }

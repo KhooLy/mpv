@@ -61,6 +61,9 @@ int mp_decoder_wrapper_get_jump_lead(struct mp_decoder_wrapper *d);
 
 double mp_decoder_wrapper_get_container_fps(struct mp_decoder_wrapper *d);
 
+bool mp_audio_output_pcm_only(struct mpv_global *global);
+bool mp_audio_spdif_is_auto(struct mpv_global *global);
+
 // Whether to prefer spdif wrapper over real decoders on next reinit.
 void mp_decoder_wrapper_set_spdif_flag(struct mp_decoder_wrapper *d, bool spdif);
 
@@ -69,6 +72,8 @@ void mp_decoder_wrapper_set_coverart_flag(struct mp_decoder_wrapper *d, bool c);
 
 // True if a pts reset was observed (audio only, heuristic).
 bool mp_decoder_wrapper_get_pts_reset(struct mp_decoder_wrapper *d);
+
+bool mp_decoder_wrapper_is_video_plane(struct mp_decoder_wrapper *d);
 
 void mp_decoder_wrapper_set_play_dir(struct mp_decoder_wrapper *d, int dir);
 
@@ -129,6 +134,7 @@ extern const struct mp_decoder_fns ad_lavc;
 extern const struct mp_decoder_fns ad_spdif;
 extern const struct mp_decoder_fns vd_apple_native;
 extern const struct mp_decoder_fns vd_esplus;
+extern const struct mp_decoder_fns vd_mfc;
 extern const struct mp_decoder_fns vd_starfish;
 extern const struct mp_decoder_fns ad_starfish;
 #if HAVE_AVFOUNDATION
@@ -150,7 +156,7 @@ void lavc_process(struct mp_filter *f, struct lavc_state *state,
                   int (*receive)(struct mp_filter *f, struct mp_frame *res));
 
 // ad_spdif.c
-struct mp_decoder_list *select_spdif_codec(const char *codec, const char *pref);
+struct mp_decoder_list *select_spdif_codec(struct mp_codec_params *c, const char *pref);
 
 // ad_dsd.c
 struct mp_decoder_list *select_dsd_codec(const char *codec, const char *pref);

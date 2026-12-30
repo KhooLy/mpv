@@ -458,6 +458,7 @@ const struct ao_driver audio_out_coreaudio_exclusive = {
     .name      = "coreaudio_exclusive",
     .uninit    = uninit,
     .init      = init,
+    .get_caps  = ca_get_caps,
     .reset     = audio_pause,
     .start     = audio_resume,
     .list_devs = ca_get_device_list,

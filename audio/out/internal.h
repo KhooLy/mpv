@@ -195,6 +195,11 @@ struct ao_driver {
     int (*hotplug_init)(struct ao *ao);
     void (*hotplug_uninit)(struct ao *ao);
 
+    // Report what the selected device accepts, without init() or hotplug_init()
+    // having been called. Must release everything it opens. Returns false if
+    // the driver is not usable or the device can't be queried.
+    bool (*get_caps)(struct ao *ao, struct ao_caps *caps);
+
     // For option parsing (see vo.h)
     int priv_size;
     const void *priv_defaults;

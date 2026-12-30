@@ -513,11 +513,18 @@ static void uninit(struct ao *ao)
 
 #define OPT_BASE_STRUCT struct priv
 
+static bool get_caps(struct ao *ao, struct ao_caps *caps)
+{
+    *caps = (struct ao_caps){.ac3 = true, .eac3 = true, .max_channels = 8};
+    return true;
+}
+
 const struct ao_driver audio_out_avfoundation = {
     .description    = "AVFoundation AVSampleBufferAudioRenderer",
     .name           = "avfoundation",
     .uninit         = uninit,
     .init           = init,
+    .get_caps       = get_caps,
     .control        = control,
     .reset          = stop,
     .start          = start,

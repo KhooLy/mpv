@@ -25,6 +25,11 @@
 #include <libavutil/imgutils.h>
 #include <libavutil/intreadwrite.h>
 
+#include "config.h"
+#if HAVE_ZLIB
+#include <zlib.h>
+#endif
+
 #include "common/av_common.h"
 #include "common/common.h"
 #include "demux.h"
@@ -52,6 +57,7 @@ void demux_packet_unref_contents(struct demux_packet *dp)
         dp->buffer = NULL;
         dp->len = 0;
         dp->is_wrapped_avframe = false;
+        dp->is_packed = false;
     }
 }
 
@@ -196,6 +202,7 @@ void demux_packet_copy_attribs(struct demux_packet *dst, struct demux_packet *sr
     dst->duration = src->duration;
     dst->pos = src->pos;
     dst->is_wrapped_avframe = src->is_wrapped_avframe;
+    dst->is_packed = src->is_packed;
     dst->segmented = src->segmented;
     dst->start = src->start;
     dst->end = src->end;
@@ -219,6 +226,30 @@ struct demux_packet *demux_copy_packet(struct demux_packet_pool *pool, struct de
         return NULL;
     demux_packet_copy_attribs(new, dp);
     return new;
+}
+
+bstr demux_packet_inflate(void *ta_parent, struct demux_packet *dp)
+{
+    bstr res = {0};
+#if HAVE_ZLIB
+    z_stream z = {.next_in = dp->buffer, .avail_in = dp->len};
+    if (inflateInit(&z) != Z_OK)
+        return res;
+    int status = Z_OK;
+    while (status == Z_OK && z.total_out < INT_MAX / 2) {
+        MP_TARRAY_GROW(ta_parent, res.start, z.total_out + dp->len);
+        z.next_out = res.start + z.total_out;
+        z.avail_out = MP_TALLOC_AVAIL(res.start) - z.total_out;
+        status = inflate(&z, Z_NO_FLUSH);
+    }
+    res.len = z.total_out;
+    inflateEnd(&z);
+    if (status != Z_STREAM_END) {
+        talloc_free(res.start);
+        res = (bstr){0};
+    }
+#endif
+    return res;
 }
 
 #define ROUND_ALLOC(s) MP_ALIGN_UP((s), 16)

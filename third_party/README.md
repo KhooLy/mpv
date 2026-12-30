@@ -16,11 +16,12 @@ behavior:
   and `MediaCodecUtil.getAlternativeCodecMimeType()`: `video/dolby-vision`
   is tried first, with the Android DV profile in the `MediaFormat`. Only
   profiles 4 and 8 (HEVC), 9 (AVC) and 10 (AV1, except full-range PQ) have a
-  base-layer alternative. Profiles 5 and 7 never fall back, since their base
-  layer is not a displayable stream;
-- `prefer_base_layer` goes straight to that alternative decoder, as Media3
-  does when the display does not advertise Dolby Vision. mpv sets it
-  automatically on Android after querying the default display;
+  base-layer alternative. Unlike Media3, profile 7 also falls back to HEVC when
+  the stream signals a compatible base layer. Profile 5 never falls back on its
+  own, since its base layer is not a displayable stream;
+- `dovi_mode=base_layer` goes straight to that alternative decoder, as Media3
+  does when the display does not advertise Dolby Vision. mpv sets `dovi_mode`
+  from `--hwdec-dolby-vision` and the capabilities of the default display;
 - mastering display and content light level metadata are passed as
   `hdr-static-info`, together with `frame-rate` and `priority=0`, like
   Media3's `MediaFormatUtil.maybeSetColorInfo()`;
@@ -31,7 +32,9 @@ behavior:
   decoder handles the stream;
 - `tone_map_to_sdr` requests MediaCodec HDR-to-SDR output
   (`--vd-lavc-o=tone_map_to_sdr=1`);
-- codec selection also checks `VideoCapabilities.areSizeAndRateSupported()`;
+- codec selection also checks `VideoCapabilities.areSizeAndRateSupported()`,
+  with the size aligned, the frame rate rounded down and portrait sizes retried
+  as landscape;
 - H.264/HEVC streams without extradata (MPEG-TS, raw Annex B) are configured
   without `csd-*` buffers, so MediaCodec picks the parameter sets up in-band
   instead of failing to open.
@@ -43,15 +46,16 @@ behavior.
 
 ## libass Android font provider
 
-The Android build uses the `KhooLy/libass` fork, which contains
-`libass-android-fontprovider.patch` already; apply the patch yourself only to
-a plain libass `b2fe9d8` checkout. libass has no system font provider there, so without it only
-embedded fonts and the single default font work, and scripts that font lacks
-(CJK, Arabic, Devanagari, ...) render as boxes.
+The builds use betterass, which finds Android system fonts itself.
+`libass-android-fontprovider.patch` is only for building with
+`-Dass-renderer=libass` against a plain libass `b2fe9d8` checkout; the
+`KhooLy/libass` fork contains it already. libass has no system font provider
+there, so without it only embedded fonts and the single default font work, and
+scripts that font lacks (CJK, Arabic, Devanagari, ...) render as boxes.
 
-The provider uses the NDK `AFontMatcher` API (Android 10+), loaded with
-`dlsym` so the library still runs on older releases, where libass falls back
-to having no provider. It resolves requested family names to system fonts
-(e.g. `Arial` to Roboto) and answers per-codepoint fallback queries, opening
-font files only when a glyph is actually needed. Fonts attached to the file
-still take precedence.
+## libplacebo compute shaders on OpenGL ES
+
+`libplacebo-gles-compute.patch` turns on compute shaders, storage buffers and
+storage images on OpenGL ES 3.1+, which upstream libplacebo only offers on
+desktop OpenGL. betterass needs it to draw subtitles on the GPU there.
+`ci/tizen/build.sh` applies it.

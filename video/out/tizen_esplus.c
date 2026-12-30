@@ -25,12 +25,13 @@ enum {
     SUBMIT_FULL = 3,
     SUBMIT_SUCCESS = 4,
     BUFFER_UNDERRUN = 0,
+    AUDIO_AC3 = 4,
+    AUDIO_EAC3 = 5,
     PCM_S16LE = 8,
-    PCM_S16LE_LEGACY = 9,
-    // esplusplayer_audio_mime_type (checked in the S95C's libesplusplayer:
-    // 24-bit audio unpacked in 32 bits).
     PCM_S32LE = 16,
+    PCM_LEGACY_SHIFT = 1,
     SEEK_TIMEOUT_S = 2,
+    PREPARE_TIMEOUT_S = 8,
 };
 
 // Multichannel PCM ladder: each step is tried until the TV prepares with it.
@@ -38,6 +39,19 @@ static const struct { int ch, bits; } audio_ladder[] = {
     {8, 32}, {6, 32}, {6, 16}, {2, 16},
 };
 static atomic_int audio_level;   // for the life of the process
+static atomic_bool audio_refused;
+
+typedef struct {
+    uint32_t matrix, bits;
+    uint32_t chroma_sub_horz, chroma_sub_vert;
+    uint32_t cb_sub_horz, cb_sub_vert;
+    uint32_t siting_horz, siting_vert;
+    uint32_t range, transfer, primaries;
+    uint32_t max_cll, max_fall;
+    double prim[8];
+    double max_luma, min_luma;
+    uint32_t hdr10plus;
+} es_color;
 
 typedef struct {
     uint32_t type;
@@ -45,7 +59,7 @@ typedef struct {
     uint32_t buffer_size;
     uint64_t pts;
     uint64_t duration;
-    void *matroska_color;
+    es_color *matroska_color;
     uint32_t hdr10p_size;
     void *hdr10p;
 } es_packet;
@@ -127,7 +141,8 @@ struct esplus {
     double seek_target;
     int64_t seek_deadline;
     bool audio_kept;
-    int audio_rate, audio_channels, audio_bits;
+    int64_t prepare_deadline;
+    int audio_codec, audio_rate, audio_channels, audio_bits;
     bool audio_needs_reopen;
     int submitted[2];
     atomic_bool stopping;   // teardown: what the old player reports is void
@@ -136,6 +151,7 @@ struct esplus {
     double sought_to;       // where the sound alone was sent to, or MP_NOPTS_VALUE
     double skip_to;         // the target of the jump the player was made for, or 0
     _Atomic(int64_t) seek_at;
+    atomic_bool audio_starved;
     int64_t report_at;
     int streak[2];
     int last_res[2];
@@ -148,6 +164,8 @@ struct esplus {
     mp_cond submit_idle;
     int submitting;
     unsigned generation;
+    es_color color;
+    bool color_sent;
     mp_mutex cb_lock;
     mp_mutex roi_lock;
     void (*wakeup[2])(void *ctx);
@@ -316,8 +334,11 @@ static void on_buffer(int type, int status, void *ud)
         mp_info(e->log, "callback: buffer %s %s\n", type ? "video" : "audio",
                 status == BUFFER_UNDERRUN ? "underrun" : "overrun");
     }
-    if (status == BUFFER_UNDERRUN)
+    if (status == BUFFER_UNDERRUN) {
+        if (type == ESPLUS_AUDIO)
+            atomic_store(&e->audio_starved, true);
         wake(ud, type);
+    }
 }
 
 static void on_eos(void *ud)
@@ -356,11 +377,15 @@ static void on_prepared(bool ok, void *ud)
     }
     mp_info(e->log, "callback: prepare done ok=%d\n", ok);
     if (ok && e->configured[ESPLUS_AUDIO])
-        mp_info(e->log, "audio to the TV: %d channels, %d-bit PCM, %d Hz\n",
+        mp_info(e->log, "audio to the TV: %s, %d channels, %d-bit, %d Hz\n",
+                e->audio_codec == ESPLUS_AC3 ? "AC3" : e->audio_codec == ESPLUS_EAC3 ? "EAC3" : "PCM",
                 e->audio_channels, e->audio_bits, e->audio_rate);
+    if (ok)
+        atomic_store(&audio_refused, false);
     atomic_store(&e->prepare_result, ok ? 1 : -1);
     if (!ok) {
-        if (e->configured[ESPLUS_AUDIO] && (e->audio_channels > 2 || e->audio_bits != 16)) {
+        bool pcm = e->audio_codec == ESPLUS_PCM_S16 || e->audio_codec == ESPLUS_PCM_S32;
+        if (pcm && e->configured[ESPLUS_AUDIO] && (e->audio_channels > 2 || e->audio_bits != 16)) {
             // More than stereo S16: step the audio down before blaming the video.
             int lv = atomic_load(&audio_level);
             int n = MP_ARRAY_SIZE(audio_ladder);
@@ -368,6 +393,7 @@ static void on_prepared(bool ok, void *ud)
                    audio_ladder[lv].bits >= e->audio_bits)
                 lv++;
             atomic_store(&audio_level, lv);
+            atomic_store(&audio_refused, true);
             mp_err(e->log, "prepare failed: the TV refused this audio (%d channels, %d-bit, %d Hz); "
                    "next: up to %d channels, %d-bit\n", e->audio_channels, e->audio_bits,
                    e->audio_rate, audio_ladder[lv].ch, audio_ladder[lv].bits);
@@ -467,11 +493,13 @@ static void clear_player(struct esplus *e)
     e->seek_restarting = e->audio_needs_reopen = false;
     e->seek_target = MP_NOPTS_VALUE;
     e->seek_deadline = 0;
+    e->prepare_deadline = 0;
     atomic_store(&e->seek_at, 0);
     e->audio_kept = false;
     e->skip_to = 0;
     e->sought_to = MP_NOPTS_VALUE;
     clear_reports(e);
+    atomic_store(&e->audio_starved, false);
     memset(e->applied_roi, 0, sizeof(e->applied_roi));
 }
 
@@ -1422,6 +1450,7 @@ static void maybe_prepare(struct esplus *e)
         return;
     }
     e->preparing = true;
+    e->prepare_deadline = mp_time_ns() + MP_TIME_S_TO_NS(PREPARE_TIMEOUT_S);
 }
 
 static bool set_video(struct esplus *e, const struct esplus_video_info *info)
@@ -1437,6 +1466,23 @@ static bool set_video(struct esplus *e, const struct esplus_video_info *info)
         .framerate_num = info->fps_num > 0 ? info->fps_num : 30,
         .framerate_den = info->fps_den > 0 ? info->fps_den : 1,
     };
+    e->color = (es_color){
+        .matrix = 9,
+        .bits = 10,
+        .chroma_sub_horz = 1,
+        .chroma_sub_vert = 1,
+        .range = info->full_range ? 2 : 1,
+        .transfer = 16,
+        .primaries = 9,
+        .max_cll = info->max_cll,
+        .max_fall = info->max_fall,
+        .max_luma = info->max_luma,
+        .min_luma = info->min_luma,
+        .hdr10plus = 1,
+    };
+    for (int n = 0; n < 8; n++)
+        e->color.prim[n] = info->prim[n];
+    e->color_sent = false;
     int rc = fn.set_video_stream_info(e->h, &vi);
     if (bad(rc)) {
         MP_ERR(e, "set_video_stream_info failed (%d; mime %d %dx%d)\n",
@@ -1447,7 +1493,8 @@ static bool set_video(struct esplus *e, const struct esplus_video_info *info)
     return true;
 }
 
-static bool set_audio(struct esplus *e, int rate, int channels, int bits);
+static bool set_audio(struct esplus *e, enum esplus_audio_codec codec,
+                      int rate, int channels);
 
 bool esplus_video_open(struct esplus *e, const struct esplus_video_info *info)
 {
@@ -1471,7 +1518,7 @@ bool esplus_video_open(struct esplus *e, const struct esplus_video_info *info)
         MP_INFO(e, "opening the player again, %s\n",
                 esplus_pictures() ? "its pictures come to us" : "it shows the video itself");
         teardown(e);
-        if (!ensure_open(e) || (audio && !set_audio(e, e->audio_rate, e->audio_channels, e->audio_bits)))
+        if (!ensure_open(e) || (audio && !set_audio(e, e->audio_codec, e->audio_rate, e->audio_channels)))
             goto done;
         e->configured[ESPLUS_AUDIO] = audio;
     }
@@ -1490,11 +1537,20 @@ done:
     return ok;
 }
 
-static bool set_audio(struct esplus *e, int rate, int channels, int bits)
+static bool set_audio(struct esplus *e, enum esplus_audio_codec codec,
+                      int rate, int channels)
 {
+    static const int mimes[] = {
+        [ESPLUS_PCM_S16] = PCM_S16LE,
+        [ESPLUS_PCM_S32] = PCM_S32LE,
+        [ESPLUS_AC3] = AUDIO_AC3,
+        [ESPLUS_EAC3] = AUDIO_EAC3,
+    };
+    bool pcm = codec == ESPLUS_PCM_S16 || codec == ESPLUS_PCM_S32;
+    int bits = codec == ESPLUS_PCM_S32 ? 32 : 16;
     int rc;
     es_audio_info ai = {
-        .mime_type = bits == 32 ? PCM_S32LE : legacy ? PCM_S16LE_LEGACY : PCM_S16LE,
+        .mime_type = mimes[codec] + (pcm && legacy ? PCM_LEGACY_SHIFT : 0),
         .bitrate = rate * channels * bits,
         .channels = channels,
         .sample_rate = rate,
@@ -1528,7 +1584,7 @@ static bool open_for_jump(struct esplus *e, double target)
     bool video = e->configured[ESPLUS_VIDEO], audio = e->configured[ESPLUS_AUDIO];
     e->configured[ESPLUS_VIDEO] = e->configured[ESPLUS_AUDIO] = false;
     if (!ensure_open(e) || (video && !set_video(e, &e->vinfo)) ||
-        (audio && !set_audio(e, e->audio_rate, e->audio_channels, e->audio_bits)))
+        (audio && !set_audio(e, e->audio_codec, e->audio_rate, e->audio_channels)))
     {
         MP_ERR(e, "no new player for the jump\n");
         atomic_store(&e->failed, true);
@@ -1665,6 +1721,11 @@ static bool start_jump(struct esplus *e, double target)
     return true;
 }
 
+bool esplus_audio_refused(void)
+{
+    return atomic_exchange(&audio_refused, false);
+}
+
 void esplus_audio_limits(int *max_channels, int *bits)
 {
     int lv = atomic_load(&audio_level);
@@ -1672,14 +1733,17 @@ void esplus_audio_limits(int *max_channels, int *bits)
     *bits = audio_ladder[lv].bits;
 }
 
-bool esplus_audio_open(struct esplus *e, int rate, int channels, int bits)
+bool esplus_audio_open(struct esplus *e, enum esplus_audio_codec codec,
+                       int rate, int channels)
 {
     mp_mutex_lock(&lock);
     wait_for_jump(e);
     bool ok = false;
     if (!ensure_open(e))
         goto done;
-    if (e->audio_kept && e->audio_rate == rate && e->audio_channels == channels &&
+    int bits = codec == ESPLUS_PCM_S32 ? 32 : 16;
+    bool pcm = codec == ESPLUS_PCM_S16 || codec == ESPLUS_PCM_S32;
+    if (e->audio_kept && e->audio_codec == codec && e->audio_rate == rate && e->audio_channels == channels &&
         e->audio_bits == bits) {
         MP_INFO(e, "audio track changed while the player prepares, same stream goes on\n");
         e->audio_kept = false;
@@ -1692,7 +1756,7 @@ bool esplus_audio_open(struct esplus *e, int rate, int channels, int bits)
     bool rebuild = e->audio_needs_reopen ||
                    (late && (legacy || !e->prepared || !fn.activate));
     if (!rebuild) {
-        ok = set_audio(e, rate, channels, bits);
+        ok = set_audio(e, codec, rate, channels);
         if (ok && e->prepared) {
             int rc = fn.activate(e->h, ESPLUS_AUDIO);
             MP_INFO(e, "activate audio -> %d\n", rc);
@@ -1701,10 +1765,11 @@ bool esplus_audio_open(struct esplus *e, int rate, int channels, int bits)
     }
     if (!ok && (late || rebuild)) {
         MP_WARN(e, "rebuilding the player for the new audio stream\n");
-        ok = reopen(e) && set_audio(e, rate, channels, bits);
+        ok = reopen(e) && set_audio(e, codec, rate, channels);
     }
     if (!ok) {
-        MP_ERR(e, "could not open the audio stream (%d Hz, %d ch)\n", rate, channels);
+        MP_ERR(e, "could not open the audio stream (codec %d, %d Hz, %d ch)\n",
+               codec, rate, channels);
         expected[ESPLUS_AUDIO] = false;
         if (e->configured[ESPLUS_VIDEO])
             maybe_prepare(e);
@@ -1712,13 +1777,15 @@ bool esplus_audio_open(struct esplus *e, int rate, int channels, int bits)
             teardown(e);
         goto done;
     }
+    e->audio_codec = codec;
     e->audio_rate = rate;
     e->audio_channels = channels;
     e->audio_bits = bits;
-    if (channels > 2 || bits != 16)
+    if (pcm && (channels > 2 || bits != 16))
         MP_INFO(e, "audio: offering the TV %d channels, %d-bit PCM, %d Hz\n", channels, bits, rate);
     e->configured[ESPLUS_AUDIO] = true;
     ok = true;
+    MP_INFO(e, "audio stream: codec %d, %d Hz, %d ch\n", codec, rate, channels);
     maybe_prepare(e);
 done:
     mp_mutex_unlock(&lock);
@@ -1860,7 +1927,8 @@ static bool unreferenced(int mime, const unsigned char *data, int len)
 
 enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
                                  const void *data, int len, double pts,
-                                 double duration)
+                                 double duration, const void *hdr10p,
+                                 int hdr10p_len)
 {
     enum esplus_submit res = ESPLUS_ERROR;
     mp_mutex_lock(&lock);
@@ -1889,6 +1957,7 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
         atomic_store(&e->ready[1], false);
         e->submitted[0] = e->submitted[1] = 0;
         e->streak[0] = e->streak[1] = 0;
+        e->color_sent = false;
         int64_t now = mp_time_ns();
         atomic_store(&e->seek_at, now);
         e->seeks++;
@@ -1978,7 +2047,16 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
         .pts = pts > 0 ? llrint(pts * unit) : 0,
         .duration = duration > 0 ? llrint(duration * unit) : 0,
     };
+    es_color color = e->color;
+    if (hdr10p_len > 0) {
+        pkt.hdr10p = (void *)hdr10p;
+        pkt.hdr10p_size = hdr10p_len;
+        if (!e->color_sent)
+            pkt.matroska_color = &color;
+    }
     int64_t t0 = mp_time_ns();
+    if (type == ESPLUS_AUDIO)
+        atomic_store(&e->audio_starved, false);
     int r = fn.submit_packet(h, &pkt);
     int64_t took = mp_time_ns() - t0;
     mp_mutex_lock(&e->submit_lock);
@@ -1993,18 +2071,29 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
                 type ? "video" : "audio", len, pts, r, took / 1e6, count);
     e->last_res[type] = r;
     if (r == SUBMIT_SUCCESS) {
+        if (pkt.matroska_color) {
+            e->color_sent = true;
+            MP_INFO(e, "HDR10+ metadata passed to the decoder\n");
+        }
         e->streak[type] = 0;
         res = ESPLUS_OK;
     } else {
         e->streak[type]++;
         if (r != SUBMIT_FULL && r != 0) {
             MP_ERR(e, "submit_packet(%s) -> %d\n", type ? "video" : "audio", r);
+            if (type == ESPLUS_VIDEO)
+                atomic_store(&e->failed, true);
             res = ESPLUS_ERROR;
         }
     }
 done:
     mp_mutex_unlock(&lock);
     return res;
+}
+
+bool esplus_audio_starved(struct esplus *e)
+{
+    return atomic_load(&e->audio_starved);
 }
 
 void esplus_submit_eos(struct esplus *e, enum esplus_stream type)
@@ -2089,7 +2178,7 @@ void esplus_seek(double target, bool retry)
     }
 
     bool audio = e->configured[ESPLUS_AUDIO];
-    if (!reopen(e) || (audio && !set_audio(e, e->audio_rate, e->audio_channels, e->audio_bits))) {
+    if (!reopen(e) || (audio && !set_audio(e, e->audio_codec, e->audio_rate, e->audio_channels))) {
         MP_ERR(e, "could not rebuild the player after the seek stalled\n");
         atomic_store(&e->failed, true);
         goto done;
@@ -2115,10 +2204,24 @@ done:
     mp_mutex_unlock(&lock);
 }
 
-bool esplus_check_playback(double *timeout, double *retry_target)
+bool esplus_check_playback(double *timeout, double *retry_target,
+                           bool *started_video)
 {
     mp_mutex_lock(&lock);
     struct esplus *e = session;
+    *started_video = e && e->started && e->configured[ESPLUS_VIDEO];
+    if (e && e->configured[ESPLUS_VIDEO] && !*started_video) {
+        *timeout = MPMIN(*timeout, 0.25);
+        // Nothing sent yet: the file is slow, not the player.
+        if (e->preparing && !e->submitted[ESPLUS_VIDEO])
+            e->prepare_deadline = mp_time_ns() + MP_TIME_S_TO_NS(PREPARE_TIMEOUT_S);
+        if (e->preparing && atomic_load(&e->prepare_result) == 0 &&
+            mp_time_ns() >= e->prepare_deadline)
+        {
+            MP_ERR(e, "hardware video preparation timed out\n");
+            atomic_store(&e->failed, true);
+        }
+    }
     // The sound output asks every 125 ms only: the start came 80 ms late.
     if (e && e->h && !e->started && !atomic_load(&e->failed)) {
         advance(e);
@@ -2224,6 +2327,14 @@ bool esplus_started(struct esplus *e)
     bool r = e->started;
     mp_mutex_unlock(&lock);
     return r;
+}
+
+double esplus_rolling_time(struct esplus *e)
+{
+    mp_mutex_lock(&lock);
+    bool paused = e->paused;
+    mp_mutex_unlock(&lock);
+    return paused ? MP_NOPTS_VALUE : esplus_time(e);
 }
 
 double esplus_time(struct esplus *e)

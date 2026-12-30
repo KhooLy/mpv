@@ -8,6 +8,8 @@ option('tests', type: 'boolean', value: false, description: 'meson unit tests')
 option('fuzzers', type: 'boolean', value: false, description: 'fuzzer binaries')
 option('disable-packet-pool', type: 'boolean', value: false, description: 'disable packet pool (development only)')
 
+option('ass-renderer', type: 'combo', choices: ['libass', 'betterass'], value: 'betterass', description: 'ASS subtitle renderer')
+
 # misc features
 option('cdda', type: 'feature', value: 'auto', description: 'cdda support (libcdio)')
 option('cplugins', type: 'feature', value: 'auto', description: 'C plugins')

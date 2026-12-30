@@ -1,0 +1,1 @@
+add `ass-full` to the entries of the `sub-lines` and `secondary-sub-lines` properties

@@ -32,6 +32,9 @@
 #include "cookies.h"
 #if HAVE_ANDROID
 #include "misc/jni.h"
+#elif defined(__linux__)
+#include <stdlib.h>
+#include <unistd.h>
 #endif
 
 #include "misc/bstr.h"
@@ -67,6 +70,26 @@ struct priv {
 
 #define SPEED_MIN_BYTES (256 * 1024)
 #define SPEED_MAX_BYTES (4 * 1024 * 1024)
+#if defined(__linux__) && !HAVE_ANDROID
+static const char *system_ca_bundle(void)
+{
+    static const char *const bundles[] = {
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+    };
+    const char *env = getenv("SSL_CERT_FILE");
+    if (env && env[0])
+        return env;
+    for (int i = 0; i < MP_ARRAY_SIZE(bundles); i++) {
+        if (access(bundles[i], R_OK) == 0)
+            return bundles[i];
+    }
+    return NULL;
+}
+#endif
 
 static int open_f(stream_t *stream);
 static struct mp_tags *read_icy(stream_t *stream);
@@ -280,6 +303,9 @@ void mp_setup_av_network_options(AVDictionary **dict, const char *target_fmt,
 #if HAVE_ANDROID
     else if (opts->tls_verify)
         ca_file = mp_jni_ca_bundle(log);
+#elif defined(__linux__)
+    else if (opts->tls_verify)
+        ca_file = system_ca_bundle();
 #endif
     if (ca_file)
         av_dict_set(dict, "ca_file", ca_file, 0);

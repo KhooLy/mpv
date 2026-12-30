@@ -664,6 +664,7 @@ static void dedup_sub_lines(struct sub_lines *lines)
             if (!strcmp(lines->entries[i].text, next.text)) {
                 lines->entries[i].end = MPMAX(next.end, lines->entries[i].end);
                 TA_FREEP(&next.text);
+                TA_FREEP(&next.ass_full);
                 ++current_shift, --lines->num_entries;
                 goto skip;
             }

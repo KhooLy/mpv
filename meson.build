@@ -30,14 +30,27 @@ libswscale = dependency('libswscale', version: '>= 7.5.100')
 libplacebo = dependency('libplacebo', version: '>=7.387.0',
                 default_options: ['default_library=static', 'demos=false'])
 
-if meson.is_cross_build()
+if get_option('ass-renderer') == 'betterass'
+    libass = subproject('betterass', default_options: ['default_library=static']).get_variable('betterass_dep')
+    ass_gpu = subproject('betterass').get_variable('gpu')
+    ass_render_ahead = true
+    ass_threads = true
+    ass_pictures = true
+    ass_fast = true
+elif meson.is_cross_build()
     libass = dependency('libass', version: '>= 0.12.2')
     ass_render_ahead = meson.get_compiler('c').has_function('ass_set_stateless', dependencies: libass)
+    ass_pictures = false
+    ass_gpu = false
+    ass_fast = false
     ass_threads = meson.get_compiler('c').has_function('ass_set_threads', dependencies: libass)
 else
     libass = subproject('libass').get_variable('libass_dep')
     ass_render_ahead = true
     ass_threads = false
+    ass_gpu = false
+    ass_pictures = false
+    ass_fast = false
 endif
 
 # the dependency order of libass -> ffmpeg is necessary due to
@@ -192,6 +205,8 @@ sources = files(
     'player/playloop.c',
     'player/screenshot.c',
     'player/thumbnail.c',
+    'player/thumbnail_hdr.c',
+    'player/thumbnail_sheets.c',
     'player/scripting.c',
     'player/sub.c',
     'player/video.c',
@@ -233,6 +248,7 @@ sources = files(
     'sub/packer.c',
     'sub/sd_ass.c',
     'sub/sd_lavc.c',
+    'sub/tune.c',
 
     ## Video
     'video/csputils.c',
@@ -352,6 +368,12 @@ features += {'darwin': darwin}
 features += {'posix': posix}
 features += {'ass-render-ahead': ass_render_ahead}
 features += {'ass-threads': ass_threads}
+features += {'ass-pictures': ass_pictures}
+features += {'ass-gpu': ass_gpu}
+features += {'ass-fast': ass_fast}
+if features['ass-gpu']
+    sources += files('video/out/gpu_next/ass.c')
+endif
 features += {'dos-paths': win32, 'win32': win32}
 
 mswin_flags = ['-D_WIN32_WINNT=0x0A00', '-DWINVER=0x0A00', '-DUNICODE',
@@ -1477,6 +1499,7 @@ features += {'tizen-esplus': tizen_esplus.allowed()}
 if features['tizen-esplus']
     sources += files('audio/out/ao_esplus.c',
                      'video/decode/vd_esplus.c',
+                     'video/decode/vd_mfc.c',
                      'video/out/hwdec/hwdec_esplus.c',
                      'video/out/hwdec/hwdec_esplus_tex.c',
                      'video/out/tizen_esplus.c',
@@ -1933,7 +1956,7 @@ client_api_version = major + '.' + minor + '.0'
 
 libmpv = library('mpv', sources, dependencies: dependencies, gnu_symbol_visibility: 'hidden',
                  include_directories: incdir_public,
-                 link_args: cc.get_supported_link_arguments(['-Wl,-Bsymbolic']),
+                 link_args: cc.get_supported_link_arguments(['-Wl,-Bsymbolic', '-Wl,--exclude-libs,libbetterass.a']),
                  version: client_api_version, install: get_option('libmpv'),
                  build_by_default: get_option('libmpv'))
 

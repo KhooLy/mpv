@@ -2391,7 +2391,8 @@ Property list
 
 ``platform-caps``
     What the device can play, for choosing between streams before loading
-    one. Only available on Android. Map with these entries:
+    one. Unavailable if the audio output cannot be queried. ``hdr`` and
+    ``hwdec`` are only present on Android. Map with these entries:
 
     ``passthrough``
         Map of ``ac3``, ``eac3``, ``dts``, ``dts-hd`` and ``truehd`` flags for
@@ -3566,13 +3567,18 @@ Property list
 
         MPV_FORMAT_NODE_ARRAY
             MPV_FORMAT_NODE_MAP (for each subtitle line)
-                "text"  MPV_FORMAT_STRING
-                "start" MPV_FORMAT_DOUBLE
-                "end"   MPV_FORMAT_DOUBLE
+                "text"     MPV_FORMAT_STRING
+                "start"    MPV_FORMAT_DOUBLE
+                "end"      MPV_FORMAT_DOUBLE
+                "ass-full" MPV_FORMAT_STRING
 
     ASS tags are stripped from ``text``.
 
     ``end`` is absent if unknown.
+
+    ``ass-full`` is the whole event in the format of ``sub-text/ass-full``,
+    including the style and the speaker name. It is absent if the subtitle
+    decoder does not produce ASS events.
 
 ``secondary-sub-lines``
     Same as ``sub-lines``, but for the secondary subtitles.

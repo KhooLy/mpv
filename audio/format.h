@@ -51,6 +51,8 @@ enum af_format {
     // Length-prefixed compressed packets padded to their duration, for
     // AOs that take the codec directly (compressed offload).
     AF_FORMAT_S_AAC_RAW,
+    AF_FORMAT_S_AAC_HE_RAW,
+    AF_FORMAT_S_AAC_HE_V2_RAW,
     AF_FORMAT_S_MP3_RAW,
     // DSD-over-PCM (DoP): 16 DSD bits and a marker byte in the 24 MSBs of
     // 32-bit samples.
