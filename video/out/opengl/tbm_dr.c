@@ -293,56 +293,6 @@ bool tbm_dr_flush(struct tbm_dr *dr, struct mp_log *log)
     return true;
 }
 
-// Test (esplus-fix with 4): the driver's tables have 16 bit formats that libtbm does not
-// make. Does it take our memory as one, past libtbm? Then the GPU could filter the
-// samples itself, and the shader need not put them together from bytes.
-static void probe_16bit(struct tbm_dr *dr, struct ra *ra, struct mp_log *log)
-{
-    static bool done;
-    if (done || !(atomic_load(&esplus_fix) & ESPLUS_FIX_WATCH))
-        return;
-    done = true;
-    void *tbm = dlopen("libtbm.so.1", RTLD_NOW), *egl = dlopen("libEGL.so.1", RTLD_NOW);
-    void *(*get_bo)(void *, int) = tbm ? dlsym(tbm, "tbm_surface_internal_get_bo") : NULL;
-    int (*export_fd)(void *) = tbm ? dlsym(tbm, "tbm_bo_export_fd") : NULL;
-    const char *(*query)(void *, int) = egl ? dlsym(egl, "eglQueryString") : NULL;
-    void *display = fn.get_display();
-    const char *ext = query ? query(display, 0x3055) : NULL; // EGL_EXTENSIONS
-    bool dma = ext && strstr(ext, "EGL_EXT_image_dma_buf_import");
-    void *bo = get_bo ? get_bo(dr->surface, 0) : NULL;
-    int fd = dma && bo && export_fd ? export_fd(bo) : -1;
-    mp_info(log, "16 bit probe: import of plain buffers %s, buffer %s\n",
-            dma ? "yes" : "no", fd >= 0 ? "yes" : "no");
-    static const struct { const char *name; uint32_t fourcc; int bytes; } formats[] = {
-        {"R16", 0x20363152, 2}, {"GR32", 0x32335247, 4}, {"AR24", TBM_FORMAT_ARGB8888, 4},
-    };
-    GL *gl = ra_gl_get(ra);
-    for (int n = 0; n < 3 && fd >= 0; n++) {
-        const int attributes[] = {
-            0x3057, dr->row_texels * 4 / formats[n].bytes, 0x3056, 64, // width, height
-            0x3271, (int)formats[n].fourcc, 0x3272, fd, 0x3273, 0, // format, buffer, offset
-            0x3274, dr->row_texels * 4, EGL_NONE,                  // bytes per row
-        };
-        void *image = fn.create_image(display, NULL, 0x3270, NULL, attributes);
-        GLenum error = 0;
-        if (image) {
-            GLuint texture = 0;
-            while (gl->GetError() != GL_NO_ERROR) {}
-            gl->GenTextures(1, &texture);
-            gl->BindTexture(GL_TEXTURE_2D, texture);
-            fn.target_texture(GL_TEXTURE_2D, image);
-            error = gl->GetError();
-            gl->BindTexture(GL_TEXTURE_2D, 0);
-            gl->DeleteTextures(1, &texture);
-            fn.destroy_image(display, image);
-        }
-        mp_info(log, "16 bit probe: %s %s, GL error 0x%x\n", formats[n].name,
-                image ? "taken" : "refused", (unsigned)error);
-    }
-    if (fd >= 0)
-        close(fd);
-}
-
 // Making a picture visible to the GPU goes through locks of libtbm and of the TV's display
 // driver, which others use too. The drawing thread did it in the last moment and once slept
 // 136 ms in it (which lock is not known). The picture is decoded up to a second before that,
@@ -366,13 +316,11 @@ void tbm_dr_hand_over(const void *data, struct mp_log *log)
     if (!dr)
         return;
     tbm_info info = {0};
-    esplus_hand_over_watch(true);
     int64_t start = mp_time_ns();
     fn.unmap(dr->surface);
     int64_t between = mp_time_ns();
     bool ok = !fn.map(dr->surface, 3, &info) && info.planes[0].ptr == dr->data;
     int64_t end = mp_time_ns();
-    esplus_hand_over_watch(false);
     atomic_store(&dr->handed_over, ok); // if not, the drawing thread tries again
 
     static struct { int64_t since, sum, worst; int num, slow; } s;
@@ -421,7 +369,6 @@ bool tbm_dr_texture(struct tbm_dr *dr, struct ra *ra, struct mp_log *log)
     gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     TRACE("import: texture %u\n", (unsigned)dr->gl_texture);
     gl->BindTexture(GL_TEXTURE_2D, 0);
-    probe_16bit(dr, ra, log);
     return true;
 }
 
@@ -493,42 +440,4 @@ void tbm_dr_free(struct tbm_dr *dr, struct ra *ra)
     fn.unmap(dr->surface);
     fn.destroy(dr->surface);
     talloc_free(dr);
-}
-
-// Test mode (MPV_TBM_CHECK=1): reads n texels at byte offset off back from the
-// GPU and compares them with the CPU's bytes. Returns the texels that differ,
-// or -1 when it could not read. Stalls the GPU, so only for tests.
-int tbm_dr_check(struct tbm_dr *dr, struct ra *ra, size_t off, int n)
-{
-    if (!dr->gl_texture || off + (size_t)n * 4 > dr->size)
-        return -1;
-    size_t ti = off / 4;
-    int x = ti % dr->row_texels, y = ti / dr->row_texels;
-    if (x + n > dr->row_texels)
-        n = dr->row_texels - x;
-    if (n <= 0)
-        return -1;
-    GL *gl = ra_gl_get(ra);
-    GLint old = 0;
-    gl->GetIntegerv(GL_FRAMEBUFFER_BINDING, &old);
-    GLuint fbo = 0;
-    gl->GenFramebuffers(1, &fbo);
-    gl->BindFramebuffer(GL_FRAMEBUFFER, fbo);
-    gl->FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
-                             dr->gl_texture, 0);
-    int bad = -1;
-    unsigned char px[1024 * 4];
-    if (gl->CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
-        gl->ReadPixels(x, y, n, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
-        const unsigned char *m = dr->data + ti * 4;
-        bad = 0;
-        // Memory bytes 0..3 show in GL as .b .g .r .a.
-        for (int i = 0; i < n; i++) {
-            const unsigned char *p = px + i * 4, *q = m + i * 4;
-            bad += p[0] != q[2] || p[1] != q[1] || p[2] != q[0] || p[3] != q[3];
-        }
-    }
-    gl->BindFramebuffer(GL_FRAMEBUFFER, old);
-    gl->DeleteFramebuffers(1, &fbo);
-    return bad;
 }

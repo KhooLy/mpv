@@ -1471,26 +1471,19 @@ void mp_thumbnails_update(struct MPContext *mpctx)
     struct thumbnailer *t = mpctx->thumbnailer;
     if (!t)
         return;
-    // Fluxa: also hold while a seek or start is settling and for 15 s after,
+    // Fluxa: also hold while a seek or start is settling (on a TV 15 s longer),
     // and for 5 s after the video dropped frames: a second CPU decode (Hi10P)
     // costs the main decoder the time it needs to catch up. A picture the
-    // seek bar asks for still goes first. MPV_THUMB_HOLD=0 turns this off.
-    static int hold_on = -1;
-    if (hold_on < 0) {
-        const char *e = getenv("MPV_THUMB_HOLD");
-        hold_on = !(e && e[0] == '0');
-    }
+    // seek bar asks for still goes first.
     double now = mp_time_sec();
-    if (hold_on) {
-        if (!mpctx->restart_complete || mpctx->video_status < STATUS_PLAYING)
-            t->hold_until = MPMAX(t->hold_until, now + 15);
-        int64_t drops = mpctx->video_out ? vo_get_drop_count(mpctx->video_out) : 0;
-        if (drops > t->hold_drops)
-            t->hold_until = MPMAX(t->hold_until, now + 5);
-        t->hold_drops = drops;
-    }
+    if (!mpctx->restart_complete || mpctx->video_status < STATUS_PLAYING)
+        t->hold_until = MPMAX(t->hold_until, now + (HAVE_TIZEN_ESPLUS ? 15 : 0));
+    int64_t drops = mpctx->video_out ? vo_get_drop_count(mpctx->video_out) : 0;
+    if (drops > t->hold_drops)
+        t->hold_until = MPMAX(t->hold_until, now + 5);
+    t->hold_drops = drops;
     mp_mutex_lock(&t->lock);
-    bool hold = mpctx->paused_for_cache || (hold_on && now < t->hold_until);
+    bool hold = mpctx->paused_for_cache || now < t->hold_until;
     if (hold != t->hold) {
         t->hold = hold;
         mp_cond_broadcast(&t->cond);

@@ -1,6 +1,3 @@
-#include <stdlib.h>
-#include <string.h>
-
 #include <libavutil/intreadwrite.h>
 
 #include "formats.h"
@@ -34,7 +31,6 @@ struct ra_buf_gl {
     GLenum target;
     GLuint buffer;
     GLsync fence;
-    bool flush; // mapped without GL_MAP_COHERENT_BIT: flush before GPU use
 };
 
 // For ra_renderpass.priv
@@ -527,13 +523,6 @@ static bool gl_tex_upload(struct ra *ra,
     if (buf) {
         gl->BindBuffer(GL_PIXEL_UNPACK_BUFFER, buf_gl->buffer);
         src = (void *)params->buf_offset;
-        if (buf_gl->flush) {
-            size_t rows = params->rc ? params->rc->y1 : tex->params.h;
-            size_t size = MPMIN(params->stride * rows,
-                                buf->params.size - params->buf_offset);
-            gl->FlushMappedBufferRange(GL_PIXEL_UNPACK_BUFFER,
-                                       params->buf_offset, size);
-        }
     }
 
     gl->BindTexture(tex_gl->target, tex_gl->texture);
@@ -644,21 +633,6 @@ static struct ra_buf *gl_buf_create(struct ra *ra,
         unsigned storflags = flags;
         if (params->type == RA_BUF_TYPE_TEX_UPLOAD)
             storflags |= GL_CLIENT_STORAGE_BIT;
-
-        // MPV_GL_MAP_CACHED=1: map without GL_MAP_COHERENT_BIT, which on some
-        // drivers (Mali) gives CPU-cached memory instead of uncached memory
-        // that is slow for the decoder to read back (direct rendering), and
-        // flush the written range before the GPU reads it.
-        const char *cached = getenv("MPV_GL_MAP_CACHED");
-        if (cached && strcmp(cached, "1") == 0 && gl->FlushMappedBufferRange &&
-            params->type == RA_BUF_TYPE_TEX_UPLOAD)
-        {
-            storflags = GL_MAP_PERSISTENT_BIT | GL_MAP_READ_BIT |
-                        GL_MAP_WRITE_BIT | GL_CLIENT_STORAGE_BIT;
-            flags = GL_MAP_PERSISTENT_BIT | GL_MAP_READ_BIT |
-                    GL_MAP_WRITE_BIT | GL_MAP_FLUSH_EXPLICIT_BIT;
-            buf_gl->flush = true;
-        }
 
         gl->BufferStorage(buf_gl->target, params->size, params->initial_data,
                           storflags);

@@ -47,7 +47,6 @@
 #include "video/out/opengl/tbm_dr.h"
 #include "video/out/tizen_steps.h"
 
-extern int ff_h264_early_fetch; // third_party/ffmpeg-arm-h264-early-fetch.patch
 #endif
 
 #include "filters/f_decoder_wrapper.h"
@@ -1638,7 +1637,6 @@ static int get_buffer2_direct(AVCodecContext *avctx, AVFrame *pic, int flags)
     struct mp_filter *vd = avctx->opaque;
     vd_ffmpeg_ctx *p = vd->priv;
 
-    ff_h264_early_fetch = atomic_load(&esplus_fix) & ESPLUS_FIX_LATE_FETCH ? 0 : 3;
     mp_mutex_lock(&p->dr_lock);
 
     int w = pic->width;

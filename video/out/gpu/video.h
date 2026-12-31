@@ -139,9 +139,7 @@ struct gl_tone_map_opts {
 };
 
 struct gl_video_opts {
-    int esplus_test;
     int esplus_fix;             // ESPLUS_FIX_*
-    int esplus_rest;
     int dumb_mode;
     struct scaler_config scaler[4];
     float gamma;

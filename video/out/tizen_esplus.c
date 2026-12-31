@@ -621,40 +621,10 @@ static void apply_roi(struct esplus *e)
     memcpy(e->applied_roi, roi, sizeof(roi));
 }
 
-// Test (MPV_ESPLUS_VIDEO_SYNC=1): give the window a synced video subsurface
-// before the player takes it. trackrenderer then uses that surface and the
-// display server may hold the graphics plane to the video plane (GV Sync),
-// so subtitles drawn in the window meet the TV's picture-processing delay.
-static void video_surface_sync(struct esplus *e)
-{
-    static void *done_for;
-    const char *env = getenv("MPV_ESPLUS_VIDEO_SURFACE"); // black on the S95C
-    if (!env || strcmp(env, "1") != 0 || done_for == e->window)
-        return;
-    done_for = e->window;
-    void *lib = dlopen("libecore_wl2.so.1", RTLD_NOW | RTLD_GLOBAL);
-    if (!lib) {
-        MP_WARN(e, "video sync: libecore_wl2 not loadable\n");
-        return;
-    }
-    int (*create)(void *) = dlsym(lib, "ecore_wl2_window_video_surface_create");
-    void (*sync_set)(void *, int) = dlsym(lib, "ecore_wl2_window_video_surface_sync_set");
-    void *(*get)(void *) = dlsym(lib, "ecore_wl2_window_video_surface_get");
-    if (!create || !sync_set || !get) {
-        MP_WARN(e, "video sync: ecore_wl2 video surface functions missing\n");
-        return;
-    }
-    int created = create(e->window);
-    sync_set(e->window, 1);
-    MP_INFO(e, "video sync: video surface create %d, surface %p, sync on\n",
-            created, get(e->window));
-}
-
 static void setup_display(struct esplus *e)
 {
     if (!e->window)
         return;
-    video_surface_sync(e);
     if (bad(fn.set_ecore_display(e->h, DISPLAY_OVERLAY, e->window, 0, 0, e->win_w, e->win_h)))
         MP_ERR(e, "set_ecore_display failed\n");
     if (bad(fn.set_display_mode(e->h, MODE_DST_ROI)))
@@ -1143,6 +1113,7 @@ void esplus_choose_route(int w, int h, double fps)
 }
 
 static _Atomic bool refused;
+static _Atomic bool got_hdr10plus;
 
 void esplus_refuse(bool on)
 {
@@ -1169,6 +1140,15 @@ bool esplus_pictures_wanted(void)
     const char *env = getenv("MPV_ESPLUS_VIDEO_SYNC");
     return env && !strcmp(env, "1") && fn.set_video_frame_buffer_type &&
            fn.set_media_packet_video_decoded_cb && fn.decoded_buffer_destroy;
+}
+
+bool esplus_on_tv_plane(bool *hdr10plus)
+{
+    mp_mutex_lock(&lock);
+    bool r = session && session->h && session->configured[ESPLUS_VIDEO] && !esplus_pictures();
+    mp_mutex_unlock(&lock);
+    *hdr10plus = r && atomic_load(&got_hdr10plus);
+    return r;
 }
 
 bool esplus_pictures_playing(void)
@@ -1199,7 +1179,6 @@ static struct {
     int64_t (*get_lateness)(void *sink);
 } late;
 
-int esplus_test;
 _Atomic bool esplus_hevc;
 
 // What goes into the TV's video decoder and what comes out, whoever shows it. A picture
@@ -1519,6 +1498,7 @@ bool esplus_video_open(struct esplus *e, const struct esplus_video_info *info)
 {
     mp_mutex_lock(&lock);
     wait_for_jump(e);
+    atomic_store(&got_hdr10plus, false);
     bool ok = false;
     if (!e->configured[ESPLUS_VIDEO] && (e->preparing || e->prepared)) {
         // Another mpv (a trailer's sound) got here first and started the one player there
@@ -1771,9 +1751,9 @@ bool esplus_audio_open(struct esplus *e, enum esplus_audio_codec codec,
         goto done;
     }
     e->audio_kept = false;
-    bool late = e->preparing || e->prepared;
+    bool preparing = e->preparing || e->prepared;
     bool rebuild = e->audio_needs_reopen ||
-                   (late && (legacy || !e->prepared || !fn.activate));
+                   (preparing && (legacy || !e->prepared || !fn.activate));
     if (!rebuild) {
         ok = set_audio(e, codec, rate, channels);
         if (ok && e->prepared) {
@@ -1782,7 +1762,7 @@ bool esplus_audio_open(struct esplus *e, enum esplus_audio_codec codec,
             ok = !bad(rc);
         }
     }
-    if (!ok && (late || rebuild)) {
+    if (!ok && (preparing || rebuild)) {
         MP_WARN(e, "rebuilding the player for the new audio stream\n");
         ok = reopen(e) && set_audio(e, codec, rate, channels);
     }
@@ -2083,6 +2063,7 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
     };
     es_color color = e->color;
     if (hdr10p_len > 0) {
+        atomic_store(&got_hdr10plus, true);
         pkt.hdr10p = (void *)hdr10p;
         pkt.hdr10p_size = hdr10p_len;
         if (!e->color_sent) {

@@ -55,9 +55,6 @@ int mp_decoder_wrapper_get_queued_frames(struct mp_decoder_wrapper *d);
 bool mp_decoder_wrapper_queue_full(struct mp_decoder_wrapper *d);
 
 // Decoded pictures to have ready before playback starts after a jump (decoder on the CPU).
-// Playback begins: see calm_refill().
-void mp_decoder_wrapper_playing(struct mp_decoder_wrapper *d);
-int mp_decoder_wrapper_get_jump_lead(struct mp_decoder_wrapper *d);
 
 double mp_decoder_wrapper_get_container_fps(struct mp_decoder_wrapper *d);
 

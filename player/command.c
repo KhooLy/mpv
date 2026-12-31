@@ -69,6 +69,9 @@
 #include "common/global.h"
 #include "video/dovi_stats.h"
 #include "video/out/vo.h"
+#if HAVE_TIZEN_ESPLUS
+#include "video/out/tizen_esplus.h"
+#endif
 #include "video/csputils.h"
 #include "video/hwdec.h"
 #include "audio/aframe.h"
@@ -898,6 +901,8 @@ static const char *audio_reason(struct MPContext *mpctx, const char *mode,
     if (strcmp(mode, "passthrough") == 0)
         return "output accepts this codec";
     if (strcmp(mode, "transcode") == 0) {
+        if (!ao_c->transcode)
+            return "encoded by an audio filter";
         if (mpctx->opts->audio_ac3_transcode != 2)
             return "forced by audio-ac3-transcode";
         if (ao_c->caps.max_channels <= 2)
@@ -914,6 +919,26 @@ static const char *audio_reason(struct MPContext *mpctx, const char *mode,
         return "output accepts no compressed audio";
     return "multichannel PCM";
 }
+
+#if HAVE_TIZEN_ESPLUS
+static int mp_property_tizen_video(void *ctx, struct m_property *prop,
+                                   int action, void *arg)
+{
+    bool hdr10plus;
+    if (!esplus_on_tv_plane(&hdr10plus))
+        return M_PROPERTY_UNAVAILABLE;
+    if (action == M_PROPERTY_GET_TYPE) {
+        *(struct m_option *)arg = (struct m_option){.type = CONF_TYPE_NODE};
+        return M_PROPERTY_OK;
+    }
+    if (action != M_PROPERTY_GET)
+        return M_PROPERTY_NOT_IMPLEMENTED;
+    struct mpv_node *res = arg;
+    node_init(res, MPV_FORMAT_NODE_MAP, NULL);
+    node_map_add_flag(res, "hdr10-plus", hdr10plus);
+    return M_PROPERTY_OK;
+}
+#endif
 
 static int mp_property_audio_status(void *ctx, struct m_property *prop,
                                     int action, void *arg)
@@ -934,8 +959,10 @@ static int mp_property_audio_status(void *ctx, struct m_property *prop,
     int rate, format;
     struct mp_chmap ch;
     ao_get_format(mpctx->ao, &rate, &format, &ch);
-    bool transcoding = ao_c->transcode && af_fmt_is_spdif(format);
-    const char *mode = strncmp(dec, "spdif_", 6) == 0 ? "passthrough" :
+    bool passthrough = strncmp(dec, "spdif_", 6) == 0;
+    // Also by an encoder in --af, not only by --audio-ac3-transcode.
+    bool transcoding = af_fmt_is_spdif(format) && !passthrough;
+    const char *mode = passthrough ? "passthrough" :
                        transcoding ? "transcode" : "decode";
 
     struct mpv_node *res = arg;
@@ -949,7 +976,8 @@ static int mp_property_audio_status(void *ctx, struct m_property *prop,
 
     node_map_add_string(res, "mode", mode);
     if (transcoding)
-        node_map_add_string(res, "transcode-codec", ao_c->transcode);
+        node_map_add_string(res, "transcode-codec",
+                            format == AF_FORMAT_S_EAC3 ? "eac3" : "ac3");
     node_map_add_string(res, "decoder", dec);
     node_map_add_string(res, "reason", audio_reason(mpctx, mode, c->channels.num));
     node_map_add_flag(res, "passthrough-failed", ao_c->spdif_failed);
@@ -5435,6 +5463,9 @@ static const struct m_property mp_properties_base[] = {
     {"hwdec-dolby-vision-current", mp_property_hwdec_dolby_vision_current},
     {"dolby-vision-status", mp_property_dovi_status},
     {"audio-status", mp_property_audio_status},
+#if HAVE_TIZEN_ESPLUS
+    {"tizen-video", mp_property_tizen_video},
+#endif
     {"dolby-vision-summary", mp_property_dovi_summary},
     {"hwdec-interop", mp_property_hwdec_interop},
 

@@ -49,8 +49,8 @@
 #include "video/out/opengl/tbm_dr.h"
 #include "video/out/opengl/ra_gl.h"
 #include "video/out/tizen_esplus.h"
-#include "video/out/tizen_steps.h"
 #endif
+#include "video/out/tizen_steps.h"
 
 // must be sorted, and terminated with 0
 int filter_sizes[] =
@@ -61,11 +61,9 @@ struct vertex_pt {
     float x, y;
 };
 
-#define UPLOAD_SETS 3
 
 struct texplane {
     struct ra_tex *tex;
-    struct ra_tex *sets[UPLOAD_SETS]; // tex is one of them, see next_upload_set()
     int w, h;
     bool flipped;
     // Tizen zero-copy (tbm_dr): this frame's plane is read straight from the
@@ -159,7 +157,6 @@ struct dr_buffer {
     uint64_t flushed_id; // last image id made visible to the GPU (tbm)
     // tbm: read by the frame being drawn; gets its fence once it is drawn.
     bool zc_used;
-    uint64_t zc_sum;     // tbm self-check: picture sum when first referenced
     // The mpi reference will keep the data from being recycled (or from other
     // references gaining write access) while the GPU is accessing the buffer.
     // For tbm buffers the GPU samples the buffer itself, at every draw of the
@@ -208,12 +205,6 @@ struct gl_video {
     struct dr_buffer *dr_buffers;
     int num_dr_buffers;
     // Tizen zero-copy self-check.
-    int zc_check;          // MPV_TBM_CHECK=1: -1 unknown, 0 off, 1 on
-    int64_t zc_stat_time;
-    void *upload_fence[UPLOAD_SETS]; // GLsync: the GPU has read that set
-    int upload_set;
-    bool upload_drawn;
-    int zc_pics, zc_read, zc_read_bad, zc_texels_bad, zc_changed;
     // Subtitles over Samsung's video plane (esplus_sub_pts).
     bool esplus_lead_read, esplus_lead_on;
     bool esplus_lead_auto;  // lead is the TV's own delay: whole frames from the pts
@@ -506,9 +497,7 @@ static OPT_STRING_VALIDATE_FUNC(validate_target_gamut);
 
 const struct m_sub_options gl_video_conf = {
     .opts = (const m_option_t[]) {
-        {"esplus-test", OPT_INT(esplus_test), M_RANGE(0, 240)},
         {"esplus-fix", OPT_INT(esplus_fix), M_RANGE(0, INT_MAX)},
-        {"esplus-rest", OPT_INT(esplus_rest), M_RANGE(0, 350)},
         {"gpu-dumb-mode", OPT_CHOICE(dumb_mode,
             {"auto", 0}, {"yes", 1}, {"no", -1})},
         {"gamma-factor", OPT_FLOAT(gamma), M_RANGE(0.1, 2.0)},
@@ -1146,71 +1135,6 @@ static void init_video(struct gl_video *p)
     gl_video_setup_hooks(p);
 }
 
-#if HAVE_TIZEN_ESPLUS
-static void upload_forget(struct gl_video *p)
-{
-    for (int i = 0; i < UPLOAD_SETS; i++) {
-        if (p->upload_fence[i])
-            ra_gl_get(p->ra)->DeleteSync(p->upload_fence[i]);
-        p->upload_fence[i] = NULL;
-    }
-    p->upload_set = 0;
-    p->upload_drawn = false;
-}
-
-static bool upload_done(struct gl_video *p, int set)
-{
-    GL *gl = ra_gl_get(p->ra);
-    if (p->upload_fence[set] &&
-        gl->ClientWaitSync(p->upload_fence[set], 0, 0) == GL_TIMEOUT_EXPIRED)
-        return false;
-    if (p->upload_fence[set])
-        gl->DeleteSync(p->upload_fence[set]);
-    p->upload_fence[set] = NULL;
-    return true;
-}
-
-// Writing a picture into textures that the GPU still reads the last one from makes the
-// driver wait for it or find new memory for all of it. So the next set of textures is
-// taken then, and made the first time. A GPU that keeps up never needs a second one.
-static void next_upload_set(struct gl_video *p)
-{
-    struct texplane *planes = p->image.planes;
-    if (!ra_is_gl(p->ra) || !ra_gl_get(p->ra)->FenceSync ||
-        !(atomic_load(&esplus_fix) & ESPLUS_FIX_UPLOAD))
-        return;
-    int now = p->upload_set, next = now;
-    for (int n = 0; n < p->plane_count; n++)
-        planes[n].sets[now] = planes[n].tex;
-    for (int i = 0; i < UPLOAD_SETS && !upload_done(p, next); i++)
-        next = (next + 1) % UPLOAD_SETS;
-    if (next == now)
-        return; // free, or all of them are in use
-    for (int n = 0; n < p->plane_count; n++) {
-        if (!planes[n].sets[next])
-            planes[n].sets[next] = ra_tex_create(p->ra, &planes[n].tex->params);
-        if (!planes[n].sets[next])
-            return;
-    }
-    for (int n = 0; n < p->plane_count; n++)
-        planes[n].tex = planes[n].sets[next];
-    p->upload_set = next;
-}
-
-// After the drawing that read the textures.
-static void upload_fence_used(struct gl_video *p)
-{
-    if (!p->upload_drawn)
-        return;
-    p->upload_drawn = false;
-    GL *gl = ra_gl_get(p->ra);
-    int set = p->upload_set;
-    if (p->upload_fence[set])
-        gl->DeleteSync(p->upload_fence[set]);
-    p->upload_fence[set] = gl->FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-}
-#endif
-
 static uint8_t *dr_data(struct dr_buffer *b)
 {
 #if HAVE_TIZEN_ESPLUS
@@ -1243,19 +1167,6 @@ static struct dr_buffer *gl_find_dr_buffer(struct gl_video *p, uint8_t *ptr)
 }
 
 #if HAVE_TIZEN_ESPLUS
-// Zero-copy test mode: a sum over 8 rows of a picture's first plane, to see
-// whether its buffer was written again while it was still held.
-static uint64_t zc_sum(struct mp_image *mpi)
-{
-    uint64_t h = UINT64_C(1469598103934665603);
-    for (int r = 0; r < 8; r++) {
-        const uint8_t *row = mpi->planes[0] + (size_t)(mpi->h * (2 * r + 1) / 16) * mpi->stride[0];
-        for (int i = 0; i < 512; i += 8)
-            h = (h ^ *(const uint64_t *)(row + i * 4)) * UINT64_C(1099511628211);
-    }
-    return h;
-}
-
 // Tizen zero-copy: the GPU reads the buffer of this picture in the frame being
 // drawn. Keeps it referenced (so the decoder does not get it back) until the
 // fence put after this frame (zc_fence_used) has signalled.
@@ -1268,11 +1179,8 @@ static void zc_mark_used(struct gl_video *p, struct mp_image *mpi)
         if (!b || !b->tbm)
             continue;
         b->zc_used = true;
-        if (!b->mpi) {
+        if (!b->mpi)
             b->mpi = mp_image_new_ref(mpi);
-            if (p->zc_check > 0)
-                b->zc_sum = zc_sum(mpi);
-        }
     }
 }
 
@@ -1310,8 +1218,6 @@ again:;
             // finished: keep it from the decoder. (When forced, wait for it.)
             res = !buffer->zc_used && tbm_dr_poll(buffer->tbm, p->ra, force);
             if (res || force) {
-                if (p->zc_check > 0 && zc_sum(buffer->mpi) != buffer->zc_sum)
-                    p->zc_changed++;
                 // It may come back with another picture under a reused id.
                 buffer->flushed_id = 0;
                 buffer->zc_used = false;
@@ -1375,16 +1281,8 @@ static void uninit_video(struct gl_video *p)
 
     for (int n = 0; n < p->plane_count; n++) {
         struct texplane *plane = &vimg->planes[n];
-        for (int i = 0; i < UPLOAD_SETS; i++) {
-            if (plane->sets[i] == plane->tex)
-                plane->sets[i] = NULL;
-            ra_tex_free(p->ra, &plane->sets[i]);
-        }
         ra_tex_free(p->ra, &plane->tex);
     }
-#if HAVE_TIZEN_ESPLUS
-    upload_forget(p);
-#endif
     *vimg = (struct video_image){0};
 
     // Invalidate image_params to ensure that gl_video_config() will call
@@ -3646,7 +3544,6 @@ static double subs_pts(struct gl_video *p, struct mp_image *mpi, double pts)
 // pass_yuv_target() to put on top of it. Drawn again only if they changed.
 static void pass_draw_sub_layer(struct gl_video *p, int frame_flags)
 {
-    esplus_test = ((struct gl_video_opts *)p->opts_cache->opts)->esplus_test;
     int w = p->sub_tex->params.w, h = p->sub_tex->params.h;
     int64_t start = mp_time_ns();
     p->prepared = 0;
@@ -4425,7 +4322,6 @@ done:
     // Zero-copy buffers read by this frame go back to the decoder only once
     // the GPU has drawn it (the caller draws asynchronously).
     zc_fence_used(p);
-    upload_fence_used(p);
 #endif
 
     p->frames_rendered++;
@@ -4508,7 +4404,6 @@ bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
 #if HAVE_TIZEN_ESPLUS
     // Not p->opts: in dumb mode, the usual one here, that has only a few options.
     atomic_store(&esplus_fix, ((struct gl_video_opts *)p->opts_cache->opts)->esplus_fix);
-    atomic_store(&esplus_rest, ((struct gl_video_opts *)p->opts_cache->opts)->esplus_rest);
     esplus_keep_freed(atomic_load(&esplus_fix) & ESPLUS_FIX_KEEP_FREED);
 #endif
     esplus_steps_begin(p->log, "a picture");
@@ -4779,7 +4674,6 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
         // Drawn again (redraw without a cached frame): the GPU reads the
         // zero-copy buffer once more, so it needs a newer fence.
         zc_mark_used(p, vimg->mpi);
-        p->upload_drawn = !!p->upload_fence[p->upload_set];
 #endif
         return true;
     }
@@ -4875,43 +4769,9 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
                 timer_pool_stop(p->upload_timer);
                 goto error;
             }
-            if (p->zc_check < 0) {
-                const char *c = getenv("MPV_TBM_CHECK");
-                p->zc_check = c && c[0] == '1';
-            }
             // Referenced from here until the GPU has drawn the last frame
             // that read it (fence in gl_video_render_frame).
             zc_mark_used(p, mpi);
-            if (n == 0) {
-                if (p->zc_check) {
-                    p->zc_pics++;
-                    if (p->zc_pics % 4 == 0) {
-                        // Five rows spread over the picture, 256 texels each.
-                        for (int r = 0; r < 5; r++) {
-                            size_t row = (size_t)(mpi->h * (2 * r + 1) / 10);
-                            size_t off = mpi->planes[0] - zc->tbm->data + row * mpi->stride[0] + (r * 300 & ~3);
-                            int bad = tbm_dr_check(zc->tbm, p->ra, off, 256);
-                            if (bad >= 0) {
-                                p->zc_read++;
-                                p->zc_read_bad += bad > 0;
-                                p->zc_texels_bad += bad;
-                            }
-                        }
-                    }
-                    int64_t now = mp_time_ns();
-                    if (now - p->zc_stat_time > MP_TIME_S_TO_NS(10)) {
-                        int held = 0;
-                        for (int i = 0; i < p->num_dr_buffers; i++)
-                            held += p->dr_buffers[i].tbm && p->dr_buffers[i].mpi;
-                        if (p->zc_stat_time)
-                            MP_INFO(p, "zero-copy check 10s: %d pictures, GPU readback %d rows, %d differ (%d texels), %d buffers written while held; %d buffers, %d held for the GPU\n",
-                                    p->zc_pics, p->zc_read, p->zc_read_bad, p->zc_texels_bad, p->zc_changed,
-                                    p->num_dr_buffers, held);
-                        p->zc_stat_time = now;
-                        p->zc_pics = p->zc_read = p->zc_read_bad = p->zc_texels_bad = p->zc_changed = 0;
-                    }
-                }
-            }
             plane->ext_tex = tex;
             plane->flipped = false;
             plane->lin_off = mpi->planes[n] - zc->tbm->data;
@@ -4926,12 +4786,6 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
 #endif
 
         esplus_step(n ? "uploading the colour planes" : "uploading the brightness plane");
-#if HAVE_TIZEN_ESPLUS
-        if (n == 0)
-            next_upload_set(p);
-        p->upload_drawn = ra_is_gl(p->ra) && ra_gl_get(p->ra)->FenceSync &&
-                          (atomic_load(&esplus_fix) & ESPLUS_FIX_UPLOAD);
-#endif
         struct ra_tex_upload_params params = {
             .tex = plane->tex,
             .src = mpi->planes[n],
@@ -5339,7 +5193,6 @@ struct gl_video *gl_video_init(struct ra *ra, struct mp_log *log,
 #endif
     struct gl_video *p = talloc_ptrtype(NULL, p);
     *p = (struct gl_video) {
-        .zc_check = -1,
         .ra = ra,
         .global = g,
         .log = log,

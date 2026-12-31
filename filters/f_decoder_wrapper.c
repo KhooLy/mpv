@@ -265,25 +265,7 @@ struct priv {
     bool attached_picture;
     bool pts_reset;
     int attempt_framedrops; // try dropping this many frames
-    // Catch-up skipping (MPV_CATCHUP_SKIP=1, Fluxa): while the output queue
-    // (vd-queue) has run dry, skip decoding pictures nothing refers to.
-    bool catchup_skip;
-    int catchup_out;          // pictures output since the last reset
-    int catchup_skipped;      // packets skipped in the current run
-    int64_t refill_next;     // see calm_refill()
-    int refill_num;
-    int64_t refill_from;
-    bool refill_rested;
-    int64_t refill_bytes;   // of the first few packets after the keyframe
-    int64_t refill_size;    // of a packet lately
-    atomic_int jump_lead;
-    bool core_left;                 // the decoder's threads keep off the first core
-    _Atomic int64_t playing_since; // 0: not yet since the jump
-    struct {                // of the first 1.4 s from then on, for the log
-        int64_t from, at;
-        double self, tv;
-        char ready[120], cores[120], all[120];
-    } refill_log;
+    bool queue_set;         // the queue's limits, since the last jump
     int64_t framedrop_logged; // last log of mpv's own decoder framedrop
     int dropped_frames; // total frames _probably_ dropped
     int extra_hw_frames; // extra surfaces retained outside the decoder
@@ -411,18 +393,10 @@ static void decf_reset(struct mp_filter *f)
     mp_mutex_lock(&p->cache_lock);
     p->pts_reset = false;
     p->attempt_framedrops = 0;
-    p->catchup_skip = false;
-    p->catchup_out = 0;
-    p->catchup_skipped = 0;
     p->dropped_frames = 0;
     mp_mutex_unlock(&p->cache_lock);
 
-    p->refill_next = p->refill_num = 0;
-    p->refill_rested = false;
-    p->refill_bytes = p->refill_size = 0;
-    atomic_store(&p->jump_lead, 0);
-    atomic_store(&p->playing_since, 0);
-    p->refill_log.from = 0;
+    p->queue_set = false;
 
     p->coverart_returned = 0;
     p->eof_output = false;
@@ -843,19 +817,6 @@ bool mp_decoder_wrapper_queue_full(struct mp_decoder_wrapper *d)
     return p->queue && mp_async_queue_is_full(p->queue);
 }
 
-void mp_decoder_wrapper_playing(struct mp_decoder_wrapper *d)
-{
-    struct priv *p = d->f->priv;
-    int64_t none = 0;
-    atomic_compare_exchange_strong(&p->playing_since, &none, mp_time_ns());
-}
-
-int mp_decoder_wrapper_get_jump_lead(struct mp_decoder_wrapper *d)
-{
-    struct priv *p = d->f->priv;
-    return atomic_load(&p->jump_lead);
-}
-
 double mp_decoder_wrapper_get_container_fps(struct mp_decoder_wrapper *d)
 {
     struct priv *p = d->f->priv;
@@ -1208,8 +1169,6 @@ static void correct_audio_pts(struct priv *p, struct mp_aframe *aframe)
 
 static void process_output_frame(struct priv *p, struct mp_frame frame)
 {
-    if (frame.type == MP_FRAME_VIDEO)
-        p->catchup_out++;
     if (frame.type == MP_FRAME_VIDEO) {
         struct mp_image *mpi = frame.data;
 
@@ -1254,291 +1213,17 @@ static bool is_new_segment(struct priv *p, struct mp_frame frame)
 }
 
 #if HAVE_TIZEN_ESPLUS
-// FFmpeg names its threads itself, a moment after they start, so not when the codec is
-// opened. An ordinary thread cannot get a higher priority back.
-static MP_UNUSED void lower_decoder(struct priv *p)
-{
-    int num = 0, least = 20;
-    DIR *dir = opendir("/proc/self/task");
-    for (struct dirent *d; dir && (d = readdir(dir));) {
-        char path[64], name[32] = "";
-        int tid = atoi(d->d_name);
-        snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
-        FILE *f = tid ? fopen(path, "r") : NULL;
-        if (!f)
-            continue;
-        bool ours = fgets(name, sizeof(name), f) && !strncmp(name, "av:", 3);
-        fclose(f);
-        if (!ours)
-            continue;
-        setpriority(PRIO_PROCESS, tid, 10);
-        least = MPMIN(least, getpriority(PRIO_PROCESS, tid));
-        num++;
-    }
-    if (dir)
-        closedir(dir);
-    MP_INFO(p, "decoder threads: %d at nice %d or lower priority\n", num, num ? least : 0);
-}
-
-// Three decoder threads and one for the subtitles took all four cores, and the GPU's driver
-// got none: pictures that were drawn in time were done 100 to 350 ms late. On average the
-// two need less than three cores. The subtitles' see to it themselves (sd_ass.c).
-// For how many pictures after a jump the subtitles' threads keep off that core as well.
-static int core_free_for(void)
-{
-    return atomic_load(&esplus_fix) & ESPLUS_FIX_EASE ? 168 : 84;
-}
-
-static void leave_a_core(struct priv *p, bool on)
-{
-    int num = 0, bad = 0;
-    p->core_left = on;
-    // The subtitles' threads only for a moment after a jump. Later they may use it: they let the
-    // GPU's driver go first, and next to the decoder on three cores they were too many.
-    atomic_store(&esplus_core_free, on && p->refill_num < core_free_for());
-    DIR *dir = opendir("/proc/self/task");
-    for (struct dirent *d; dir && (d = readdir(dir));) {
-        char path[64], name[32] = "";
-        int tid = atoi(d->d_name);
-        snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
-        FILE *f = tid ? fopen(path, "r") : NULL;
-        if (!f)
-            continue;
-        bool ours = fgets(name, sizeof(name), f) &&
-                    !strncmp(name, "av:", 3);
-        fclose(f);
-        if (!ours)
-            continue;
-        num++;
-        bad += !esplus_leave_core(tid, on);
-    }
-    if (dir)
-        closedir(dir);
-    if (p->refill_num != 12)
-        MP_INFO(p, "%d threads %s the first core%s\n", num, on ? "leave" : "may use",
-                bad ? ", NOT ALLOWED" : "");
-}
-
-// After a jump the queue is empty, and a decoder on the CPU filled it at full speed.
-// That is when the first pictures are drawn, and the GPU took up to 130 ms longer for
-// them. So once playback is there, hardly faster than it plays, until the queue
-// holds a second or so. Not when it runs empty: then every picture counts.
 static void update_queue_config(struct priv *p);
 
-// Every 0.1 s after enough pictures were ready: how many are, and how many cores this
-// app and the whole TV used since. The GPU's work waits when all are taken.
-static void log_memory(struct priv *p, const char *when)
+// At the first packet after a jump of a video that mpv decodes: the queue's limits may be
+// others by now, they depend on the TV's free memory.
+static void jumped(struct priv *p)
 {
-    static const char *const names[] = {"MemFree:", "MemAvailable:", "CmaFree:", "allocstall",
-        "pgscan_direct", "pgscan_kswapd", "pgsteal_direct", "compact_stall", "pswpout", "pswpin"};
-    static long long was[10];
-    char out[400] = "", line[160];
-    for (int f = 0; f < 2; f++) {
-        FILE *file = fopen(f ? "/proc/vmstat" : "/proc/meminfo", "r");
-        long long is[10] = {0};
-        while (file && fgets(line, sizeof(line), file)) {
-            char *value = strchr(line, ' ');
-            for (int i = f ? 3 : 0; value && i < (f ? 10 : 3); i++) {
-                if (!strncmp(line, names[i], strlen(names[i])))
-                    is[i] += atoll(value);
-            }
-        }
-        if (file)
-            fclose(file);
-        for (int i = f ? 3 : 0; i < (f ? 10 : 3); i++) {
-            size_t n = strlen(out);
-            snprintf(out + n, sizeof(out) - n, " %s %lld", names[i], f ? is[i] - was[i] : is[i] / 1024);
-            was[i] = is[i];
-        }
-    }
-    MP_INFO(p, "memory %s (MB, then counts since the last):%s\n", when, out);
-}
-
-static void log_refill(struct priv *p, int64_t now, int queued)
-{
-    if (!p->refill_log.from ||
-        (p->refill_log.self && now - p->refill_log.at < MP_TIME_MS_TO_NS(100)))
+    if (p->queue_set || !p->queue || p->header->type != STREAM_VIDEO ||
+        p->start_pts != MP_NOPTS_VALUE || !esplus_sound_only())
         return;
-    struct rusage u = {0};
-    getrusage(RUSAGE_SELF, &u);
-    double self = u.ru_utime.tv_sec + u.ru_stime.tv_sec +
-                  (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6, tv = 0;
-    FILE *f = fopen("/proc/stat", "r");
-    long long t[8] = {0};
-    if (f && fscanf(f, "cpu %lld %lld %lld %lld %lld %lld %lld %lld", &t[0], &t[1], &t[2],
-                    &t[3], &t[4], &t[5], &t[6], &t[7]) == 8)
-        tv = (t[0] + t[1] + t[2] + t[5] + t[6] + t[7]) / (double)sysconf(_SC_CLK_TCK);
-    if (f)
-        fclose(f);
-    double step = MPMAX(now - p->refill_log.at, 1) / 1e9;
-    size_t a = strlen(p->refill_log.ready), b = strlen(p->refill_log.cores), c = strlen(p->refill_log.all);
-    if (p->refill_log.self) {
-        snprintf(p->refill_log.ready + a, sizeof(p->refill_log.ready) - a, " %.2f:%d",
-                 (now - p->refill_log.from) / 1e9, queued);
-        snprintf(p->refill_log.cores + b, sizeof(p->refill_log.cores) - b, " %.1f",
-                 (self - p->refill_log.self) / step);
-        snprintf(p->refill_log.all + c, sizeof(p->refill_log.all) - c, " %.1f",
-                 (tv - p->refill_log.tv) / step);
-    }
-    p->refill_log.self = self;
-    p->refill_log.tv = tv;
-    p->refill_log.at = now;
-    if (now - p->refill_log.from > MP_TIME_MS_TO_NS(1400)) {
-        MP_INFO(p, "refill after a jump, rest %d ms: pictures ready%s | cores, Fluxa%s | cores, "
-                "TV%s\n", atomic_load(&esplus_rest), p->refill_log.ready, p->refill_log.cores,
-                p->refill_log.all);
-        p->refill_log.from = 0;
-    }
-}
-
-static void calm_refill(struct priv *p, size_t bytes)
-{
-    double fps = p->fps > 0 ? p->fps : 24;
-    if (!p->queue || p->header->type != STREAM_VIDEO || p->start_pts != MP_NOPTS_VALUE ||
-        !esplus_sound_only())
-        return;
-    int fix = atomic_load(&esplus_fix);
-    // All the slowing down below was made while the TV ran every thread of the app as a
-    // real-time one: the decoder then really kept the GPU's driver from its cores. As an
-    // ordinary thread it does not, and what it gets done early covers the heavy parts.
-    if (fix & ESPLUS_FIX_FREE_RUN) {
-        if (p->core_left)
-            leave_a_core(p, false);
-        if (p->refill_num > 60)
-            return;
-        int64_t at = mp_time_ns();
-        if (!p->refill_num) {
-            update_queue_config(p); // the option may have changed
-            p->refill_log.from = p->refill_log.at = at;
-            p->refill_log.self = p->refill_log.tv = 0;
-            p->refill_log.ready[0] = p->refill_log.cores[0] = p->refill_log.all[0] = 0;
-        }
-        p->refill_num++;
-        if (p->refill_num <= 5)
-            p->refill_bytes += bytes;
-        if (p->refill_num == 5 && (fix & ESPLUS_FIX_HEAVY) && p->refill_bytes > 5 * ESPLUS_HEAVY_BYTES)
-            atomic_store(&p->jump_lead, ESPLUS_HEAVY_LEAD);
-        log_refill(p, at, mp_async_queue_get_frames(p->queue));
-        return;
-    }
-    // Large and small ones take turns: go by the last few, not by each. They can also begin
-    // later (small ones after the jump, then 600 to 900 kB each 2 s after the start), so this
-    // looks at all of them, not only at those after a jump.
-    p->refill_size += ((int64_t)bytes - p->refill_size) / 6;
-    bool large = (fix & ESPLUS_FIX_HEAVY) && p->refill_size > ESPLUS_HEAVY_BYTES;
-    if (p->refill_num > 10 * fps && !large) {
-        if (p->core_left)
-            leave_a_core(p, false);
-        return;
-    }
-    if (!p->refill_num)
-        p->refill_from = mp_time_ns();
-    int64_t since_jump = mp_time_ns() - p->refill_from;
-    if ((fix & ESPLUS_FIX_NICE) && since_jump > MP_TIME_MS_TO_NS(2900) && since_jump < MP_TIME_MS_TO_NS(3450)) {
-        int before = mp_async_queue_get_frames(p->queue), ready = before;
-        while (ready > 7 && mp_time_ns() - p->refill_from < MP_TIME_MS_TO_NS(3450)) {
-            mp_sleep_ns(MP_TIME_MS_TO_NS(5));
-            ready = mp_async_queue_get_frames(p->queue);
-        }
-        MP_INFO(p, "rested while the controls go: %.0f ms, pictures ready %d, then %d\n",
-                (mp_time_ns() - p->refill_from - since_jump) / 1e6, before, ready);
-    }
-    // the threads get their names a moment after they start
-    // Only until the queue is filled again: over a long heavy part the decoder was late
-    // on three cores.
-    if ((fix & ESPLUS_FIX_CORE) && (p->refill_num == 1 || p->refill_num == 12))
-        leave_a_core(p, true);
-    // Then for as long as the pictures are large, in long heavy parts too: two hitches a minute
-    // came from there. Not when it falls behind.
-    if (p->refill_num >= 84 && (fix & ESPLUS_FIX_CORE)) {
-        int ready = mp_async_queue_get_frames(p->queue);
-        bool keep = fix & ESPLUS_FIX_KEEP_CORE, free = p->core_left;
-        // With the decoder on the three others the subtitles' threads mostly got that core, for
-        // 10 ms a frame. They wait for a place on the others while enough pictures are ready.
-        if (p->refill_num >= core_free_for()) {
-            bool aside = atomic_load(&esplus_core_free) ? ready > 10 : ready > 14;
-            atomic_store(&esplus_core_free, (fix & ESPLUS_FIX_SUBS_ASIDE) && free && large && aside);
-        }
-        if (free && (!keep || ready < 8 || !large))
-            leave_a_core(p, false);
-        else if (!free && keep && ready > 14 && p->refill_size > 2 * ESPLUS_HEAVY_BYTES)
-            leave_a_core(p, true);
-    }
-    if ((fix & ESPLUS_FIX_WATCH) && (p->refill_num == 1 || p->refill_num == 30 || p->refill_num == 84))
-        log_memory(p, p->refill_num == 1 ? "at the jump" : p->refill_num == 30 ? "30 pictures later" : "84 pictures later");
-    if (!p->refill_num)
-        update_queue_config(p); // the option may have changed
-    int64_t now = mp_time_ns();
-    // Twenty and more large pictures in a row (210 kB each, 40 Mbit/s) took every core at the
-    // speed they play, however even the pace. So start with more of them ready and decode
-    // slower than it plays while they last.
-    if (p->refill_num > 0 && p->refill_num <= 5)
-        p->refill_bytes += bytes;
-    if (p->refill_num == 5 && (fix & ESPLUS_FIX_HEAVY) && p->refill_bytes > 5 * ESPLUS_HEAVY_BYTES) {
-        atomic_store(&p->jump_lead, ESPLUS_HEAVY_LEAD);
-        MP_INFO(p, "large pictures after the jump, %d kB each: %d of them before the start\n",
-                (int)(p->refill_bytes / 5 >> 10), ESPLUS_HEAVY_LEAD);
-    }
-    int lead = MPMAX(ESPLUS_JUMP_LEAD, atomic_load(&p->jump_lead));
-    p->refill_num++;
-    int queued = mp_async_queue_get_frames(p->queue);
-    // At full speed for the first few, then twice as fast as it plays, up to what playback
-    // starts with. From then on hardly faster than it plays until the queue is full:
-    // whenever the decoder takes every core, the GPU's own work waits, 100 ms at a time.
-    // It used to rest for 0.2 s there, so that the first pictures got through. By then
-    // half of them were used up, and it filled up again at twice the speed: the holds
-    // only came 0.2 s later. At an even speed there is no peak at all.
-    int calm = fix & ESPLUS_FIX_PACE ? 4 : ESPLUS_JUMP_LEAD;
-    int rest = atomic_load(&esplus_rest);
-    if (queued < calm || p->refill_next < now - MP_TIME_MS_TO_NS(200))
-        p->refill_next = now;
-    if (queued >= lead && !p->refill_rested) {
-        p->refill_rested = true;
-        p->refill_next = now + MP_TIME_MS_TO_NS(rest);
-        p->refill_log.from = p->refill_log.at = now;
-        p->refill_log.self = p->refill_log.tv = 0;
-        p->refill_log.ready[0] = p->refill_log.cores[0] = p->refill_log.all[0] = 0;
-    }
-    log_refill(p, now, queued);
-    // Large pictures: nothing more until playback runs, and a moment longer. The first
-    // pictures then have the cores to themselves; 130 to 250 kB each kept all of them busy
-    // at any pace, and 4 to 6 of the first ten pictures were shown too late.
-    if ((fix & ESPLUS_FIX_REST) && lead > ESPLUS_JUMP_LEAD && p->refill_rested &&
-        queued > lead / 2)
-    {
-        int64_t since = atomic_load(&p->playing_since);
-        int64_t until = since ? since + MP_TIME_MS_TO_NS(ESPLUS_HEAVY_REST) : INT64_MAX;
-        for (int n = 0; n < 60 && mp_time_ns() < until; n++) {
-            mp_sleep_ns(MP_TIME_MS_TO_NS(5));
-            if (!since && (since = atomic_load(&p->playing_since)))
-                until = since + MP_TIME_MS_TO_NS(ESPLUS_HEAVY_REST);
-        }
-        now = mp_time_ns();
-        p->refill_next = MPMAX(p->refill_next, now);
-    }
-    if (p->refill_next > now && queued >= calm)
-        mp_sleep_ns(MPMIN(p->refill_next - now, MP_TIME_MS_TO_NS(MPMAX(rest, 200))));
-    bool hurry = queued < lead && (rest || !p->refill_rested);
-    // Slower than it plays only for a moment after a jump. A long heavy part used up what was
-    // ready that way, and fell behind at its hardest place: the easier seconds before it are
-    // there to get ahead.
-    bool gently = p->refill_num < lead + 1.5 * fps && queued > 7 &&
-        (large || (lead > ESPLUS_JUMP_LEAD && p->refill_size > ESPLUS_HEAVY_BYTES / 2));
-    double speed = hurry ? 2.0 : gently ? 0.6 : 1.1;
-    // That left 8 of 22 pictures, and then the pace doubled among the largest ones: the GPU was
-    // late there, also because Fluxa draws its window once more 3.6 s after a jump. So the fewer are ready, the faster.
-    if ((fix & ESPLUS_FIX_EASE) && !hurry && large && lead > ESPLUS_JUMP_LEAD && p->refill_num < 10 * fps)
-        speed = queued >= 20 ? 0.6 : queued >= 17 ? 0.8 : queued >= 13 ? 0.95 : 1.1;
-    double pace = 1.0 / (speed * fps);
-    // Five pictures of 600 to 900 kB in a row are half a second of work. At the speed they play
-    // they took every core, and the GPU's work waited for up to 90 ms. A core unpacks about
-    // 6 MB a second here: spaced like this they take two, and what is ready covers the rest.
-    if ((fix & ESPLUS_FIX_SPREAD) && !hurry && queued > 7)
-        pace = MPMAX(pace, bytes / 12e6);
-    // With many ready there is time for one after another.
-    if ((fix & ESPLUS_FIX_EASE) && !hurry && queued > 13 && bytes > 400 << 10)
-        pace = MPMAX(pace, bytes / 6.5e6);
-    p->refill_next += (int64_t)(pace * 1e9);
+    p->queue_set = true;
+    update_queue_config(p);
 }
 #endif
 
@@ -1602,25 +1287,6 @@ static void feed_packet(struct priv *p)
             }
         }
 
-        const char *catchup_env = getenv("MPV_CATCHUP_SKIP");
-        bool catchup = catchup_env && strcmp(catchup_env, "1") == 0 &&
-                       p->header && p->header->type == STREAM_VIDEO;
-        if (catchup && p->queue && packet && framedrop_type == 0) {
-            int queued = mp_async_queue_get_frames(p->queue);
-            if (p->catchup_skip && queued >= 6) {
-                MP_INFO(p, "catch-up over after %d pictures (non-reference ones skipped), %d queued\n",
-                        p->catchup_skipped, queued);
-                p->catchup_skip = false;
-            } else if (!p->catchup_skip && queued < 2 && p->catchup_out >= 24) {
-                p->catchup_skip = true;
-                p->catchup_skipped = 0;
-            }
-            if (p->catchup_skip) {
-                framedrop_type = 1;
-                p->catchup_skipped++;
-            }
-        }
-
         if (start_pts != MP_NOPTS_VALUE && packet && p->play_dir > 0 &&
             packet->pts < start_pts - .005 && !p->has_broken_packet_pts)
             framedrop_type = 2;
@@ -1633,7 +1299,7 @@ static void feed_packet(struct priv *p)
 
 #if HAVE_TIZEN_ESPLUS
     if (packet)
-        calm_refill(p, packet->len);
+        jumped(p);
 #endif
 
     double pkt_pts = packet ? packet->pts : MP_NOPTS_VALUE;

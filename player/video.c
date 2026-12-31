@@ -30,6 +30,7 @@
 #include "common/common.h"
 #include "common/encode.h"
 #include "options/m_property.h"
+#include "osdep/threads.h"
 #include "osdep/timer.h"
 
 #include "audio/out/ao.h"
@@ -46,8 +47,8 @@
 #include "video/out/vo.h"
 #if HAVE_TIZEN_ESPLUS
 #include "video/out/tizen_esplus.h"
-#include "video/out/tizen_steps.h"
 #endif
+#include "video/out/tizen_steps.h"
 
 #include "core.h"
 #include "command.h"
@@ -662,8 +663,8 @@ static bool check_for_forced_eof(struct MPContext *mpctx)
 // below took that back over a second: the picture crawled and stumbled. So the second
 // picture waits until the clock runs and is timed by it alone. The same with pictures
 // from the TV's decoder: until its player had started, mpv asked for up to ten that
-// could not be there, and was behind when they came.
-static struct {
+// could not be there, and was behind when they came. One for each player's thread.
+static thread_local struct {
     bool wait, snap;
     double since, at, tv;
     double settled; // until then a slow start of the clock is let be
@@ -1221,8 +1222,9 @@ static void apply_video_crop(struct MPContext *mpctx, struct vo *vo)
     }
 }
 
-// What the core did since it gave the VO the last picture. Core thread only.
-static struct {
+// What the core did since it gave the VO the last picture. Each player has a core
+// thread of its own, and several can run at once (a trailer beside the video).
+static thread_local struct {
     int pictures;           // since playback started or was reset
     int64_t last;           // when the last picture was handed over
     int no_picture, no_subs, early;
@@ -1280,7 +1282,7 @@ static void trace_picture(struct MPContext *mpctx, int64_t due)
         struct track *track = mpctx->vo_chain->track;
         int queued = track && track->dec ?
                      mp_decoder_wrapper_get_queued_frames(track->dec) : -1;
-        MP_INFO(mpctx, "late hand-over: %.0f ms before due, %.0f ms after the "
+        MP_MSG(mpctx, MSGL_TV, "late hand-over: %.0f ms before due, %.0f ms after the "
                 "last | no decoded picture x%d, subtitles not ready x%d, too "
                 "early x%d (last %.0f ms ago with %.0f ms to go) | %d pictures "
                 "decoded ahead | %d loops, asleep %.0f ms, overslept %.0f ms | "
@@ -1357,7 +1359,7 @@ static bool first_subtitles_ready(struct MPContext *mpctx, double pts)
         return false;
     }
     if (waited > 1)
-        MP_INFO(mpctx, "subtitles of the first picture: %s after %.0f ms\n",
+        MP_MSG(mpctx, MSGL_TV, "subtitles of the first picture: %s after %.0f ms\n",
                 ready ? "ready" : "not ready", waited);
     asked = MP_NOPTS_VALUE;
     return true;
@@ -1574,7 +1576,7 @@ void write_video(struct MPContext *mpctx)
     int64_t since = mp_time_ns() - mpctx->time_frame_at;
     if (since > MP_TIME_MS_TO_NS(10) && told < 100) {
         told++;
-        MP_INFO(mpctx, "%.0f ms between a picture's time and its plan\n", since / 1e6);
+        MP_MSG(mpctx, MSGL_TV, "%.0f ms between a picture's time and its plan\n", since / 1e6);
     }
 #if HAVE_TIZEN_ESPLUS
     // Pictures the TV decodes for us are timed by its own clock.
@@ -1604,7 +1606,7 @@ void write_video(struct MPContext *mpctx)
     start_clock.snap = false;
     if (mpctx->restart_lead_check > 0 && mpctx->video_pts != MP_NOPTS_VALUE &&
         !--mpctx->restart_lead_check && mpctx->vo_chain->track && mpctx->vo_chain->track->dec)
-        MP_INFO(mpctx, "%d decoded frames left when the fourth picture went out\n",
+        MP_MSG(mpctx, MSGL_TV, "%d decoded frames left when the fourth picture went out\n",
                 mp_decoder_wrapper_get_queued_frames(mpctx->vo_chain->track->dec));
 #endif
 

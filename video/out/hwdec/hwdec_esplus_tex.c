@@ -571,35 +571,6 @@ static void mapper_uninit(struct ra_hwdec_mapper *mapper)
     }
 }
 
-// Test: the clip shows each picture's number as 12 black or white squares at the top left.
-static void read_mark(struct ra_hwdec_mapper *mapper, void *surface, double pts)
-{
-    static int num, off[9], last = 99;
-    struct tbm_info info = {0};
-    if (!fn.map || !fn.unmap || fn.map(surface, 1, &info))
-        return;
-    const uint8_t *row = (const uint8_t *)info.planes[0].ptr + 32 * info.planes[0].stride;
-    int shown = 0;
-    bool clear = true;
-    for (int n = 0; n < 12; n++) {
-        int v = row[n * 64 + 32];
-        shown |= (v > 126) << n;
-        clear &= v < 60 || v > 190;
-    }
-    fn.unmap(surface);
-    int d = shown - (int)lrint(pts * 24000 / 1001);
-    if (d != last && num < 100000)
-        MP_INFO(mapper, "mark: %.3f shows picture %d, off by %d%s\n", pts, shown, d,
-                clear ? "" : " (not clear)");
-    last = d;
-    off[MPCLAMP(d, -4, 4) + 4]++;
-    if (++num % 120 == 0) {
-        MP_INFO(mapper, "marks: off by <-3/-3/-2/-1/0/1/2/3/>3: %d %d %d %d %d %d %d %d %d\n",
-                off[0], off[1], off[2], off[3], off[4], off[5], off[6], off[7], off[8]);
-        memset(off, 0, sizeof(off));
-    }
-}
-
 static int mapper_map(struct ra_hwdec_mapper *mapper)
 {
     struct priv *p = mapper->priv;
@@ -622,8 +593,6 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
         return 0;
 
     int64_t start = mp_time_ns();
-    if (esplus_test)
-        read_mark(mapper, esplus_picture_surface(pic), pts);
     struct import im = {.pic = pic, .pts = pts, .generation = generation};
     esplus_step("mapping a new picture");
     if (!import_picture(mapper, &im, esplus_picture_surface(pic))) {

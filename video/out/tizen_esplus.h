@@ -112,6 +112,8 @@ bool esplus_refused(void);
 bool esplus_pictures_wanted(void); // the setting, whatever the video is
 // Same, and a video is being played that way right now (not Hi10P).
 bool esplus_pictures_playing(void);
+// Whether the TV's video plane shows the video that plays, and got HDR10+ with it.
+bool esplus_on_tv_plane(bool *hdr10plus);
 struct es_picture;
 // The picture of this pts, or NULL if it did not come within timeout seconds, or if the
 // player is not the one of `generation` (any more).
@@ -131,16 +133,10 @@ void esplus_picture_fences(int (*state)(void *fence), void (*drop)(void *fence))
 bool esplus_fences_broken(void);
 void esplus_fences_finished(void);
 unsigned esplus_picture_generation(void);
-// Test: 1 reads the number each picture of the test clip shows; more is also the rate
-// the headers get.
-extern int esplus_test;
 // The TV decodes HEVC; read without the session lock.
 extern _Atomic bool esplus_hevc;
 // Pictures a decoder on the CPU has ready before playback starts after a jump.
 #define ESPLUS_JUMP_LEAD 10
-#define ESPLUS_HEAVY_LEAD 22        // where each picture takes most of the CPU, see calm_refill()
-#define ESPLUS_HEAVY_REST 300   // ms after the start without decoding
-#define ESPLUS_HEAVY_BYTES (75 << 10)
 
 // The TV plays only the sound; mpv decodes the video (Hi10P).
 bool esplus_sound_only(void);

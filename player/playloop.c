@@ -29,8 +29,8 @@
 #endif
 #if HAVE_TIZEN_ESPLUS
 #include "video/out/tizen_esplus.h"
-#include "video/out/tizen_steps.h"
 #endif
+#include "video/out/tizen_steps.h"
 #include "core.h"
 #include "mpv_talloc.h"
 #include "screenshot.h"
@@ -404,7 +404,7 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
         if (seek_pts < current_time && to > current_time - 1)
             to = before;
         double loaded = loaded_keyframe(mpctx, current_time, seek_pts, to);
-        MP_INFO(mpctx, "jump from %.3f to %.3f: lands on the keyframe at %.3f%s\n",
+        MP_MSG(mpctx, MSGL_TV, "jump from %.3f to %.3f: lands on the keyframe at %.3f%s\n",
                 current_time, seek_pts, loaded,
                 loaded != to ? ", the nearest one is not loaded" : "");
         to = loaded;
@@ -1473,50 +1473,32 @@ static void handle_playback_restart(struct MPContext *mpctx)
 #endif
 
     // Fluxa (Tizen): before playback starts after a seek or at the start,
-    // let the decoder queue MPV_RESTART_LEAD decoded frames (waiting 1 s at
+    // let the decoder queue some decoded frames (waiting 1 s at
     // most), so a busy stretch decoded on the CPU does not drop the first
     // second while the decoder has no lead.
     if (mpctx->video_status == STATUS_READY && mpctx->vo_chain &&
         mpctx->vo_chain->track && mpctx->vo_chain->track->dec)
     {
-        const char *env = getenv("MPV_RESTART_LEAD");
-        int lead = env ? atoi(env) : 0;
-        double due = 0; // from the start of the sound to the second picture
+        int lead = 0;
 #if HAVE_TIZEN_ESPLUS
-        if (esplus_owned_by(mpctx->global) && esplus_sound_only()) {
-            lead = MPMAX(lead, ESPLUS_JUMP_LEAD);
-            lead = MPMAX(lead, mp_decoder_wrapper_get_jump_lead(mpctx->vo_chain->track->dec));
-            if ((atomic_load(&esplus_fix) & ESPLUS_FIX_OVERLAP) && mpctx->ao &&
-                mpctx->vo_chain->filter->container_fps > 0)
-                due = ao_get_ahead(mpctx->ao) + 1 / mpctx->vo_chain->filter->container_fps;
-        }
+        if (esplus_owned_by(mpctx->global) && esplus_sound_only())
+            lead = ESPLUS_JUMP_LEAD;
 #endif
         struct mp_decoder_wrapper *dec = mpctx->vo_chain->track->dec;
         int queued = lead > 0 ? mp_decoder_wrapper_get_queued_frames(dec) : -1;
         if (queued >= 0) {
             double now = mp_time_sec();
-            if (mpctx->restart_lead_since < 0) {
+            if (mpctx->restart_lead_since < 0)
                 mpctx->restart_lead_since = now;
-                mpctx->restart_lead_first = queued;
-            }
             double waited = now - mpctx->restart_lead_since;
-            // The pictures only move once the second one is due. The rest of the lead can
-            // be decoded until then, if it comes in half of that time at the speed so far.
-            int more = queued - mpctx->restart_lead_first;
-            double rest = more >= 2 && waited > 0.015 ? (lead - queued) * waited / more : 1e9;
-            bool overlap = queued >= lead / 2 && rest < due / 2;
-            if (queued < lead && !overlap && waited < 1.0 &&
+            if (queued < lead && waited < 1.0 &&
                 !mp_decoder_wrapper_queue_full(dec))
             {
                 mp_set_timeout(mpctx, 0.005);
                 return;
             }
-            MP_INFO(mpctx, "restart lead: %d decoded frames after %.0f ms\n",
+            MP_MSG(mpctx, MSGL_TV, "restart lead: %d decoded frames after %.0f ms\n",
                     queued, waited * 1000);
-            if (queued < lead && overlap)
-                MP_INFO(mpctx, "the sound starts already: the rest takes %.0f ms, the second "
-                        "picture is due in %.0f\n", rest * 1e3, due * 1e3);
-            mp_decoder_wrapper_playing(dec);
             mpctx->restart_lead_check = 3;
             mpctx->restart_lead_since = -1;
         }

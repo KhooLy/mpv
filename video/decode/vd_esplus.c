@@ -5,6 +5,7 @@
 #include <libavcodec/avcodec.h>
 #include <libavcodec/bsf.h>
 #include <libavutil/opt.h>
+#include <libplacebo/utils/libav.h>
 
 #include "common/av_common.h"
 #include "common/common.h"
@@ -27,10 +28,6 @@ struct priv {
     struct esplus *esplus;
     struct mp_image_params params;
     AVBSFContext *bsf;
-    AVBSFContext *retime; // writes another picture rate into the headers
-    AVPacket *retimed;
-    int rate;             // 0: the headers stay as they are
-    bool use_retimed;
     int w, h;
     AVPacket *in, *out;
     struct demux_packet *held;
@@ -98,80 +95,6 @@ static bool has_iso_config(const struct mp_codec_params *c)
     return d && size >= 4 && d[0] == 1;
 }
 
-// The TV copies the pictures for the app at the rate the headers give. At the video's own
-// rate it looks once per picture, and one that comes 1 ms early or late is never copied.
-static bool set_rate(struct priv *p, int rate)
-{
-    av_bsf_free(&p->retime);
-    p->rate = 0;
-    if (!rate || !p->bsf)
-        return !rate;
-    bool hevc = p->bsf->par_out->codec_id == AV_CODEC_ID_HEVC;
-    const AVBitStreamFilter *filter =
-        av_bsf_get_by_name(hevc ? "hevc_metadata" : "h264_metadata");
-    if (!filter || av_bsf_alloc(filter, &p->retime) < 0)
-        return false;
-    avcodec_parameters_copy(p->retime->par_in, p->bsf->par_out);
-    p->retime->time_base_in = p->bsf->time_base_out;
-    // H.264 counts fields: two ticks a picture.
-    AVRational tick = {rate * 1000 * (hevc ? 1 : 2), 1001};
-    if (av_opt_set_q(p->retime->priv_data, "tick_rate", tick, 0) < 0 ||
-        av_bsf_init(p->retime) < 0)
-    {
-        av_bsf_free(&p->retime);
-        return false;
-    }
-    if (!p->retimed)
-        p->retimed = av_packet_alloc();
-    p->rate = p->retimed ? rate : 0;
-    return !!p->retimed;
-}
-
-// Whether an Annex B packet has a sequence parameter set; they come first.
-static bool has_sps(const AVPacket *pkt, bool hevc)
-{
-    int end = MPMIN(pkt->size - 4, 2000);
-    for (int n = 0; n < end; n++) {
-        const uint8_t *d = pkt->data + n;
-        if (d[0] || d[1] || d[2] != 1)
-            continue;
-        if (hevc ? ((d[3] >> 1) & 0x3f) == 33 : (d[3] & 0x1f) == 7)
-            return true;
-    }
-    return false;
-}
-
-static void choose_rate(struct priv *p)
-{
-    double fps = p->codec->fps;
-    int rate = 0;
-    // Twice a film's rate leaves room for a picture that comes early or late. Above
-    // 1920x1080 the TV leaves out pictures of anything over 30 a second.
-    if (esplus_pictures() && fps > 0 && fps < 31)
-        rate = esplus_test > 1 ? esplus_test : 0;
-    if (rate == p->rate)
-        return;
-    if (set_rate(p, rate)) {
-        MP_INFO(p, "TV decoder: headers say %d pictures a second (0: the video's own)\n", p->rate);
-    } else {
-        MP_WARN(p, "TV decoder: could not set up another rate for the headers\n");
-    }
-}
-
-static void retime(struct priv *p)
-{
-    p->use_retimed = false;
-    if (!p->rate || !p->retime || !has_sps(p->out, p->bsf->par_out->codec_id == AV_CODEC_ID_HEVC))
-        return;
-    av_packet_unref(p->retimed);
-    AVPacket *ref = av_packet_clone(p->out);
-    p->use_retimed = ref && av_bsf_send_packet(p->retime, ref) >= 0 &&
-                     av_bsf_receive_packet(p->retime, p->retimed) >= 0;
-    av_packet_free(&ref);
-    if (!p->use_retimed)
-        MP_WARN(p, "could not change the rate in a header\n");
-}
-
 static bool convert(struct priv *p, struct demux_packet *pkt)
 {
     if (!p->bsf)
@@ -183,8 +106,6 @@ static bool convert(struct priv *p, struct demux_packet *pkt)
     bool ok = ref && av_bsf_send_packet(p->bsf, ref) >= 0 &&
               av_bsf_receive_packet(p->bsf, p->out) >= 0;
     av_packet_free(&ref);
-    if (ok)
-        retime(p);
     return ok;
 }
 
@@ -246,9 +167,8 @@ static int find_hdr10plus(uint8_t *out, int max, const uint8_t *data, int len)
 // The bytes of a packet just converted. Once, because a full TV is asked again with the same.
 static void take(struct priv *p, struct demux_packet *pkt)
 {
-    AVPacket *out = p->use_retimed ? p->retimed : p->out;
-    p->send = p->bsf ? out->data : pkt->buffer;
-    p->send_len = p->bsf ? out->size : pkt->len;
+    p->send = p->bsf ? p->out->data : pkt->buffer;
+    p->send_len = p->bsf ? p->out->size : pkt->len;
     if (!p->hdr10p)
         return;
     p->send = esplus_hdr10p_apply(p->hdr10p, p->send, p->send_len, &p->send_len);
@@ -374,7 +294,6 @@ static void reset(struct mp_filter *f)
     p->need_keyframe = true;
     if (p->bsf)
         av_bsf_flush(p->bsf);
-    choose_rate(p);
     esplus_flush(p->esplus, ESPLUS_VIDEO);
 }
 
@@ -386,8 +305,6 @@ static void destroy(struct mp_filter *f)
     esplus_hdr10p_free(p->hdr10p);
     p->hdr10p = NULL;
     av_bsf_free(&p->bsf);
-    av_bsf_free(&p->retime);
-    av_packet_free(&p->retimed);
     av_packet_free(&p->in);
     av_packet_free(&p->out);
     if (p->esplus) {
@@ -498,6 +415,40 @@ static bool hevc_needs(const struct mp_codec_params *c, int *chroma, int *depth,
     return true;
 }
 
+// A Matroska file need not say what its colours are, the HEVC header in it does. Without
+// them mpv takes an HDR film for SDR. Only fills in what is not known.
+static void hevc_colors(const struct mp_codec_params *c, struct mp_image_params *params)
+{
+    const uint8_t *d = c->extradata;
+    int n = c->extradata_size;
+    if (!n && c->lav_codecpar) {
+        d = c->lav_codecpar->extradata;
+        n = c->lav_codecpar->extradata_size;
+    }
+    const AVCodec *lavc = avcodec_find_decoder(AV_CODEC_ID_HEVC);
+    if (params->color.transfer != PL_COLOR_TRC_UNKNOWN || !d || n <= 0 || !lavc)
+        return;
+    AVCodecContext *avctx = avcodec_alloc_context3(lavc);
+    if (!avctx)
+        return;
+    avctx->thread_count = 1;
+    avctx->extradata = av_mallocz(n + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (avctx->extradata) {
+        memcpy(avctx->extradata, d, n);
+        avctx->extradata_size = n;
+        if (avcodec_open2(avctx, lavc, NULL) >= 0) {
+            params->color.transfer = pl_transfer_from_av(avctx->color_trc);
+            if (params->color.primaries == PL_COLOR_PRIM_UNKNOWN)
+                params->color.primaries = pl_primaries_from_av(avctx->color_primaries);
+            if (params->repr.sys == PL_COLOR_SYSTEM_UNKNOWN)
+                params->repr.sys = pl_system_from_av(avctx->colorspace);
+            if (params->repr.levels == PL_COLOR_LEVELS_UNKNOWN)
+                params->repr.levels = pl_levels_from_av(avctx->color_range);
+        }
+    }
+    avcodec_free_context(&avctx);
+}
+
 static struct mp_decoder *create(struct mp_filter *parent,
                                  struct mp_codec_params *codec,
                                  const char *decoder)
@@ -594,7 +545,6 @@ static struct mp_decoder *create(struct mp_filter *parent,
     p->h = h;
     if (esplus_tv_shows_it())
         MP_INFO(p, "%dx%d, %.3f fps: the TV shows this one itself\n", w, h, codec->fps);
-    choose_rate(p);
 
     esplus_own(f->global);
     p->esplus = esplus_get(f->log);
@@ -643,6 +593,8 @@ static struct mp_decoder *create(struct mp_filter *parent,
         .chroma_location = codec->chroma_location,
         .rotate = codec->rotate,
     };
+    if (!strcmp(codec->codec, "hevc"))
+        hevc_colors(codec, &p->params);
     // Samsung TVs show HDR10+, not Dolby Vision. Only where the TV shows the video itself
     // and the picture without Dolby Vision is HDR10. MPV_ESPLUS_HDR10PLUS=0 turns it off.
     const char *h10 = getenv("MPV_ESPLUS_HDR10PLUS");
