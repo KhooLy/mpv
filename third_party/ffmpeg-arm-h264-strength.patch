@@ -1,0 +1,193 @@
+diff --git a/libavcodec/arm/Makefile b/libavcodec/arm/Makefile
+index cb5810b..f1862eb 100644
+--- a/libavcodec/arm/Makefile
++++ b/libavcodec/arm/Makefile
+@@ -102,6 +102,7 @@ NEON-OBJS-$(CONFIG_G722DSP)            += arm/g722dsp_neon.o
+ NEON-OBJS-$(CONFIG_H264CHROMA)         += arm/h264cmc_neon.o          \
+                                           arm/h264cmc10_neon.o
+ NEON-OBJS-$(CONFIG_H264DSP)            += arm/h264dsp_neon.o            \
++                                          arm/h264_strength_neon.o      \
+                                           arm/h264dsp10_neon.o          \
+                                           arm/h264idct_neon.o           \
+                                           arm/h264idct10_neon.o
+diff --git a/libavcodec/arm/h264_strength_neon.c b/libavcodec/arm/h264_strength_neon.c
+new file mode 100755
+index 0000000..87aed00
+--- /dev/null
++++ b/libavcodec/arm/h264_strength_neon.c
+@@ -0,0 +1,152 @@
++/*
++ * H.264 deblocking: how strongly each edge of a macroblock is filtered.
++ *
++ * This file is part of FFmpeg. LGPL 2.1 or later.
++ */
++
++#include <arm_neon.h>
++#include <stdint.h>
++
++#include "libavutil/attributes.h"
++
++void ff_h264_loop_filter_strength_neon(int16_t bS[2][4][4], uint8_t nnz[40],
++                                       int8_t ref[2][40], int16_t mv[2][40][2],
++                                       int bidir, int edges, int step,
++                                       int mask_mv0, int mask_mv1, int field);
++
++/* The caches are 8 wide; the blocks of this macroblock start at 12. */
++static av_always_inline uint8x16_t blocks(const uint8_t *p)
++{
++    uint32x4_t v = vdupq_n_u32(0);
++    v = vld1q_lane_u32((const uint32_t *)(p +  0), v, 0);
++    v = vld1q_lane_u32((const uint32_t *)(p +  8), v, 1);
++    v = vld1q_lane_u32((const uint32_t *)(p + 16), v, 2);
++    v = vld1q_lane_u32((const uint32_t *)(p + 24), v, 3);
++    return vreinterpretq_u8_u32(v);
++}
++
++/* Four blocks: all bits set where x is 4 or more apart, or y the limit. */
++static av_always_inline uint16x4_t far4(const int16_t (*a)[2], const int16_t (*b)[2], uint16x8_t limit)
++{
++    uint16x8_t d = vreinterpretq_u16_s16(vabdq_s16(vld1q_s16(a[0]), vld1q_s16(b[0])));
++    uint32x4_t f = vreinterpretq_u32_u16(vcgeq_u16(d, limit));
++    return vmovn_u32(vtstq_u32(f, f));
++}
++
++static av_always_inline uint8x16_t far16(const int16_t (*a)[2], const int16_t (*b)[2], uint16x8_t limit)
++{
++    return vcombine_u8(vmovn_u16(vcombine_u16(far4(a,      b,      limit), far4(a +  8, b +  8, limit))),
++                       vmovn_u16(vcombine_u16(far4(a + 16, b + 16, limit), far4(a + 24, b + 24, limit))));
++}
++
++/* All 16 edges towards the neighbours d blocks back: 0, 1 or 2 each. */
++static av_always_inline uint8x16_t strength(const uint8_t *nnz, int8_t ref[2][40], int16_t mv[2][40][2],
++                                            int bidir, int d, uint16x8_t limit)
++{
++    const int16_t (*m0)[2] = (const int16_t (*)[2])mv[0] + 12;
++    const uint8_t *r0 = (const uint8_t *)ref[0] + 12;
++    uint8x16_t a0 = blocks(r0), b0 = blocks(r0 + d), nz, v;
++
++    v = vorrq_u8(veorq_u8(a0, b0), far16(m0, m0 + d, limit));
++    if (bidir) {
++        const int16_t (*m1)[2] = (const int16_t (*)[2])mv[1] + 12;
++        const uint8_t *r1 = (const uint8_t *)ref[1] + 12;
++        uint8x16_t a1 = blocks(r1), b1 = blocks(r1 + d);
++        v = vorrq_u8(v, vorrq_u8(veorq_u8(a1, b1), far16(m1, m1 + d, limit)));
++        /* The same two pictures the other way round are just as good. */
++        uint8x16_t w = vorrq_u8(veorq_u8(a0, b1), veorq_u8(a1, b0));
++        w = vorrq_u8(w, vorrq_u8(far16(m0, m1 + d, limit), far16(m1, m0 + d, limit)));
++        v = vandq_u8(vtstq_u8(v, v), vtstq_u8(w, w));
++    }
++    v  = vandq_u8(vtstq_u8(v, v), vdupq_n_u8(1));
++    nz = vorrq_u8(blocks(nnz + 12), blocks(nnz + 12 + d));
++    return vbslq_u8(vtstq_u8(nz, nz), vdupq_n_u8(2), v);
++}
++
++/* The four blocks along one side of a macroblock without inner edges: the neighbours are
++ * d blocks back and the next block of that side is `next` further. */
++static av_always_inline uint8x8_t side8(const uint8_t *p, int next)
++{
++    uint8x8_t v = vdup_n_u8(0);
++    if (next == 1)
++        return vreinterpret_u8_u32(vld1_lane_u32((const uint32_t *)p, vreinterpret_u32_u8(v), 0));
++    v = vld1_lane_u8(p,            v, 0);
++    v = vld1_lane_u8(p + next,     v, 1);
++    v = vld1_lane_u8(p + 2 * next, v, 2);
++    return vld1_lane_u8(p + 3 * next, v, 3);
++}
++
++static av_always_inline int16x8_t side16(const int16_t (*p)[2], int next)
++{
++    int32x4_t v = vdupq_n_s32(0);
++    if (next == 1)
++        return vld1q_s16(p[0]);
++    v = vld1q_lane_s32((const int32_t *)p[0],        v, 0);
++    v = vld1q_lane_s32((const int32_t *)p[next],     v, 1);
++    v = vld1q_lane_s32((const int32_t *)p[2 * next], v, 2);
++    v = vld1q_lane_s32((const int32_t *)p[3 * next], v, 3);
++    return vreinterpretq_s16_s32(v);
++}
++
++static av_always_inline uint8x8_t apart(int16x8_t a, int16x8_t b, uint16x8_t limit)
++{
++    uint32x4_t f = vreinterpretq_u32_u16(vcgeq_u16(vreinterpretq_u16_s16(vabdq_s16(a, b)), limit));
++    uint16x4_t n = vmovn_u32(vtstq_u32(f, f));
++    return vmovn_u16(vcombine_u16(n, n));
++}
++
++static av_always_inline void side(int16_t bS[4], const uint8_t *nnz, int8_t ref[2][40], int16_t mv[2][40][2],
++                                  int bidir, int d, int next, uint16x8_t limit)
++{
++    const int16_t (*m0)[2] = (const int16_t (*)[2])mv[0] + 12;
++    const uint8_t *r0 = (const uint8_t *)ref[0] + 12;
++    uint8x8_t a0 = side8(r0, next), b0 = side8(r0 + d, next), nz, v;
++    int16x8_t p0 = side16(m0, next), q0 = side16(m0 + d, next);
++
++    v = vorr_u8(veor_u8(a0, b0), apart(p0, q0, limit));
++    if (bidir) {
++        const int16_t (*m1)[2] = (const int16_t (*)[2])mv[1] + 12;
++        const uint8_t *r1 = (const uint8_t *)ref[1] + 12;
++        uint8x8_t a1 = side8(r1, next), b1 = side8(r1 + d, next), w;
++        int16x8_t p1 = side16(m1, next), q1 = side16(m1 + d, next);
++        v = vorr_u8(v, vorr_u8(veor_u8(a1, b1), apart(p1, q1, limit)));
++        w = vorr_u8(veor_u8(a0, b1), veor_u8(a1, b0));
++        w = vorr_u8(w, vorr_u8(apart(p0, q1, limit), apart(p1, q0, limit)));
++        v = vand_u8(vtst_u8(v, v), vtst_u8(w, w));
++    }
++    v  = vand_u8(vtst_u8(v, v), vdup_n_u8(1));
++    nz = vorr_u8(side8(nnz + 12, next), side8(nnz + 12 + d, next));
++    v  = vbsl_u8(vtst_u8(nz, nz), vdup_n_u8(2), v);
++    vst1_u16((uint16_t *)bS, vget_low_u16(vmovl_u8(v)));
++}
++
++static av_always_inline void put(int16_t bS[4][4], uint8x16_t v)
++{
++    vst1q_u16((uint16_t *)bS[0], vmovl_u8(vget_low_u8(v)));
++    vst1q_u16((uint16_t *)bS[2], vmovl_u8(vget_high_u8(v)));
++}
++
++/* The masks and the step only name edges that are 0 anyway or not looked at. */
++void ff_h264_loop_filter_strength_neon(int16_t bS[2][4][4], uint8_t nnz[40],
++                                       int8_t ref[2][40], int16_t mv[2][40][2],
++                                       int bidir, int edges, int step,
++                                       int mask_mv0, int mask_mv1, int field)
++{
++    uint16x8_t limit = vreinterpretq_u16_u32(vdupq_n_u32(field ? 0x00020004 : 0x00040004));
++    uint8x16_t v;
++    uint8x8x2_t t;
++
++    /* One vector and nothing coded: only the outer edges are looked at. */
++    if (edges == 1) {
++        side(bS[0][0], nnz, ref, mv, bidir, -1, 8, limit);
++        side(bS[1][0], nnz, ref, mv, bidir, -8, 1, limit);
++        return;
++    }
++
++    put(bS[1], strength(nnz, ref, mv, bidir, -8, limit));
++
++    v = strength(nnz, ref, mv, bidir, -1, limit);
++    t = vuzp_u8(vget_low_u8(v), vget_high_u8(v));
++    t = vuzp_u8(t.val[0], t.val[1]);
++    put(bS[0], vcombine_u8(t.val[0], t.val[1]));
++}
+diff --git a/libavcodec/arm/h264dsp_init_arm.c b/libavcodec/arm/h264dsp_init_arm.c
+index b6c4a10..99302f2 100644
+--- a/libavcodec/arm/h264dsp_init_arm.c
++++ b/libavcodec/arm/h264dsp_init_arm.c
+@@ -112,10 +112,18 @@ void ff_h264_idct8_add4_neon(uint8_t *dst, const int *block_offset,
+                              int16_t *block, ptrdiff_t stride,
+                              const uint8_t nnzc[5 * 8]);
+ 
++void ff_h264_loop_filter_strength_neon(int16_t bS[2][4][4], uint8_t nnz[40],
++                                       int8_t ref[2][40], int16_t mv[2][40][2],
++                                       int bidir, int edges, int step,
++                                       int mask_mv0, int mask_mv1, int field);
++
+ static av_cold void h264dsp_init_neon(H264DSPContext *c, const int bit_depth,
+                                       const int chroma_format_idc)
+ {
+ #if HAVE_NEON
++    if (bit_depth == 8 || bit_depth == 10)
++        c->loop_filter_strength = ff_h264_loop_filter_strength_neon;
++
+     if (bit_depth == 8) {
+         c->v_loop_filter_luma   = ff_h264_v_loop_filter_luma_neon;
+         c->h_loop_filter_luma   = ff_h264_h_loop_filter_luma_neon;

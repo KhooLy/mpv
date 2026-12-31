@@ -1,0 +1,371 @@
+diff --git a/libavcodec/arm/cabac.h b/libavcodec/arm/cabac.h
+index fdbf86b..27bd6fa 100644
+--- a/libavcodec/arm/cabac.h
++++ b/libavcodec/arm/cabac.h
+@@ -26,79 +26,78 @@
+ #include "libavutil/internal.h"
+ #include "libavcodec/cabac.h"
+ 
++/*
++ * Every memory access of the asm is described by an operand, so there is no
++ * "memory" clobber: the compiler may keep low/range/bytestream in registers
++ * across consecutive calls (and a CABACContext copy on the stack can be
++ * fully scalarised). The input bitstream itself is only read, never written
++ * while decoding. Renormalisation uses clz instead of the norm_shift table,
++ * which shortens the low/range dependency chain by a load.
++ */
++#if UNCHECKED_BITSTREAM_READER
++#define ARM_CABAC_REFILL_LOAD                                               \
++        "ldrh       %[t1]   , [%[bs]]                       \n\t"           \
++        "add        %[bs]   , %[bs]     , #2                \n\t"
++#define ARM_CABAC_END_OPERAND
++#else
++#define ARM_CABAC_REFILL_LOAD                                               \
++        "ldrh       %[t1]   , [%[bs]]                       \n\t"           \
++        "cmp        %[bs]   , %[end]                        \n\t"           \
++        "it         lo                                      \n\t"           \
++        "addlo      %[bs]   , %[bs]     , #2                \n\t"
++#define ARM_CABAC_END_OPERAND , [end]"r"(c->bytestream_end)
++#endif
++
+ #define get_cabac_inline get_cabac_inline_arm
+ static av_always_inline int get_cabac_inline_arm(CABACContext *c,
+                                                  uint8_t *const state)
+ {
+-    int bit;
+-    void *reg_b, *reg_c, *tmp;
++    int bit, t0, t1;
++    const uint8_t *tlps = ff_h264_cabac_tables + H264_LPS_RANGE_OFFSET;
+ 
+     __asm__ volatile(
+-        "ldrb       %[bit]        , [%[state]]                  \n\t"
+-        "add        %[r_b]        , %[tables]   , %[lps_off]    \n\t"
+-        "mov        %[tmp]        , %[range]                    \n\t"
+-        "and        %[range]      , %[range]    , #0xC0         \n\t"
+-        "add        %[r_b]        , %[r_b]      , %[bit]        \n\t"
+-        "ldrb       %[range]      , [%[r_b], %[range], lsl #1]  \n\t"
+-        "add        %[r_b]        , %[tables]   , %[norm_off]   \n\t"
+-        "sub        %[r_c]        , %[tmp]      , %[range]      \n\t"
+-        "lsl        %[tmp]        , %[r_c]      , #17           \n\t"
+-        "cmp        %[tmp]        , %[low]                      \n\t"
+-        "it         gt                                          \n\t"
+-        "movgt      %[range]      , %[r_c]                      \n\t"
+-        "itt        cc                                          \n\t"
+-        "mvncc      %[bit]        , %[bit]                      \n\t"
+-        "subcc      %[low]        , %[low]      , %[tmp]        \n\t"
+-        "add        %[r_c]        , %[tables]   , %[mlps_off]   \n\t"
+-        "ldrb       %[tmp]        , [%[r_b], %[range]]          \n\t"
+-        "ldrb       %[r_b]        , [%[r_c], %[bit]]            \n\t"
+-        "lsl        %[low]        , %[low]      , %[tmp]        \n\t"
+-        "lsl        %[range]      , %[range]    , %[tmp]        \n\t"
+-        "uxth       %[r_c]        , %[low]                      \n\t"
+-        "strb       %[r_b]        , [%[state]]                  \n\t"
+-        "tst        %[r_c]        , %[r_c]                      \n\t"
+-        "bne        2f                                          \n\t"
+-        "ldr        %[r_c]        , [%[c], %[byte]]             \n\t"
+-#if UNCHECKED_BITSTREAM_READER
+-        "ldrh       %[tmp]        , [%[r_c]]                    \n\t"
+-        "add        %[r_c]        , %[r_c]      , #2            \n\t"
+-        "str        %[r_c]        , [%[c], %[byte]]             \n\t"
+-#else
+-        "ldr        %[r_b]        , [%[c], %[end]]              \n\t"
+-        "ldrh       %[tmp]        , [%[r_c]]                    \n\t"
+-        "cmp        %[r_c]        , %[r_b]                      \n\t"
+-        "itt        lt                                          \n\t"
+-        "addlt      %[r_c]        , %[r_c]      , #2            \n\t"
+-        "strlt      %[r_c]        , [%[c], %[byte]]             \n\t"
+-#endif
+-        "sub        %[r_c]        , %[low]      , #1            \n\t"
+-        "add        %[r_b]        , %[tables]   , %[norm_off]   \n\t"
+-        "eor        %[r_c]        , %[low]      , %[r_c]        \n\t"
+-        "rev        %[tmp]        , %[tmp]                      \n\t"
+-        "lsr        %[r_c]        , %[r_c]      , #15           \n\t"
+-        "lsr        %[tmp]        , %[tmp]      , #15           \n\t"
+-        "ldrb       %[r_c]        , [%[r_b], %[r_c]]            \n\t"
+-        "movw       %[r_b]        , #0xFFFF                     \n\t"
+-        "sub        %[tmp]        , %[tmp]      , %[r_b]        \n\t"
+-        "rsb        %[r_c]        , %[r_c]      , #7            \n\t"
+-        "lsl        %[tmp]        , %[tmp]      , %[r_c]        \n\t"
+-        "add        %[low]        , %[low]      , %[tmp]        \n\t"
+-        "2:                                                     \n\t"
++        "ldrb       %[bit]  , %[st]                         \n\t"
++        "and        %[t0]   , %[range]  , #0xC0             \n\t"
++        "add        %[t1]   , %[tlps]   , %[bit]            \n\t"
++        "ldrb       %[t0]   , [%[t1], %[t0], lsl #1]        \n\t"
++        "sub        %[range], %[range]  , %[t0]             \n\t"
++        "lsl        %[t1]   , %[range]  , #17               \n\t"
++        "cmp        %[low]  , %[t1]                         \n\t"
++        "ittt       hs                                      \n\t"
++        "movhs      %[range], %[t0]                         \n\t"
++        "subhs      %[low]  , %[low]    , %[t1]             \n\t"
++        "mvnhs      %[bit]  , %[bit]                        \n\t"
++        "clz        %[t1]   , %[range]                      \n\t"
++        "add        %[t0]   , %[tlps]   , %[bit]            \n\t"
++        "sub        %[t1]   , %[t1]     , #23               \n\t"
++        "ldrb       %[t0]   , [%[t0], %[mlps]]              \n\t"
++        "lsl        %[range], %[range]  , %[t1]             \n\t"
++        "lsl        %[low]  , %[low]    , %[t1]             \n\t"
++        "strb       %[t0]   , %[st]                         \n\t"
++        "lsls       %[t0]   , %[low]    , #16               \n\t"
++        "bne        1f                                      \n\t"
++        ARM_CABAC_REFILL_LOAD
++        "rev        %[t1]   , %[t1]                         \n\t"
++        "lsr        %[t1]   , %[t1]     , #15               \n\t"
++        "sub        %[t1]   , %[t1]     , #0x10000          \n\t"
++        "add        %[t1]   , %[t1]     , #1                \n\t"
++        "rbit       %[t0]   , %[low]                        \n\t"
++        "clz        %[t0]   , %[t0]                         \n\t"
++        "sub        %[t0]   , %[t0]     , #16               \n\t"
++        "lsl        %[t1]   , %[t1]     , %[t0]             \n\t"
++        "add        %[low]  , %[low]    , %[t1]             \n\t"
++        "1:                                                 \n\t"
+         :    [bit]"=&r"(bit),
+              [low]"+&r"(c->low),
+            [range]"+&r"(c->range),
+-             [r_b]"=&r"(reg_b),
+-             [r_c]"=&r"(reg_c),
+-             [tmp]"=&r"(tmp)
+-        :        [c]"r"(c),
+-             [state]"r"(state),
+-            [tables]"r"(ff_h264_cabac_tables),
+-              [byte]"M"(offsetof(CABACContext, bytestream)),
+-               [end]"M"(offsetof(CABACContext, bytestream_end)),
+-          [norm_off]"I"(H264_NORM_SHIFT_OFFSET),
+-           [lps_off]"I"(H264_LPS_RANGE_OFFSET),
+-          [mlps_off]"I"(H264_MLPS_STATE_OFFSET + 128)
+-        : "memory", "cc"
++              [bs]"+&r"(c->bytestream),
++              [t0]"=&r"(t0),
++              [t1]"=&r"(t1),
++              [st]"+Q"(*state)
++        :   [tlps]"r"(tlps),
++            [mlps]"I"(H264_MLPS_STATE_OFFSET + 128 - H264_LPS_RANGE_OFFSET)
++            ARM_CABAC_END_OPERAND
++        : "cc"
+         );
+ 
+     return bit & 1;
+diff --git a/libavcodec/arm/h264_cabac.h b/libavcodec/arm/h264_cabac.h
+new file mode 100644
+index 0000000..099ce25
+--- /dev/null
++++ b/libavcodec/arm/h264_cabac.h
+@@ -0,0 +1,205 @@
++/*
++ * H.264 CABAC residual helpers, ARMv6T2+ inline assembly
++ *
++ * Modelled on libavcodec/x86/h264_cabac.c: the whole significance map loop
++ * runs in one asm block with low/range in registers. Unlike the generic
++ * get_cabac_inline_arm() it does not round-trip low/range through memory
++ * after every bin, and it renormalises with clz instead of a table load.
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#ifndef AVCODEC_ARM_H264_CABAC_H
++#define AVCODEC_ARM_H264_CABAC_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "config.h"
++#include "libavutil/attributes.h"
++#include "libavcodec/cabac.h"
++#include "libavcodec/cabac_functions.h"
++
++#if HAVE_ARMV6T2_INLINE
++
++/* Offsets relative to tlps = ff_h264_cabac_tables + H264_LPS_RANGE_OFFSET */
++#define ARM_CABAC_MLPS_OFF  (H264_MLPS_STATE_OFFSET + 128 - H264_LPS_RANGE_OFFSET)
++#define ARM_CABAC_LAST8_OFF (H264_LAST_COEFF_FLAG_OFFSET_8x8_OFFSET - H264_LPS_RANGE_OFFSET)
++
++#if UNCHECKED_BITSTREAM_READER
++#define ARM_CABAC_ADVANCE                                                   \
++        "ldr        %[t0]   , %[bs]                         \n\t"           \
++        "ldrh       %[t1]   , [%[t0]]                       \n\t"           \
++        "add        %[t0]   , %[t0]     , #2                \n\t"           \
++        "str        %[t0]   , %[bs]                         \n\t"
++#define ARM_CABAC_BSEND_DECL
++#define ARM_CABAC_BSEND_OPERAND
++#else
++#define ARM_CABAC_ADVANCE                                                   \
++        "ldr        %[t0]   , %[bs]                         \n\t"           \
++        "ldr        %[t1]   , %[bsend]                      \n\t"           \
++        "cmp        %[t0]   , %[t1]                         \n\t"           \
++        "ldrh       %[t1]   , [%[t0]]                       \n\t"           \
++        "itt        lo                                      \n\t"           \
++        "addlo      %[t0]   , %[t0]     , #2                \n\t"           \
++        "strlo      %[t0]   , %[bs]                         \n\t"
++#define ARM_CABAC_BSEND_DECL const uint8_t *bsend = c->bytestream_end;
++#define ARM_CABAC_BSEND_OPERAND [bsend]"m"(bsend),
++#endif
++
++/*
++ * One regular bin. STATE is an addressing mode such as "[%[p]]".
++ * On exit bit 0 of s is the decoded bin (other bits are garbage), low/range
++ * are renormalised and refilled exactly like get_cabac_inline()/refill2().
++ * Clobbers t0, t1 and the flags; uses local label 7.
++ */
++#define ARM_GET_CABAC(STATE)                                                \
++        "ldrb       %[s]    , " STATE "                     \n\t"           \
++        "and        %[t0]   , %[range]  , #0xC0             \n\t"           \
++        "add        %[t1]   , %[tlps]   , %[s]              \n\t"           \
++        "ldrb       %[t0]   , [%[t1], %[t0], lsl #1]        \n\t"           \
++        "sub        %[range], %[range]  , %[t0]             \n\t"           \
++        "lsl        %[t1]   , %[range]  , #17               \n\t"           \
++        "cmp        %[low]  , %[t1]                         \n\t"           \
++        "ittt       hs                                      \n\t"           \
++        "movhs      %[range], %[t0]                         \n\t"           \
++        "subhs      %[low]  , %[low]    , %[t1]             \n\t"           \
++        "mvnhs      %[s]    , %[s]                          \n\t"           \
++        "clz        %[t1]   , %[range]                      \n\t"           \
++        "add        %[t0]   , %[tlps]   , %[s]              \n\t"           \
++        "sub        %[t1]   , %[t1]     , #23               \n\t"           \
++        "ldrb       %[t0]   , [%[t0], %[mlps]]              \n\t"           \
++        "lsl        %[range], %[range]  , %[t1]             \n\t"           \
++        "lsl        %[low]  , %[low]    , %[t1]             \n\t"           \
++        "strb       %[t0]   , " STATE "                     \n\t"           \
++        "lsls       %[t0]   , %[low]    , #16               \n\t"           \
++        "bne        7f                                      \n\t"           \
++        ARM_CABAC_ADVANCE                                                   \
++        "rev        %[t1]   , %[t1]                         \n\t"           \
++        "lsr        %[t1]   , %[t1]     , #15               \n\t"           \
++        "sub        %[t1]   , %[t1]     , #0x10000          \n\t"           \
++        "add        %[t1]   , %[t1]     , #1                \n\t"           \
++        "rbit       %[t0]   , %[low]                        \n\t"           \
++        "clz        %[t0]   , %[t0]                         \n\t"           \
++        "sub        %[t0]   , %[t0]     , #16               \n\t"           \
++        "lsl        %[t1]   , %[t1]     , %[t0]             \n\t"           \
++        "add        %[low]  , %[low]    , %[t1]             \n\t"           \
++        "7:                                                 \n\t"
++
++#define decode_significance decode_significance_arm
++static av_always_inline int decode_significance_arm(CABACContext *c, int max_coeff,
++                                                    uint8_t *significant_coeff_ctx_base,
++                                                    int *index, intptr_t last_off)
++{
++    const uint8_t *end   = significant_coeff_ctx_base + max_coeff - 1;
++    const uint8_t *start = significant_coeff_ctx_base;
++    uint8_t *ctx = significant_coeff_ctx_base;
++    const uint8_t *tlps = ff_h264_cabac_tables + H264_LPS_RANGE_OFFSET;
++    int *idx = index;
++    int low = c->low, range = c->range;
++    const uint8_t *bs = c->bytestream;
++    ARM_CABAC_BSEND_DECL
++    int s, t0, t1;
++
++    __asm__ volatile (
++        "1:                                                 \n\t"
++        ARM_GET_CABAC("[%[ctx]]")
++        "tst        %[s]    , #1                            \n\t"
++        "beq        4f                                      \n\t"
++        ARM_GET_CABAC("[%[ctx], %[last_off]]")
++        "sub        %[t0]   , %[ctx]    , %[start]          \n\t"
++        "str        %[t0]   , [%[idx]], #4                  \n\t"
++        "tst        %[s]    , #1                            \n\t"
++        "bne        5f                                      \n\t"
++        "4:                                                 \n\t"
++        "add        %[ctx]  , %[ctx]    , #1                \n\t"
++        "cmp        %[ctx]  , %[end]                        \n\t"
++        "blo        1b                                      \n\t"
++        "sub        %[t0]   , %[ctx]    , %[start]          \n\t"
++        "str        %[t0]   , [%[idx]], #4                  \n\t"
++        "5:                                                 \n\t"
++        : [low]"+&r"(low), [range]"+&r"(range), [ctx]"+&r"(ctx), [idx]"+&r"(idx),
++          [s]"=&r"(s), [t0]"=&r"(t0), [t1]"=&r"(t1),
++          [bs]"+m"(bs)
++        : [tlps]"r"(tlps), [end]"r"(end), [start]"r"(start), [last_off]"r"(last_off),
++          ARM_CABAC_BSEND_OPERAND
++          [mlps]"I"(ARM_CABAC_MLPS_OFF)
++        : "memory", "cc"
++    );
++
++    c->low   = low;
++    c->range = range;
++    c->bytestream = bs;
++    return idx - index;
++}
++
++#define decode_significance_8x8 decode_significance_8x8_arm
++static av_always_inline int decode_significance_8x8_arm(CABACContext *c,
++                                                        uint8_t *significant_coeff_ctx_base,
++                                                        int *index,
++                                                        uint8_t *last_coeff_ctx_base,
++                                                        const uint8_t *sig_off)
++{
++    const uint8_t *tlps = ff_h264_cabac_tables + H264_LPS_RANGE_OFFSET;
++    int *idx = index;
++    int low = c->low, range = c->range;
++    const uint8_t *bs = c->bytestream;
++    ARM_CABAC_BSEND_DECL
++    int last = 0;
++    uint8_t *p;
++    int s, t0, t1;
++
++    __asm__ volatile (
++        "1:                                                 \n\t"
++        "ldrb       %[t0]   , [%[sig_off], %[last]]         \n\t"
++        "ldr        %[p]    , %[sig_base]                   \n\t"
++        "add        %[p]    , %[p]      , %[t0]             \n\t"
++        ARM_GET_CABAC("[%[p]]")
++        "tst        %[s]    , #1                            \n\t"
++        "beq        4f                                      \n\t"
++        "add        %[t0]   , %[tlps]   , %[last]           \n\t"
++        "ldr        %[p]    , %[last_base]                  \n\t"
++        "ldrb       %[t0]   , [%[t0], %[last8]]             \n\t"
++        "add        %[p]    , %[p]      , %[t0]             \n\t"
++        ARM_GET_CABAC("[%[p]]")
++        "str        %[last] , [%[idx]], #4                  \n\t"
++        "tst        %[s]    , #1                            \n\t"
++        "bne        5f                                      \n\t"
++        "4:                                                 \n\t"
++        "add        %[last] , %[last]   , #1                \n\t"
++        "cmp        %[last] , #63                           \n\t"
++        "blo        1b                                      \n\t"
++        "str        %[last] , [%[idx]], #4                  \n\t"
++        "5:                                                 \n\t"
++        : [low]"+&r"(low), [range]"+&r"(range), [last]"+&r"(last), [idx]"+&r"(idx),
++          [p]"=&r"(p), [s]"=&r"(s), [t0]"=&r"(t0), [t1]"=&r"(t1),
++          [bs]"+m"(bs)
++        : [tlps]"r"(tlps), [sig_off]"r"(sig_off),
++          [sig_base]"m"(significant_coeff_ctx_base), [last_base]"m"(last_coeff_ctx_base),
++          ARM_CABAC_BSEND_OPERAND
++          [mlps]"I"(ARM_CABAC_MLPS_OFF), [last8]"I"(ARM_CABAC_LAST8_OFF)
++        : "memory", "cc"
++    );
++
++    c->low   = low;
++    c->range = range;
++    c->bytestream = bs;
++    return idx - index;
++}
++
++#endif /* HAVE_ARMV6T2_INLINE */
++#endif /* AVCODEC_ARM_H264_CABAC_H */
+diff --git a/libavcodec/h264_cabac.c b/libavcodec/h264_cabac.c
+index b419cb9..ce94c34 100644
+--- a/libavcodec/h264_cabac.c
++++ b/libavcodec/h264_cabac.c
+@@ -43,6 +43,8 @@
+ #include "x86/h264_cabac.c"
+ #elif ARCH_LOONGARCH64
+ #include "loongarch/h264_cabac.c"
++#elif ARCH_ARM
++#include "arm/h264_cabac.h"
+ #endif
+ 
+ /* Cabac pre state table */

@@ -1,0 +1,80 @@
+--- a/libavformat/http.c	2026-12-24 12:56:34.920747400 -0800
++++ b/libavformat/http.c	2026-12-24 12:56:34.940480300 -0800
+@@ -111,6 +111,7 @@
+     int reply_code;
+     int short_seek_size;
+     int keep_redirect;
++    int close_first;
+     char *connection_info;
+     int max_redirects;
+     int respect_retry_after;
+@@ -140,6 +141,7 @@
+     int nb_redirects;
+     int64_t sum_latency; /* divide by nb_requests */
+     int64_t max_latency;
++    int64_t reply_time; /* of the last request, without the connection */
+ 
+     /************************
+      * Per-connection state *
+@@ -234,6 +236,8 @@
+     { "keep_redirect", "seek at the address of the last redirect, ask the original one again only if that fails", OFFSET(keep_redirect), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, D },
+     { "connections", "how many connections were made", OFFSET(nb_connections), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, INT_MAX, D | AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY },
+     { "connection_info", "about the last connection", OFFSET(connection_info), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY },
++    { "close_first", "on a seek, close the old connection before the new one is made", OFFSET(close_first), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, D },
++    { "reply_time", "how long the last request took, in microseconds", OFFSET(reply_time), AV_OPT_TYPE_INT64, { .i64 = 0 }, 0, INT64_MAX, D | AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY },
+     { "short_seek_size", "Threshold to favor readahead over seek.", OFFSET(short_seek_size), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, INT_MAX, D },
+     { "max_redirects", "Maximum number of redirects", OFFSET(max_redirects), AV_OPT_TYPE_INT, { .i64 = MAX_REDIRECTS }, 0, INT_MAX, D },
+     { NULL }
+@@ -1807,6 +1811,7 @@
+     s->nb_requests++;
+     s->sum_latency += latency;
+     s->max_latency = FFMAX(s->max_latency, latency);
++    s->reply_time  = latency;
+ 
+     /* Redirects and authentication challenges are answered with another
+      * request, whose reply is checked instead. */
+@@ -2008,7 +2013,10 @@
+     if (!s->is_connected_server && s->method && !av_strcasecmp(s->method, "HEAD"))
+         return AVERROR_EOF;
+ 
+-    if (!s->hd) {
++    /* After close_first and a seek that failed there is no connection: the loop below
++     * makes one, as it does when one is lost. */
++    if (!s->hd && !(s->close_first && s->reconnect && !h->is_streamed &&
++                    s->off < requested_end(s) && requested_end(s) != UINT64_MAX)) {
+         uint64_t file_end = requested_end(s);
+         return file_end != UINT64_MAX && s->off < file_end
+                ? AVERROR(EIO) : AVERROR_EOF;
+@@ -2362,8 +2370,13 @@
+         }
+     } else {
+         /* can't soft seek; always open new connection */
+-        old_hd = s->hd;
+-        s->hd = NULL;
++        if (s->close_first) {
++            /* it would go on sending and slow the new one down */
++            ffurl_closep(&s->hd);
++        } else {
++            old_hd = s->hd;
++            s->hd = NULL;
++        }
+     }
+ 
+     ret = http_open_cnx(h, &options, 1);
+@@ -2376,6 +2389,16 @@
+         if ((ret = revert_redirect(s)) >= 0)
+             ret = http_open_cnx(h, &options, 1);
+     }
++    if (ret < 0 && ret != AVERROR_EXIT && s->close_first && s->reconnect &&
++        !force_reconnect && !http_end_of_resource(s, ret)) {
++        /* There is no old connection to continue on, and data from the old place would
++         * be of no use: reading goes on trying at the new one. */
++        av_log(h, AV_LOG_WARNING, "No connection for the seek yet, reading will try again\n");
++        s->off = off;
++        s->buf_ptr = s->buf_end = s->buffer;
++        s->chunksize = UINT64_MAX;
++        ret = 0;
++    }
+     if (ret < 0 && !http_end_of_resource(s, ret)) {
+         /* if it fails, continue on old connection if possible */
+         if (old_hd) {
