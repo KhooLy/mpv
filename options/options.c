@@ -190,6 +190,9 @@ static const m_option_t mp_vo_opt_list[] = {
     {"display-fps-override", OPT_DOUBLE(display_fps_override),
         M_RANGE(0, DBL_MAX)},
     {"video-timing-offset", OPT_DOUBLE(timing_offset), M_RANGE(0.0, 1.0)},
+    // Fluxa: hands timed frames to the VO this much earlier. The next one can be
+    // drawn that much sooner; for a VO that shows each frame at its time itself.
+    {"video-queue-offset", OPT_DOUBLE(queue_offset), M_RANGE(0.0, 0.1)},
     {"video-sync", OPT_CHOICE(video_sync,
         {"audio", VS_DEFAULT},
         {"display-resample", VS_DISP_RESAMPLE},
@@ -937,6 +940,7 @@ static const m_option_t mp_opts[] = {
     {"video-sync-max-factor", OPT_INT(sync_max_factor), M_RANGE(1, 10)},
     {"hr-seek", OPT_CHOICE(hr_seek,
         {"no", -1}, {"absolute", 0}, {"yes", 1}, {"always", 1}, {"default", 2})},
+    {"seek-keyframes", OPT_BOOL(seek_keyframes)},
     {"hr-seek-demuxer-offset", OPT_FLOAT(hr_seek_demuxer_offset)},
     {"hr-seek-framedrop", OPT_BOOL(hr_seek_framedrop)},
     {"autosync", OPT_CHOICE(autosync, {"no", -1}), M_RANGE(0, 10000)},
@@ -1107,6 +1111,8 @@ static const struct MPOpts mp_default_opts = {
     .chapter_seek_threshold = 5.0,
     .hr_seek = 2,
     .hr_seek_framedrop = true,
+    // Exact jumps are cheap elsewhere; the TV's decoder needs up to 4 s for one.
+    .seek_keyframes = HAVE_TIZEN_ESPLUS,
     .sync_max_video_change = 1,
     .sync_max_audio_change = 0.125,
     .sync_max_factor = 5,

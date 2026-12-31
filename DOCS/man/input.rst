@@ -3241,10 +3241,16 @@ Property list
         Estimated timecode based on the current playback position and frame count.
 
 ``container-fps``
-    Container FPS. This can easily contain bogus values. For videos that use
-    modern container formats or video codecs, this will often be incorrect.
+    Container FPS. Until the pictures' own times are known (see ``film-fps``)
+    this is what the file says, which can be wrong.
 
     (Renamed from ``fps``.)
+
+``film-fps``
+    Pictures per second according to the times of the first pictures, or what
+    the file says if these are uneven or too few. Unavailable until that is
+    decided, at most 0.15 s after the first video data was read. For hosts that
+    set a display to the video's rate.
 
 ``display-mode-hint``
     The display mode that best matches the current video, for hosts that

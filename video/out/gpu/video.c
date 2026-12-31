@@ -44,6 +44,13 @@
 #include "video/out/aspect.h"
 #include "video/out/dither.h"
 #include "video/out/vo.h"
+#if HAVE_TIZEN_ESPLUS
+#include <stdio.h>
+#include "video/out/opengl/tbm_dr.h"
+#include "video/out/opengl/ra_gl.h"
+#include "video/out/tizen_esplus.h"
+#endif
+#include "video/out/tizen_memory.h"
 
 // must be sorted, and terminated with 0
 int filter_sizes[] =
@@ -54,10 +61,15 @@ struct vertex_pt {
     float x, y;
 };
 
+
 struct texplane {
     struct ra_tex *tex;
     int w, h;
     bool flipped;
+    // Tizen zero-copy (tbm_dr): this frame's plane is read straight from the
+    // decoder's buffer, 16 bit samples packed two per RGBA8 texel.
+    struct ra_tex *ext_tex;
+    int lin_off, lin_stride, lin_row; // bytes, bytes, texels per row
 };
 
 struct video_image {
@@ -95,6 +107,10 @@ struct image {
     int w, h; // logical size (after transformation)
     struct gl_transform transform; // rendering transformation
     int padding; // number of leading padding components (e.g. 2 = rg is padding)
+    bool bytes16; // 16 bit samples as low/high bytes in an rg8 texture
+    bool linear16; // bytes16 read linearly from a packed buffer (tbm_dr)
+    int lin_off, lin_stride, lin_row;
+    bool exact; // bytes16 read 1:1 by the pass (see image_reads_1to1)
 };
 
 // A named image, for user scripting purposes
@@ -137,8 +153,14 @@ struct pass_info {
 
 struct dr_buffer {
     struct ra_buf *buf;
+    struct tbm_dr *tbm;  // Tizen zero-copy buffer instead of buf
+    uint64_t flushed_id; // last image id made visible to the GPU (tbm)
+    // tbm: read by the frame being drawn; gets its fence once it is drawn.
+    bool zc_used;
     // The mpi reference will keep the data from being recycled (or from other
     // references gaining write access) while the GPU is accessing the buffer.
+    // For tbm buffers the GPU samples the buffer itself, at every draw of the
+    // picture, so the reference is kept until the fence after the last draw.
     struct mp_image *mpi;
 };
 
@@ -182,6 +204,11 @@ struct gl_video {
 
     struct dr_buffer *dr_buffers;
     int num_dr_buffers;
+    // Tizen zero-copy self-check.
+    // Subtitles over Samsung's video plane (esplus_sub_pts).
+    bool esplus_lead_read, esplus_lead_on;
+    void *esplus_lead_for;  // esplus session the "auto" lead was read for
+    int esplus_lead_ms;
 
     bool using_dr_path;
 
@@ -204,6 +231,7 @@ struct gl_video {
     struct ra_tex *blend_subs_tex;
     struct ra_tex *error_diffusion_tex[2];
     struct ra_tex *screen_tex;
+    struct ra_tex *yuv_src_tex; // RGB picture for a YUV target, if not direct
     struct ra_tex *output_tex;
     struct ra_tex **hook_textures;
     int num_hook_textures;
@@ -232,6 +260,29 @@ struct gl_video {
     struct mp_rect src_rect;    // displayed part of the source video
     struct mp_rect dst_rect;    // video rectangle on output window
     struct mp_osd_res osd_rect; // OSD size/margins
+
+    // Drawing into a YUV target (gl_video_render_yuv), where nothing can be
+    // blended: the subtitles go into a layer of their own, which the picture's
+    // shader puts on top of the video.
+    bool yuv_layer;             // this frame uses the layer
+    struct ra_tex *sub_tex;     // premultiplied RGB, right only within sub_area
+    struct mp_rect sub_area[2];
+    uint64_t sub_state;         // mpgl_osd_state() of what it holds, 0: nothing
+    bool yuv_warm;              // the shader with the layer was built
+    uint64_t prepared;          // the layer is already that of this frame, 0: none
+    int64_t prepared_at;
+    bool yuv_target, yuv_kept;  // drawing into one, but there was nothing to draw
+    struct {
+        int64_t since;
+        int direct, via_rgb;    // pictures since the last report
+        int kept;               // times there was none to draw
+        int subs, redrawn;      // with subtitles, and how often they changed
+        int prepared;           // subtitles drawn before the picture had a target
+        int64_t head_start;     // sum of how long before, in ns
+        double area;            // sum of their share of the picture
+        int64_t image, sub;     // time this picture took so far, in ns
+        int64_t made;           // of sub: getting the bitmaps and uploading them
+    } yuv;
 
     // temporary during rendering
     struct compute_info pass_compute; // compute shader metadata for this pass
@@ -655,6 +706,7 @@ static void reinit_osd(struct gl_video *p)
 {
     mpgl_osd_destroy(p->osd);
     p->osd = NULL;
+    p->sub_state = p->prepared = 0;
     if (p->osd_state)
         p->osd = mpgl_osd_init(p->ra, p->log, p->osd_state);
 }
@@ -676,6 +728,9 @@ static void uninit_rendering(struct gl_video *p)
     ra_tex_free(p->ra, &p->indirect_tex);
     ra_tex_free(p->ra, &p->blend_subs_tex);
     ra_tex_free(p->ra, &p->screen_tex);
+    ra_tex_free(p->ra, &p->yuv_src_tex);
+    ra_tex_free(p->ra, &p->sub_tex);
+    p->yuv_warm = false;
     ra_tex_free(p->ra, &p->output_tex);
 
     for (int n = 0; n < 2; n++)
@@ -902,11 +957,16 @@ static void pass_get_images(struct gl_video *p, struct video_image *vimg,
 
         img[n] = (struct image){
             .type = type,
-            .tex = t->tex,
+            .tex = t->ext_tex ? t->ext_tex : t->tex,
             .multiplier = tex_mul,
             .w = t->w,
             .h = t->h,
             .padding = padding,
+            .bytes16 = p->ra_format.bytes16,
+            .linear16 = !!t->ext_tex,
+            .lin_off = t->lin_off,
+            .lin_stride = t->lin_stride,
+            .lin_row = t->lin_row,
         };
 
         for (int i = 0; i < 4; i++)
@@ -990,6 +1050,8 @@ static void init_video(struct gl_video *p)
 
     p->ra_format = (struct ra_imgfmt_desc){0};
     ra_get_imgfmt_desc(p->ra, p->image_params.imgfmt, &p->ra_format);
+    if (p->ra_format.bytes16)
+        MP_INFO(p, "16 bit planes uploaded as byte pairs (rg8)\n");
 
     p->plane_count = p->ra_format.num_planes;
 
@@ -1060,18 +1122,73 @@ static void init_video(struct gl_video *p)
     gl_video_setup_hooks(p);
 }
 
+static uint8_t *dr_data(struct dr_buffer *b)
+{
+#if HAVE_TIZEN_ESPLUS
+    if (b->tbm)
+        return b->tbm->data;
+#endif
+    return b->buf->data;
+}
+
+static size_t dr_size(struct dr_buffer *b)
+{
+#if HAVE_TIZEN_ESPLUS
+    if (b->tbm)
+        return b->tbm->size;
+#endif
+    return b->buf->params.size;
+}
+
 static struct dr_buffer *gl_find_dr_buffer(struct gl_video *p, uint8_t *ptr)
 {
     for (int i = 0; i < p->num_dr_buffers; i++) {
         struct dr_buffer *buffer = &p->dr_buffers[i];
-        uint8_t *bufptr = buffer->buf->data;
-        size_t size = buffer->buf->params.size;
+        uint8_t *bufptr = dr_data(buffer);
+        size_t size = dr_size(buffer);
         if (ptr >= bufptr && ptr < bufptr + size)
             return buffer;
     }
 
     return NULL;
 }
+
+#if HAVE_TIZEN_ESPLUS
+// Tizen zero-copy: the GPU reads the buffer of this picture in the frame being
+// drawn. Keeps it referenced (so the decoder does not get it back) until the
+// fence put after this frame (zc_fence_used) has signalled.
+static void zc_mark_used(struct gl_video *p, struct mp_image *mpi)
+{
+    if (!mpi || p->hwdec_active)
+        return;
+    for (int n = 0; n < mpi->num_planes; n++) {
+        struct dr_buffer *b = gl_find_dr_buffer(p, mpi->planes[n]);
+        if (!b || !b->tbm)
+            continue;
+        b->zc_used = true;
+        if (!b->mpi)
+            b->mpi = mp_image_new_ref(mpi);
+    }
+}
+
+static void gc_pending_dr_fences(struct gl_video *p, bool force);
+
+// Tizen zero-copy: after drawing a frame, a fence for each buffer it read.
+static void zc_fence_used(struct gl_video *p)
+{
+    bool any = false;
+    for (int n = 0; n < p->num_dr_buffers; n++) {
+        struct dr_buffer *b = &p->dr_buffers[n];
+        if (b->tbm && b->zc_used) {
+            tbm_dr_fence(b->tbm, p->ra);
+            b->zc_used = false;
+            any = true;
+        }
+    }
+    if (any)
+        gc_pending_dr_fences(p, false);
+}
+#endif
 
 static void gc_pending_dr_fences(struct gl_video *p, bool force)
 {
@@ -1081,7 +1198,19 @@ again:;
         if (!buffer->mpi)
             continue;
 
-        bool res = p->ra->fns->buf_poll(p->ra, buffer->buf);
+        bool res = buffer->buf ? p->ra->fns->buf_poll(p->ra, buffer->buf) : true;
+#if HAVE_TIZEN_ESPLUS
+        if (buffer->tbm) {
+            // Still read by the frame being drawn, or by one the GPU has not
+            // finished: keep it from the decoder. (When forced, wait for it.)
+            res = !buffer->zc_used && tbm_dr_poll(buffer->tbm, p->ra, force);
+            if (res || force) {
+                // It may come back with another picture under a reused id.
+                buffer->flushed_id = 0;
+                buffer->zc_used = false;
+            }
+        }
+#endif
         if (res || force) {
             // Unreferencing the image could cause gl_video_dr_free_buffer()
             // to be called by the talloc destructor (if it was the last
@@ -1302,6 +1431,12 @@ static void dispatch_compute(struct gl_video *p, int w, int h,
     cleanup_binds(p);
 }
 
+static bool covers(const struct mp_rect *rc, const struct ra_fbo *fbo)
+{
+    return rc->x0 <= 0 && rc->y0 <= 0 && rc->x1 >= fbo->tex->params.w &&
+           rc->y1 >= fbo->tex->params.h;
+}
+
 static struct mp_pass_perf render_pass_quad(struct gl_video *p,
                                             const struct ra_fbo *fbo, bool discard,
                                             const struct mp_rect *dst)
@@ -1330,6 +1465,18 @@ static struct mp_pass_perf render_pass_quad(struct gl_video *p,
 
     float x[2] = {dst->x0, dst->x1};
     float y[2] = {dst->y0, dst->y1};
+    // Where the corners are in the picture, 0 to 1.
+    float px[2] = {0, 1}, py[2] = {0, 1};
+    if (fbo->yuv && !covers(dst, fbo)) {
+        // All of the target; pass_yuv_target() blackens what is outside dst.
+        x[0] = y[0] = 0;
+        x[1] = fbo->tex->params.w;
+        y[1] = fbo->tex->params.h;
+        for (int i = 0; i < 2; i++) {
+            px[i] = (x[i] - dst->x0) / mp_rect_w(*dst);
+            py[i] = (y[i] - dst->y0) / mp_rect_h(*dst);
+        }
+    }
     gl_transform_vec(t, &x[0], &y[0]);
     gl_transform_vec(t, &x[1], &y[1]);
 
@@ -1343,8 +1490,8 @@ static struct mp_pass_perf render_pass_quad(struct gl_video *p,
             if (!s->tex)
                 continue;
             struct gl_transform tr = s->transform;
-            float tx = (n / 2) * s->w;
-            float ty = (n % 2) * s->h;
+            float tx = px[n / 2] * s->w;
+            float ty = py[n % 2] * s->h;
             gl_transform_vec(tr, &tx, &ty);
             bool rect = s->tex->params.non_normalized;
             // vec2 texcoordN in idx N+1
@@ -1420,6 +1567,97 @@ static const char *get_tex_swizzle(struct image *img)
     return img->tex->params.format->ordered ? "rgba" : "bgra";
 }
 
+// Tizen zero-copy (linear16): where a plane's rows sit in the RGBA8 texture.
+// Aligned: every m-th plane row (m a power of two) starts a texture row and
+// the rows between follow it at fixed columns, so sample (x, y) is in texel
+// (x / 2 + (y % m) * stride / 4, base + y / m), with no carry from one part
+// into the other. gl_video_get_image() lays the planes out so.
+struct lin16_layout {
+    int base;   // texture row of the plane's first row
+    int mask;   // m - 1
+    int shift;  // log2(m)
+    int cols;   // texels per plane row (stride / 4)
+};
+
+static bool lin16_aligned(const struct image *img, struct lin16_layout *out)
+{
+    int rb = img->lin_row * 4; // bytes per texture row
+    int s = img->lin_stride;
+    if (rb <= 0 || s <= 0 || s % 4 || rb % s || img->lin_off % rb)
+        return false;
+    int m = rb / s, shift = 0;
+    while ((1 << shift) < m)
+        shift++;
+    if ((1 << shift) != m)
+        return false;
+    *out = (struct lin16_layout){
+        .base = img->lin_off / rb,
+        .mask = m - 1,
+        .shift = shift,
+        .cols = s / 4,
+    };
+    return true;
+}
+
+// Sets the float var (declared by the caller) to the 16 bit sample of a
+// linear16 image at ivec2 q (already clamped to the plane).
+static void fetch_bytes16(struct gl_video *p, const struct image *img, int id,
+                          const struct lin16_layout *lay, const char *var,
+                          const char *q)
+{
+    const double k0 = 255.0 / 65535.0, k1 = 65280.0 / 65535.0;
+    // Tizen zero-copy: the plane is the decoder's own buffer, two samples per
+    // RGBA8 texel (bytes b, g = first; r, a = second). Byte offsets reach
+    // millions: highp, or a 16 bit mediump int (Mali) wraps and reads the
+    // wrong bytes.
+    if (lay) {
+        if (lay->mask) {
+            GLSLF("{ highp vec4 tx = texelFetch(texture%d, ivec2((%s.x >> 1) + "
+                  "(%s.y & %d) * %d, %d + (%s.y >> %d)), 0);\n",
+                  id, q, q, lay->mask, lay->cols, lay->base, q, lay->shift);
+        } else {
+            GLSLF("{ highp vec4 tx = texelFetch(texture%d, ivec2(%s.x >> 1, "
+                  "%d + %s.y), 0);\n", id, q, lay->base, q);
+        }
+        GLSLF("%s = dot((%s.x & 1) == 0 ? tx.bg : tx.ra, vec2(%f, %f)); }\n",
+              var, q, k0, k1);
+        return;
+    }
+    GLSLF("{ highp int o = %d + %s.y * %d + %s.x * 2; highp int ti = o >> 2;\n",
+          img->lin_off, q, img->lin_stride, q);
+    int row = img->lin_row, shift = 0;
+    while ((1 << shift) < row)
+        shift++;
+    if ((1 << shift) == row) {
+        GLSLF("highp vec4 tx = texelFetch(texture%d, ivec2(ti & %d, ti >> %d), 0);\n",
+              id, row - 1, shift);
+    } else {
+        GLSLF("highp vec4 tx = texelFetch(texture%d, ivec2(ti %% %d, ti / %d), 0);\n",
+              id, row, row);
+    }
+    GLSLF("%s = dot((o & 2) == 0 ? tx.bg : tx.ra, vec2(%f, %f)); }\n",
+          var, k0, k1);
+}
+
+// Whether a pass drawing w x h pixels reads img 1:1: the center of every
+// output pixel lands on the center of one sample (the transform only flips,
+// turns by 90 degrees and moves by whole samples).
+static bool image_reads_1to1(struct image img, int w, int h)
+{
+    if (!img.tex || img.w != w || img.h != h)
+        return false;
+    for (int i = 0; i < 2; i++) {
+        if (img.transform.t[i] != roundf(img.transform.t[i]))
+            return false;
+        for (int j = 0; j < 2; j++) {
+            float m = img.transform.m[i][j];
+            if (m != 0 && m != 1 && m != -1)
+                return false;
+        }
+    }
+    return true;
+}
+
 // Copy a texture to the vec4 color, while increasing offset. Also applies
 // the texture multiplier to the sampled color
 static void copy_image(struct gl_video *p, unsigned int *offset, struct image img)
@@ -1445,8 +1683,87 @@ static void copy_image(struct gl_video *p, unsigned int *offset, struct image im
         img.multiplier *= 1.0 / (tex_max - 1);
     }
 
-    GLSLF("color.%s = %f * vec4(texture(texture%d, texcoord%d)).%s;\n",
+    if (img.bytes16) {
+        // Low byte in r, high byte in g: value = (r * 255 + g * 65280) / 65535.
+        // The GPU's bilinear filter rounds each byte channel to 8 bits, which
+        // breaks the high byte where values cross a multiple of 256, so fetch
+        // the four texels exactly and blend the rebuilt values here.
+        mp_assert(count == 1);
+        struct lin16_layout lay;
+        bool aligned = img.linear16 && lin16_aligned(&img, &lay);
+        GLSLF("{\n");
+        if (img.linear16)
+            GLSLF("highp vec2 bsz = texture_size%d;\n", id);
+        else
+            GLSLF("highp vec2 bsz = vec2(textureSize(texture%d, 0));\n", id);
+        if (img.exact && img.linear16) {
+            // Read 1:1: the pixel center is the sample's center, so the
+            // sample itself, no taps to blend. (Only for zero-copy: with
+            // RG8 textures, mediump rounding of the fetch makes this differ
+            // from the 4 taps in the last bits, so they stay as they were.)
+            GLSL(highp ivec2 bmax = ivec2(bsz) - ivec2(1);)
+            GLSLF("highp ivec2 bi = clamp(ivec2(texcoord%d * bsz), ivec2(0), bmax);\n",
+                  id);
+            GLSL(highp float b00;)
+            fetch_bytes16(p, &img, id, aligned ? &lay : NULL, "b00", "bi");
+            GLSLF("color.%s = %f * b00;\n", dst, img.multiplier);
+            GLSLF("}\n");
+            *offset += count;
+            return;
+        }
+        GLSLF("highp vec2 bp = texcoord%d * bsz - vec2(0.5);\n", id);
+        GLSL(highp vec2 bfl = floor(bp);)
+        GLSL(highp vec2 bf = bp - bfl;)
+        GLSL(highp ivec2 bi = ivec2(bfl);)
+        GLSL(highp ivec2 bmax = ivec2(bsz) - ivec2(1);)
+        const char *taps[4] = {"b00", "b10", "b01", "b11"};
+        if (aligned) {
+            // The texel column (and which half) of each sample column, the
+            // texel row (and column offset) of each sample row, once.
+            GLSL(highp ivec2 q0 = clamp(bi, ivec2(0), bmax);)
+            GLSL(highp ivec2 q1 = clamp(bi + ivec2(1), ivec2(0), bmax);)
+            GLSL(highp ivec2 qx = ivec2(q0.x, q1.x);)
+            GLSL(highp ivec2 cx = qx >> 1;)
+            GLSL(bvec2 lo = equal(qx & 1, ivec2(0));)
+            for (int r = 0; r < 2; r++) {
+                if (lay.mask) {
+                    GLSLF("highp ivec2 r%d = ivec2((q%d.y & %d) * %d, %d + (q%d.y >> %d));\n",
+                          r, r, lay.mask, lay.cols, lay.base, r, lay.shift);
+                } else {
+                    GLSLF("highp ivec2 r%d = ivec2(0, %d + q%d.y);\n", r, lay.base, r);
+                }
+            }
+            for (int t = 0; t < 4; t++) {
+                char c = "xy"[t & 1];
+                GLSLF("highp float %s; { highp vec4 tx = texelFetch(texture%d, "
+                      "ivec2(cx.%c + r%d.x, r%d.y), 0);\n",
+                      taps[t], id, c, t >> 1, t >> 1);
+                GLSLF("%s = dot(lo.%c ? tx.bg : tx.ra, vec2(%f, %f)); }\n",
+                      taps[t], c, 255.0 / 65535.0, 65280.0 / 65535.0);
+            }
+        } else if (img.linear16) {
+            for (int t = 0; t < 4; t++) {
+                GLSLF("highp float %s;\n", taps[t]);
+                GLSLF("{ highp ivec2 q = clamp(bi + ivec2(%d, %d), ivec2(0), bmax);\n",
+                      t & 1, t >> 1);
+                fetch_bytes16(p, &img, id, NULL, taps[t], "q");
+                GLSLF("}\n");
+            }
+        } else {
+            for (int t = 0; t < 4; t++) {
+                GLSLF("highp float %s = dot(texelFetch(texture%d, clamp(bi + "
+                      "ivec2(%d, %d), ivec2(0), bmax), 0).rg, vec2(%f, %f));\n",
+                      taps[t], id, t & 1, t >> 1, 255.0 / 65535.0,
+                      65280.0 / 65535.0);
+            }
+        }
+        GLSLF("color.%s = %f * mix(mix(b00, b10, bf.x), mix(b01, b11, bf.x), "
+              "bf.y);\n", dst, img.multiplier);
+        GLSLF("}\n");
+    } else {
+        GLSLF("color.%s = %f * vec4(texture(texture%d, texcoord%d)).%s;\n",
           dst, img.multiplier, id, id, src);
+    }
 
     *offset += count;
 }
@@ -2061,6 +2378,7 @@ static void pass_sample(struct gl_video *p, struct image img,
 static bool image_equiv(struct image a, struct image b)
 {
     return a.type == b.type &&
+           !a.bytes16 && !b.bytes16 &&
            a.components == b.components &&
            a.multiplier == b.multiplier &&
            a.tex->params.format == b.tex->params.format &&
@@ -2368,6 +2686,27 @@ static void pass_read_video(struct gl_video *p)
         }
     }
 
+    // Byte-pair planes can only be read by copy_image(): with hooks or a chroma
+    // scaler other than bilinear (GPU sampling), convert them first.
+    bool bytes_direct = p->num_tex_hooks == 0;
+    {
+        struct scaler_config cconf = p->opts.scaler[SCALER_CSCALE];
+        if (cconf.kernel.function == SCALER_INHERIT)
+            scaler_conf_merge(&cconf, &p->opts.scaler[SCALER_SCALE], SCALER_CSCALE);
+        bytes_direct &= cconf.kernel.function == SCALER_BILINEAR;
+    }
+    for (int n = 0; n < 4; n++) {
+        if (img[n].tex && img[n].bytes16 && !bytes_direct) {
+            GLSLF("// byte pair fix for plane %d\n", n);
+            img[n].exact = image_reads_1to1(img[n], img[n].w, img[n].h);
+            copy_image(p, &(int){0}, img[n]);
+            pass_describe(p, "byte pair fix");
+            finish_pass_tex(p, &p->integer_tex[n], img[n].w, img[n].h);
+            img[n] = image_wrap(p->integer_tex[n], img[n].type,
+                                img[n].components);
+        }
+    }
+
     // If any textures are still in integer format by this point, we need
     // to introduce an explicit conversion pass to avoid breaking hooks/scaling
     for (int n = 0; n < 4; n++) {
@@ -2538,8 +2877,13 @@ static void pass_read_video(struct gl_video *p)
     pass_describe(p, "combining planes");
     int coord = 0;
     for (int i = 0; i < 4; i++) {
-        if (img[i].type != PLANE_NONE)
-            copy_image(p, &coord, img[i]);
+        if (img[i].type == PLANE_NONE)
+            continue;
+        // This pass draws texture_w x texture_h (finished by the next hook
+        // point or the main scaler): luma (every plane of 4:4:4) is read
+        // 1:1, subsampled chroma is scaled up.
+        img[i].exact = image_reads_1to1(img[i], p->texture_w, p->texture_h);
+        copy_image(p, &coord, img[i]);
     }
     p->components = coord;
 }
@@ -3131,18 +3475,9 @@ static void pass_dither(struct gl_video *p, const struct ra_fbo *fbo)
 
 // Draws the OSD, in scene-referred colors.. If cms is true, subtitles are
 // instead adapted to the display's gamut.
-static void pass_draw_osd(struct gl_video *p, int osd_flags, int frame_flags,
-                          double pts, struct mp_osd_res rect, const struct ra_fbo *fbo,
-                          bool cms)
+static void pass_draw_osd_parts(struct gl_video *p, int frame_flags,
+                                const struct ra_fbo *fbo, bool cms)
 {
-    if (frame_flags & RENDER_FRAME_VF_SUBS)
-        osd_flags |= OSD_DRAW_SUB_FILTER;
-
-    if ((osd_flags & OSD_DRAW_SUB_ONLY) && (osd_flags & OSD_DRAW_OSD_ONLY))
-        return;
-
-    mpgl_osd_generate(p->osd, rect, pts, p->image_params.stereo3d, osd_flags);
-
     timer_pool_start(p->osd_timer);
     for (int n = 0; n < MAX_OSD_PARTS; n++) {
         // (This returns false if this part is empty with nothing to draw.)
@@ -3163,6 +3498,51 @@ static void pass_draw_osd(struct gl_video *p, int osd_flags, int frame_flags,
     pass_record(p, &perf);
 }
 
+static void pass_draw_osd(struct gl_video *p, int osd_flags, int frame_flags,
+                          double pts, struct mp_osd_res rect, const struct ra_fbo *fbo,
+                          bool cms)
+{
+    if (frame_flags & RENDER_FRAME_VF_SUBS)
+        osd_flags |= OSD_DRAW_SUB_FILTER;
+
+    if ((osd_flags & OSD_DRAW_SUB_ONLY) && (osd_flags & OSD_DRAW_OSD_ONLY))
+        return;
+
+    mpgl_osd_generate(p->osd, rect, pts, p->image_params.stereo3d, osd_flags);
+    pass_draw_osd_parts(p, frame_flags, fbo, cms);
+}
+
+// The subtitles of the picture that was just uploaded, alone, for
+// pass_yuv_target() to put on top of it. Drawn again only if they changed.
+static void pass_draw_sub_layer(struct gl_video *p, int frame_flags)
+{
+    int w = p->sub_tex->params.w, h = p->sub_tex->params.h;
+    int64_t start = mp_time_ns();
+    p->prepared = 0;
+    mpgl_osd_generate(p->osd, p->osd_rect, p->osd_pts, p->image_params.stereo3d, 0);
+    p->yuv.made = mp_time_ns() - start;
+    if (p->sub_state != mpgl_osd_state(p->osd)) {
+        p->sub_state = mpgl_osd_state(p->osd);
+        if (mpgl_osd_area(p->osd, w, h, p->sub_area)) {
+            // The GPU empties a whole texture at once and need not load what was
+            // there. Emptying only the subtitles' area took it twice as long as
+            // drawing them.
+            struct ra_fbo layer = {.tex = p->sub_tex};
+            p->ra->fns->clear(p->ra, p->sub_tex, (float[4]){0}, &(struct mp_rect){0, 0, w, h});
+            // Blended onto nothing, both kinds of bitmaps leave color * alpha
+            // and the alpha of all of them together.
+            pass_draw_osd_parts(p, frame_flags, &layer, true);
+            p->yuv.redrawn++;
+        }
+    }
+
+    double size = 0;
+    for (int n = 0; n < 2; n++)
+        size += mp_rect_w(p->sub_area[n]) * (double)mp_rect_h(p->sub_area[n]);
+    p->yuv.subs += size > 0;
+    p->yuv.area += size / (w * (double)h);
+}
+
 static float chroma_realign(int size, int pixel)
 {
     return size / (float)chroma_upsize(size, pixel);
@@ -3177,6 +3557,9 @@ static void pass_render_frame_dumb(struct gl_video *p)
 
     struct gl_transform transform;
     compute_src_transform(p, &transform);
+    // Not scaled: a sample of the full size planes is one read instead of four.
+    bool same_size = mp_rect_w(p->dst_rect) == p->texture_w &&
+                     mp_rect_h(p->dst_rect) == p->texture_h;
 
     int index = 0;
     for (int i = 0; i < p->plane_count; i++) {
@@ -3197,6 +3580,8 @@ static void pass_render_frame_dumb(struct gl_video *p)
 
         gl_transform_trans(img[i].transform, &t);
         img[i].transform = t;
+        img[i].exact = same_size &&
+                       image_reads_1to1(img[i], p->texture_w, p->texture_h);
 
         copy_image(p, &index, img[i]);
     }
@@ -3220,8 +3605,32 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
     p->use_linear = false;
 
     // try uploading the frame
+    int64_t start = mp_time_ns();
+
+    // The TV's picture comes about 20 ms from now: time for its subtitles.
+    bool early = p->yuv_layer && !p->hwdec_mapper && !p->hwdec_overlay &&
+                 id != p->image.id && mpi->pts != MP_NOPTS_VALUE;
+    p->yuv.sub = 0;
+    if (early) {
+        p->osd_pts = mpi->pts;
+        if (p->prepared == id) {
+            p->yuv.prepared++;
+            p->yuv.head_start += start - p->prepared_at;
+            p->prepared = 0;
+        } else {
+            pass_draw_sub_layer(p, flags);
+            p->yuv.sub = mp_time_ns() - start;
+            start += p->yuv.sub;
+        }
+    }
+
     if (!pass_upload_image(p, mpi, id))
         return false;
+    p->yuv.image = mp_time_ns() - start;
+    if (p->yuv_layer && !early) {
+        pass_draw_sub_layer(p, flags);
+        p->yuv.sub = mp_time_ns() - start - p->yuv.image;
+    }
 
     if (p->image_params.rotate % 180 == 90)
         MPSWAP(int, p->texture_w, p->texture_h);
@@ -3292,6 +3701,63 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
     return true;
 }
 
+// The last step into a target that stores Y, U, V: BT.709, limited range, with
+// a little noise in Y that hides the steps of 8 bits (the target is 8 bit).
+// rc: where the picture is. The rest becomes black here: render_pass_quad() covers
+// all of such a target, so nothing in it is drawn twice or has to be cleared.
+// The subtitles (p->yuv_layer) come on top, in RGB, as blending would do it.
+static void pass_yuv_target(struct gl_video *p, const struct ra_fbo *fbo,
+                            const struct mp_rect *rc)
+{
+    GLSLF("// RGB to a YUV target\n");
+    GLSL(color.rgb = clamp(color.rgb, 0.0, 1.0);)
+    int h = fbo->tex->params.h;
+    if (!covers(rc, fbo)) {
+        gl_sc_uniform_vec2(p->sc, "rc_from", (float[2]){rc->x0, fbo->flip ? h - rc->y1 : rc->y0});
+        gl_sc_uniform_vec2(p->sc, "rc_to", (float[2]){rc->x1, fbo->flip ? h - rc->y0 : rc->y1});
+        GLSL(if (any(lessThan(gl_FragCoord.xy, rc_from)) ||
+                 any(greaterThan(gl_FragCoord.xy, rc_to)))
+                 color.rgb = vec3(0.0);)
+    }
+    if (p->yuv_layer && (p->sub_area[0].x1 || p->sub_area[1].x1 || !p->yuv_warm)) {
+        gl_sc_uniform_texture(p->sc, "sub_layer", p->sub_tex);
+        GLSL(highp vec2 sub_at = gl_FragCoord.xy;)
+        if (fbo->flip)
+            GLSLF("sub_at.y = %d.0 - sub_at.y;\n", h);
+        for (int n = 0; n < 2; n++) {
+            struct mp_rect *a = &p->sub_area[n];
+            gl_sc_uniform_vec2(p->sc, n ? "sub_from1" : "sub_from0", (float[2]){a->x0, a->y0});
+            gl_sc_uniform_vec2(p->sc, n ? "sub_to1" : "sub_to0", (float[2]){a->x1, a->y1});
+        }
+        GLSL(if ((all(greaterThan(sub_at, sub_from0)) && all(lessThan(sub_at, sub_to0))) ||
+                 (all(greaterThan(sub_at, sub_from1)) && all(lessThan(sub_at, sub_to1)))) {
+                 vec4 sub = texelFetch(sub_layer, ivec2(sub_at), 0);
+                 color.rgb = color.rgb * (1.0 - sub.a) + sub.rgb;
+             })
+        p->yuv_warm = true;
+    }
+    GLSL(highp float luma = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));)
+    GLSL(highp float grain = fract(52.9829189 * fract(dot(gl_FragCoord.xy,
+         vec2(0.06711056, 0.00583715)))) - 0.5;)
+    float black = 16;
+    float range = 235 - black;
+    gl_sc_uniform_f(p->sc, "y_from", black);
+    gl_sc_uniform_vec2(p->sc, "yc_range", (float[2]){range, range * 224.0 / 219.0});
+    // Chroma too: rounded alone, slow changes of colour show steps. A 10-bit picture has
+    // shades between the 8-bit steps, and so has the second plane's colour table; one step
+    // of chroma is up to two of red or blue. The same for the four pixels that share a
+    // chroma sample.
+    GLSL(highp vec2 sample_at = floor(gl_FragCoord.xy * 0.5);)
+    GLSL(highp vec2 chroma_grain = fract(52.9829189 * fract(vec2(
+         dot(sample_at + vec2(37.0, 17.0), vec2(0.06711056, 0.00583715)),
+         dot(sample_at + vec2(71.0, 113.0), vec2(0.00583715, 0.06711056))))) - 0.5;)
+    GLSL(color = vec4(y_from + yc_range.x * luma + grain,
+                      128.0 + yc_range.y * (color.b - luma) / 1.8556 + chroma_grain.x,
+                      128.0 + yc_range.y * (color.r - luma) / 1.5748 + chroma_grain.y,
+                      255.0) / 255.0;)
+    gl_sc_yuv_target(p->sc);
+}
+
 static void pass_draw_to_screen(struct gl_video *p, const struct ra_fbo *fbo, int flags)
 {
     if (p->dumb_mode)
@@ -3344,10 +3810,13 @@ static void pass_draw_to_screen(struct gl_video *p, const struct ra_fbo *fbo, in
 
     pass_opt_hook_point(p, "OUTPUT", NULL);
 
-    if (flags & RENDER_SCREEN_COLOR)
+    if (fbo->yuv) {
+        pass_yuv_target(p, fbo, &p->dst_rect);
+    } else if (flags & RENDER_SCREEN_COLOR) {
         pass_dither(p, fbo);
+    }
     pass_describe(p, "output to screen");
-    finish_pass_fbo(p, fbo, false, &p->dst_rect);
+    finish_pass_fbo(p, fbo, fbo->yuv, &p->dst_rect);
 }
 
 // flags: bit set of RENDER_FRAME_* flags
@@ -3549,6 +4018,43 @@ static void gl_video_interpolate_frame(struct gl_video *p, struct vo_frame *t,
     p->frames_drawn += 1;
 }
 
+#if HAVE_TIZEN_ESPLUS
+// Subtitles drawn over Samsung's video plane (hwdec esplus). The plane shows
+// a frame when the TV's clock reaches its pts, plus the TV's own picture
+// processing (the TV holds the audio back for it: "Set AudioDelayInformation
+// v_res [1920 x 1080]" only when it has video). What mpv draws reaches the
+// panel later, through Fluxa's frame, the compositor and the graphics plane,
+// and vo.c draws each frame ahead of its time (video-timing-offset, at most
+// one frame: 42 ms at 24 fps, 17 ms at 60 fps). Hi10P never sees this: its
+// video goes the same way as its subtitles.
+static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
+{
+    struct mp_image *img = frame->current;
+    double pts = img->pts;
+    if (img->imgfmt != IMGFMT_ESPLUS || pts == MP_NOPTS_VALUE)
+        return pts;
+    if (!p->esplus_lead_read || p->esplus_lead_for != (void *)img->planes[3]) {
+        p->esplus_lead_for = (void *)img->planes[3];
+        p->esplus_lead_read = true;
+        int d = img->planes[3] ? esplus_display_delay_ms((void *)img->planes[3]) : -1;
+        p->esplus_lead_on = d > 0;
+        p->esplus_lead_ms = d > 0 ? -d : 0;
+        if (p->esplus_lead_on) {
+            MP_INFO(p, "esplus subtitles: graphics %d ms behind the video plane\n",
+                    p->esplus_lead_ms);
+        }
+    }
+    // Fluxa's picture reaches the screen about when this frame is due, and the
+    // TV shows the frame itself esplus_lead_ms later: draw the subtitles of the
+    // frame shown then, in whole frames, nearest.
+    if (p->esplus_lead_on && frame->duration > 0) {
+        double dur = MP_TIME_NS_TO_S(frame->duration);
+        return pts + lrint(p->esplus_lead_ms / 1e3 / dur) * dur;
+    }
+    return pts;
+}
+#endif
+
 void gl_video_render_frame(struct gl_video *p, struct vo_frame *frame,
                            const struct ra_fbo *fbo, int flags)
 {
@@ -3565,7 +4071,8 @@ void gl_video_render_frame(struct gl_video *p, struct vo_frame *frame,
     clear_color[0] *= clear_color[3];
     clear_color[1] *= clear_color[3];
     clear_color[2] *= clear_color[3];
-    p->ra->fns->clear(p->ra, fbo->tex, clear_color, &target_rc);
+    if (!fbo->yuv)
+        p->ra->fns->clear(p->ra, fbo->tex, clear_color, &target_rc);
 
     if (p->hwdec_overlay) {
         if (has_frame) {
@@ -3579,10 +4086,14 @@ void gl_video_render_frame(struct gl_video *p, struct vo_frame *frame,
 
         if (frame->current) {
             p->osd_pts = frame->current->pts;
+#if HAVE_TIZEN_ESPLUS
+            p->osd_pts = esplus_sub_pts(p, frame);
+#else
             if (p->hwdec_overlay->driver->overlay_pts && p->osd_pts != MP_NOPTS_VALUE) {
                 p->osd_pts = p->hwdec_overlay->driver->overlay_pts(p->hwdec_overlay,
                                                                   p->osd_pts);
             }
+#endif
         }
 
         // Disable GL rendering
@@ -3678,15 +4189,150 @@ done:
     }
 
     p->broken_frame |= gl_sc_error_state(p->sc);
-    if (p->broken_frame) {
+    if (p->broken_frame && !fbo->yuv) {
         // Make the screen solid blue to make it visually clear that an
         // error has occurred
         float color[4] = {0.0, 0.05, 0.5, 1.0};
         p->ra->fns->clear(p->ra, fbo->tex, color, &target_rc);
     }
 
+#if HAVE_TIZEN_ESPLUS
+    // Zero-copy buffers read by this frame go back to the decoder only once
+    // the GPU has drawn it (the caller draws asynchronously).
+    zc_fence_used(p);
+#endif
+
     p->frames_rendered++;
     pass_report_performance(p);
+}
+
+// Draws the subtitles of the frame that comes next, while no target is free for it.
+// They are most of the GPU's work in a heavy scene, and need none. Only for pictures
+// of the TV's decoder, whose subtitles are drawn before the picture anyway. Returns
+// whether there was something to draw.
+bool gl_video_prepare_yuv(struct gl_video *p, struct vo_frame *frame)
+{
+    struct mp_image *mpi = frame->current;
+    if (!mpi || mpi->pts == MP_NOPTS_VALUE || frame->redraw || frame->still ||
+        frame->frame_id == p->image.id || frame->frame_id == p->prepared ||
+        !p->osd || !p->sub_tex || !p->yuv_warm || !p->dumb_mode || p->hwdec_mapper || p->hwdec_overlay)
+        return false;
+    pass_info_reset(p, false);
+    p->components = 0;
+    p->num_saved_imgs = 0;
+    p->use_linear = false;
+    p->osd_pts = mpi->pts;
+    int64_t start = mp_time_ns();
+    pass_draw_sub_layer(p, RENDER_FRAME_DEF & ~(RENDER_FRAME_SUBS | RENDER_FRAME_OSD));
+    p->prepared = frame->frame_id;
+    p->prepared_at = start;
+    return true;
+}
+
+// Draws into a target that stores Y, U, V. Blending into such a target is not
+// allowed, so the subtitles are drawn beside it first (pass_draw_sub_layer) and
+// the video's one pass puts them on top. What that pass cannot do is drawn as RGB,
+// as always, and then converted. Returns whether the picture was drawn; *kept is
+// set if there was none to draw and the last one should stay on the screen.
+bool gl_video_render_yuv(struct gl_video *p, struct vo_frame *frame,
+                         const struct ra_fbo *fbo, int flags, bool *kept)
+{
+    int64_t start = mp_time_ns();
+    gl_video_update_options(p);
+
+    *kept = false;
+#if HAVE_TIZEN_ESPLUS
+    esplus_keep_freed(true);
+#endif
+    p->yuv_target = true;
+    p->yuv_kept = false;
+    if (frame->redraw || frame->still)
+        p->prepared = 0; // the subtitles may have changed since
+
+    int w = fbo->tex->params.w, h = fbo->tex->params.h;
+    const struct ra_format *fmt = ra_find_unorm_format(p->ra, 1, 4);
+    bool direct = p->dumb_mode && frame->current && !p->hwdec_overlay &&
+                  !p->has_alpha && !p->opts.blend_subs;
+
+    if (direct && p->osd) {
+        if (!p->sub_tex || p->sub_tex->params.w != w || p->sub_tex->params.h != h) {
+            p->sub_state = p->prepared = 0;
+            p->sub_area[0] = p->sub_area[1] = (struct mp_rect){0};
+        }
+        direct = ra_tex_resize(p->ra, p->log, &p->sub_tex, w, h, fmt);
+    }
+
+    if (direct) {
+        p->yuv_layer = p->osd;
+        gl_video_render_frame(p, frame, fbo,
+                              flags & ~(RENDER_FRAME_SUBS | RENDER_FRAME_OSD));
+        p->yuv_layer = false;
+        p->yuv.direct += !p->yuv_kept;
+    } else {
+        if (!ra_tex_resize(p->ra, p->log, &p->yuv_src_tex, w, h, fmt)) {
+            p->yuv_target = false;
+            return false;
+        }
+        struct ra_fbo rgb = {.tex = p->yuv_src_tex, .color_space = fbo->color_space};
+        gl_video_render_frame(p, frame, &rgb, flags);
+        if (p->yuv_kept)
+            goto done;
+
+        struct image img = image_wrap(p->yuv_src_tex, PLANE_RGB, 3);
+        copy_image(p, &(int){0}, img);
+        struct mp_rect all = {0, 0, w, h};
+        pass_yuv_target(p, fbo, &all);
+        pass_describe(p, "output as YUV");
+        finish_pass_fbo(p, fbo, true, &all);
+        p->yuv.via_rgb++;
+    }
+
+done:
+    p->yuv_target = false;
+    if (p->yuv_kept) {
+        *kept = true;
+        p->yuv.kept++;
+        return true;
+    }
+
+    int64_t now = mp_time_ns();
+    if (now - start > MP_TIME_MS_TO_NS(40)) {
+        MP_INFO(p, "slow picture: %.0f ms | image %.0f, subtitles %.0f (%.0f to get them, "
+                "%d areas), the rest %.0f\n",
+                (now - start) / 1e6, p->yuv.image / 1e6, p->yuv.sub / 1e6,
+                p->yuv.made / 1e6, (p->sub_area[0].x1 > 0) + (p->sub_area[1].x1 > 0),
+                (now - start - p->yuv.image - p->yuv.sub) / 1e6);
+    }
+    if (!p->yuv.since)
+        p->yuv.since = now;
+    if (now - p->yuv.since > MP_TIME_S_TO_NS(10)) {
+        MP_INFO(p, "YUV target 10s: %d pictures in one pass, %d in two | %d with "
+                "subtitles, over %.0f%% of the picture, drawn %d times | %d times the "
+                "TV had no picture, the last one stayed | subtitles drawn before a target "
+                "was free %d times, %.1f ms before\n",
+                p->yuv.direct, p->yuv.via_rgb, p->yuv.subs,
+                p->yuv.subs ? 100 * p->yuv.area / p->yuv.subs : 0, p->yuv.redrawn,
+                p->yuv.kept, p->yuv.prepared,
+                p->yuv.prepared ? p->yuv.head_start / 1e6 / p->yuv.prepared : 0);
+#if HAVE_TIZEN_ESPLUS
+        size_t bytes = 0;
+        int num = 0, held = 0;
+        for (int n = 0; n < p->num_dr_buffers; n++) {
+            struct tbm_dr *zc = p->dr_buffers[n].tbm;
+            bytes += zc ? zc->size : 0;
+            num += !!zc;
+            held += zc && p->dr_buffers[n].mpi;
+        }
+        if (num) {
+            MP_INFO(p, "decoder's pictures: %d, %.0f MB, %d of them held for the GPU\n",
+                    num, bytes / 1048576.0, held);
+        }
+#endif
+        memset(&p->yuv, 0, sizeof(p->yuv));
+        p->yuv.since = now;
+    }
+
+    return !p->broken_frame && !gl_sc_error_state(p->sc);
 }
 
 void gl_video_screenshot(struct gl_video *p, struct vo_frame *frame,
@@ -3825,6 +4471,7 @@ void gl_video_resize(struct gl_video *p,
     p->src_rect = *src;
     p->dst_rect = *dst;
     p->osd_rect = *osd;
+    p->prepared = 0;
 
     gl_video_reset_surfaces(p);
 
@@ -3857,8 +4504,14 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
 {
     struct video_image *vimg = &p->image;
 
-    if (vimg->id == id)
+    if (vimg->id == id) {
+#if HAVE_TIZEN_ESPLUS
+        // Drawn again (redraw without a cached frame): the GPU reads the
+        // zero-copy buffer once more, so it needs a newer fence.
+        zc_mark_used(p, vimg->mpi);
+#endif
         return true;
+    }
 
     unref_current_image(p);
 
@@ -3889,6 +4542,7 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
         pass_record(p, &perf);
 
         if (ok) {
+            p->osd_pts = mpi->pts;
             struct ra_tex **tex = p->hwdec_mapper->tex;
             for (int n = 0; n < p->plane_count; n++) {
                 vimg->planes[n] = (struct texplane){
@@ -3919,6 +4573,48 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
             timer_pool_stop(p->upload_timer);
             goto error;
         }
+        plane->ext_tex = NULL;
+#if HAVE_TIZEN_ESPLUS
+        struct dr_buffer *zc = gl_find_dr_buffer(p, mpi->planes[n]);
+        // Otherwise it is copied from there like from any memory.
+        if (zc && zc->tbm) {
+            static int traced;
+            if (traced < 6) {
+                traced++;
+                fprintf(stderr, "tbm-dr: upload plane %d off %d stride %d\n", n,
+                        (int)(mpi->planes[n] - zc->tbm->data), mpi->stride[n]);
+            }
+            if (zc->flushed_id != id) {
+                // Switched off in between: a mark may be from an earlier picture.
+                bool ahead = atomic_exchange(&zc->tbm->handed_over, false);
+                if (!ahead && !tbm_dr_flush(zc->tbm, p->log)) {
+                    timer_pool_stop(p->upload_timer);
+                    goto error;
+                }
+                zc->flushed_id = id;
+            }
+            struct ra_tex *tex = NULL;
+            if (tbm_dr_texture(zc->tbm, p->ra, p->log))
+                tex = tbm_dr_plane(zc->tbm, p->ra, n, plane->w, plane->h);
+            if (!tex) {
+                timer_pool_stop(p->upload_timer);
+                goto error;
+            }
+            // Referenced from here until the GPU has drawn the last frame
+            // that read it (fence in gl_video_render_frame).
+            zc_mark_used(p, mpi);
+            plane->ext_tex = tex;
+            plane->flipped = false;
+            plane->lin_off = mpi->planes[n] - zc->tbm->data;
+            plane->lin_stride = mpi->stride[n];
+            plane->lin_row = zc->tbm->row_texels;
+            if (!p->using_dr_path) {
+                p->using_dr_path = true;
+                MP_INFO(p, "tbm zero-copy: pictures read straight from the decoder\n");
+            }
+            continue;
+        }
+#endif
 
         struct ra_tex_upload_params params = {
             .tex = plane->tex,
@@ -3935,6 +4631,8 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
         }
 
         struct dr_buffer *mapped = gl_find_dr_buffer(p, mpi->planes[n]);
+        if (mapped && !mapped->buf)
+            mapped = NULL;
         if (mapped) {
             params.buf = mapped->buf;
             params.buf_offset = (uintptr_t)params.src -
@@ -4102,6 +4800,8 @@ static void check_gl_features(struct gl_video *p)
         p->dumb_mode = true;
         // Most things don't work, so whitelist all options that still work.
         p->opts = (struct gl_video_opts){
+            .shader_cache = p->opts.shader_cache,
+            .shader_cache_dir = p->opts.shader_cache_dir,
             .scaler = {
                 [SCALER_SCALE] = {
                     {SCALER_BILINEAR, .params = {NAN, NAN}, .functions = scale_filters},
@@ -4252,6 +4952,7 @@ void gl_video_uninit(struct gl_video *p)
 
 void gl_video_reset(struct gl_video *p)
 {
+    p->prepared = 0;
     gl_video_reset_surfaces(p);
 }
 
@@ -4310,6 +5011,9 @@ void gl_video_set_osd_source(struct gl_video *p, struct osd_state *osd)
 struct gl_video *gl_video_init(struct ra *ra, struct mp_log *log,
                                struct mpv_global *g)
 {
+#if HAVE_TIZEN_ESPLUS
+    atomic_store(&esplus_drawn, false);
+#endif
     struct gl_video *p = talloc_ptrtype(NULL, p);
     *p = (struct gl_video) {
         .ra = ra,
@@ -4480,9 +5184,14 @@ static void gl_video_dr_free_buffer(void *opaque, uint8_t *data)
 
     for (int n = 0; n < p->num_dr_buffers; n++) {
         struct dr_buffer *buffer = &p->dr_buffers[n];
-        if (buffer->buf->data == data) {
+        if (dr_data(buffer) == data) {
             mp_assert(!buffer->mpi); // can't be freed while it has a ref
-            ra_buf_free(p->ra, &buffer->buf);
+#if HAVE_TIZEN_ESPLUS
+            if (buffer->tbm)
+                tbm_dr_free(buffer->tbm, p->ra);
+#endif
+            if (buffer->buf)
+                ra_buf_free(p->ra, &buffer->buf);
             MP_TARRAY_REMOVE_AT(p->dr_buffers, p->num_dr_buffers, n);
             return;
         }
@@ -4491,9 +5200,123 @@ static void gl_video_dr_free_buffer(void *opaque, uint8_t *data)
     MP_ASSERT_UNREACHABLE();
 }
 
+#if HAVE_TIZEN_ESPLUS
+// Tizen zero-copy buffer layout for texture rows of row_bytes: each plane's
+// stride is row_bytes divided by a power of two m (1 for luma, 2 for 4:2:0
+// chroma), at least the plane's row and a multiple of align, and each plane
+// starts on a texture row. copy_image() then finds a sample's texel with
+// shifts and masks (see lin16_aligned). Plane sizes as in mp_image_layout().
+// Returns the texture rows used, or -1 if row_bytes does not work.
+static int zc_layout(int imgfmt, int w, int h, int align, int row_bytes,
+                     int stride[MP_MAX_PLANES], int offset[MP_MAX_PLANES])
+{
+    struct mp_imgfmt_desc desc = mp_imgfmt_get_desc(imgfmt);
+    if (row_bytes <= 0 || row_bytes % align || desc.num_planes < 1)
+        return -1;
+    w = MP_ALIGN_UP(w, desc.align_x);
+    h = MP_ALIGN_UP(h, desc.align_y);
+    int64_t rows = 0;
+    for (int n = 0; n < MP_MAX_PLANES; n++) {
+        stride[n] = 0;
+        offset[n] = -1;
+        if (n >= desc.num_planes)
+            continue;
+        int alloc_w = mp_chroma_div_up(w, desc.xs[n]);
+        int alloc_h = MP_ALIGN_UP(h, 32) >> desc.ys[n];
+        int line = (alloc_w * desc.bpp[n] + 7) / 8;
+        int s = row_bytes, m = 1;
+        while (s % 2 == 0 && s / 2 >= line && (s / 2) % align == 0) {
+            s /= 2;
+            m *= 2;
+        }
+        if (s < line)
+            return -1;
+        if (rows * row_bytes > INT_MAX)
+            return -1;
+        stride[n] = s;
+        offset[n] = rows * row_bytes;
+        rows += (alloc_h + m - 1) / m;
+    }
+    return rows * row_bytes > INT_MAX ? -1 : rows;
+}
+
+// Texture row size for zc_layout(): the widest plane row, chroma counted at
+// luma width, so that 4:2:0 chroma rows fit two to a texture row.
+static int zc_row_bytes(int imgfmt, int w, int h, int align)
+{
+    struct mp_imgfmt_desc desc = mp_imgfmt_get_desc(imgfmt);
+    w = MP_ALIGN_UP(w, desc.align_x);
+    int row = 0;
+    for (int n = 0; n < desc.num_planes; n++) {
+        int line = (mp_chroma_div_up(w, desc.xs[n]) * desc.bpp[n] + 7) / 8;
+        int64_t r = (int64_t)MP_ALIGN_NPOT(line, align) << desc.xs[n];
+        if (r > INT_MAX / 2)
+            return -1;
+        row = MPMAX(row, (int)r);
+    }
+    return row;
+}
+#endif
+
 struct mp_image *gl_video_get_image(struct gl_video *p, int imgfmt, int w, int h,
                                     int stride_align, int flags)
 {
+#if HAVE_TIZEN_ESPLUS
+    // Tizen zero-copy for 16 bit planar video uploaded as byte pairs (Hi10P):
+    // CPU-cached Tizen buffers, so the slow-DR check below does not apply.
+    struct ra_imgfmt_desc zdesc;
+    if (HAVE_TIZEN_ESPLUS && gl_video_check_format(p, imgfmt) &&
+        ra_get_imgfmt_desc(p->ra, imgfmt, &zdesc) && zdesc.bytes16)
+    {
+        // The decoder needs a buffer: let go of those the GPU is done with,
+        // so the pool reuses them instead of growing (also while paused).
+        gc_pending_dr_fences(p, false);
+        int zsize = mp_image_get_alloc_size(imgfmt, w, h, stride_align);
+        int zalign = mp_lcm(stride_align, 4);
+        int zstride[MP_MAX_PLANES], zoff[MP_MAX_PLANES];
+        int zrow = zc_row_bytes(imgfmt, w, h, zalign);
+        int zrows = zrow > 0 ? zc_layout(imgfmt, w, h, zalign, zrow, zstride, zoff) : -1;
+        // Unaligned fallback: the old 1024 texel rows, planes packed.
+        if (zrows < 0) {
+            zrow = 4096;
+            zrows = zsize > 0 ? (zsize + stride_align + zrow - 1) / zrow : -1;
+        }
+        fprintf(stderr, "tbm-dr: get_image %dx%d align %d size %d, rows of %d bytes\n",
+                w, h, stride_align, zsize, zrow);
+        // One spare row, as before (room to align the start).
+        struct tbm_dr *zc = zsize > 0 && zrows > 0 ?
+            tbm_dr_alloc(p, p->log, zrow / 4, zrows + 1) : NULL;
+        if (zc) {
+            // The surface's own stride sets the real row size: lay the
+            // planes out for it, or pack them as before (the shader handles
+            // both, see lin16_aligned).
+            int used = zc_layout(imgfmt, w, h, zalign, zc->row_texels * 4,
+                                 zstride, zoff);
+            bool aligned = (uintptr_t)zc->data % zalign == 0 && used >= 0 &&
+                           used < zc->rows;
+            size_t bsize = aligned ? zc->size : (size_t)zsize + stride_align;
+            // Import it now (this is the GL thread), not when first shown.
+            tbm_dr_texture(zc, p->ra, p->log);
+            MP_TARRAY_GROW(p, p->dr_buffers, p->num_dr_buffers);
+            p->dr_buffers[p->num_dr_buffers++] = (struct dr_buffer){ .tbm = zc };
+            struct mp_image *res = bsize <= zc->size && bsize <= INT_MAX ?
+                mp_image_from_buffer(imgfmt, w, h, stride_align, zc->data, bsize,
+                                     p, gl_video_dr_free_buffer) : NULL;
+            if (res && aligned) {
+                for (int n = 0; n < MP_MAX_PLANES; n++) {
+                    res->planes[n] = zoff[n] >= 0 ? zc->data + zoff[n] : NULL;
+                    res->stride[n] = zstride[n];
+                }
+            }
+            fprintf(stderr, "tbm-dr: image %p, %s layout, strides %d %d\n",
+                    (void *)res, aligned ? "row aligned" : "packed",
+                    res ? res->stride[0] : 0, res ? res->stride[1] : 0);
+            if (!res)
+                gl_video_dr_free_buffer(p, zc->data);
+            return res;
+        }
+    }
+#endif
     if (flags & VO_DR_FLAG_HOST_CACHED) {
         if (p->ra->caps & RA_CAP_SLOW_DR) {
             MP_VERBOSE(p, "DR path suspected slow/uncached, disabling.\n");

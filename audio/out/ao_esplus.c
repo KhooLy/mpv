@@ -1,9 +1,12 @@
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "audio/aframe.h"
 #include "audio/format.h"
 #include "common/common.h"
 #include "common/msg.h"
+#include "osdep/timer.h"
 #include "video/out/tizen_esplus.h"
 #include "ao.h"
 #include "internal.h"
@@ -19,9 +22,14 @@ struct priv {
     int num_queued;
     double start_pts;
     double end_pts;
+    double media_end;   // where the last packet ended in the file
+    bool own_time;      // time stamps count the sound, not the file
     bool playing;
     enum esplus_audio_codec codec;
     uint8_t *bitstream;
+    // Since when the clock has stood at still_at, with the same sound sent.
+    double still_at, still_end;
+    int64_t still_since;
 };
 
 static int unwrap_burst(struct ao *ao, const uint16_t *burst, int bytes)
@@ -52,13 +60,29 @@ static double frame_secs(struct ao *ao, struct mp_aframe *f)
     return mp_aframe_get_size(f) / (double)ao->samplerate;
 }
 
+// The TV plays sound by its time stamps. With another speed the file's stamps are
+// further apart than the sound is long, and the TV just played it at normal
+// speed. Without a TV video to match, count the sound itself instead.
+static double stamp(struct ao *ao, struct mp_aframe *f)
+{
+    struct priv *p = ao->priv;
+    double pts = mp_aframe_get_pts(f);
+
+    if (pts == MP_NOPTS_VALUE || p->end_pts == MP_NOPTS_VALUE ||
+        esplus_video_active(p->esplus) ||
+        (!p->own_time && mp_aframe_get_speed(f) == 1.0))
+        return pts;
+    double gap = pts - p->media_end;
+    return p->end_pts + (gap > 0.02 ? gap : 0);
+}
+
 static void drain_queue(struct ao *ao)
 {
     struct priv *p = ao->priv;
 
     while (p->num_queued) {
         struct mp_aframe *f = p->queue[0];
-        double pts = mp_aframe_get_pts(f);
+        double media = mp_aframe_get_pts(f), pts = stamp(ao, f);
         double len = frame_secs(ao, f);
         uint8_t **data = mp_aframe_get_data_ro(f);
         int bytes = mp_aframe_get_size(f) * ao->sstride;
@@ -76,6 +100,8 @@ static void drain_queue(struct ao *ao)
             if (p->start_pts == MP_NOPTS_VALUE)
                 p->start_pts = pts;
             p->end_pts = pts + len;
+            p->media_end = media + len * mp_aframe_get_speed(f);
+            p->own_time |= mp_aframe_get_speed(f) != 1.0;
         }
         talloc_free(f);
         memmove(&p->queue[0], &p->queue[1], --p->num_queued * sizeof(p->queue[0]));
@@ -94,8 +120,17 @@ static int init(struct ao *ao)
     struct priv *p = ao->priv;
     int channels = PASSTHROUGH_CHANNELS;
 
+    // mpv decodes (TrueHD and DTS-HD MA losslessly) and the TV gets up to 7.1
+    // PCM, 24-bit in 32, at the track's own rate; audio-channels narrows it.
+    int max_ch = 2, bits = 16;
+    esplus_audio_limits(&max_ch, &bits);
+    bool spdif = af_fmt_is_spdif(ao->format);
+    int rate = ao->samplerate;
+    if (rate != 44100 && rate != 48000 && rate != 96000)
+        rate = 48000;
+
     struct mp_chmap_sel sel = {0};
-    if (af_fmt_is_spdif(ao->format)) {
+    if (spdif) {
         if (ao->format == AF_FORMAT_S_AC3) {
             p->codec = ESPLUS_AC3;
         } else if (ao->format == AF_FORMAT_S_EAC3) {
@@ -105,25 +140,43 @@ static int init(struct ao *ao)
         }
         mp_chmap_sel_add_map(&sel, &(struct mp_chmap)MP_CHMAP_INIT_STEREO);
     } else {
-        bool wide = af_fmt_to_bytes(ao->format) > 2;
-        p->codec = wide ? ESPLUS_PCM_S32 : ESPLUS_PCM_S16;
-        ao->format = wide ? AF_FORMAT_S32 : AF_FORMAT_S16;
-        ao->samplerate = MPCLAMP(ao->samplerate, 44100, 48000);
-        mp_chmap_sel_add_waveext(&sel);
+        static const char *const maps[] = {"7.1", "5.1(side)", "5.1"};
+        for (int n = 0; n < MP_ARRAY_SIZE(maps); n++) {
+            struct mp_chmap m;
+            if (mp_chmap_from_str(&m, bstr0(maps[n])) && m.num <= max_ch)
+                mp_chmap_sel_add_map(&sel, &m);
+        }
+        mp_chmap_sel_add_map(&sel, &(struct mp_chmap)MP_CHMAP_INIT_STEREO);
     }
     if (!ao_chmap_sel_adjust2(ao, &sel, &ao->channels, false))
         return -1;
-    if (!af_fmt_is_spdif(ao->format))
+    if (!spdif) {
+        ao->format = bits == 32 ? AF_FORMAT_S32 : AF_FORMAT_S16;
+        ao->samplerate = rate;
+        p->codec = bits == 32 ? ESPLUS_PCM_S32 : ESPLUS_PCM_S16;
         channels = ao->channels.num;
+    }
     ao->device_buffer = BUFFER_SECS * ao->samplerate;
     p->start_pts = p->end_pts = MP_NOPTS_VALUE;
 
+    esplus_own(ao->global);
     p->esplus = esplus_get(ao->log);
     if (!p->esplus)
         return -1;
     esplus_set_wakeup(p->esplus, ESPLUS_AUDIO, wakeup, ao);
-    int rate = af_fmt_is_spdif(ao->format) ? 48000 : ao->samplerate;
-    if (!esplus_audio_open(p->esplus, p->codec, rate, channels)) {
+    bool ok = esplus_audio_open(p->esplus, p->codec, spdif ? 48000 : ao->samplerate, channels);
+    if (!ok && !spdif && (channels > 2 || bits != 16 || rate != 48000)) {
+        // Refused at once (not at prepare): plain stereo as before.
+        MP_WARN(ao, "the TV refused %d channels %d-bit %d Hz: stereo 16-bit 48 kHz\n",
+                channels, bits, rate);
+        ao->channels = (struct mp_chmap)MP_CHMAP_INIT_STEREO;
+        ao->format = AF_FORMAT_S16;
+        ao->samplerate = 48000;
+        ao->device_buffer = BUFFER_SECS * ao->samplerate;
+        p->codec = ESPLUS_PCM_S16;
+        ok = esplus_audio_open(p->esplus, p->codec, 48000, 2);
+    }
+    if (!ok) {
         esplus_set_wakeup(p->esplus, ESPLUS_AUDIO, NULL, NULL);
         esplus_put(p->esplus);
         p->esplus = NULL;
@@ -150,6 +203,7 @@ static void reset(struct ao *ao)
 
     clear_queue(p);
     p->start_pts = p->end_pts = MP_NOPTS_VALUE;
+    p->own_time = false;
     p->playing = false;
     esplus_flush(p->esplus, ESPLUS_AUDIO);
 }
@@ -191,16 +245,28 @@ static void get_state(struct ao *ao, struct mp_pcm_state *state)
 
     drain_queue(ao);
     esplus_poll(p->esplus);
+    ao->cap_written = esplus_video_active(p->esplus);
 
     double queued = 0;
     for (int n = 0; n < p->num_queued; n++)
         queued += frame_secs(ao, p->queue[n]);
-    bool starved = !p->num_queued && esplus_audio_starved(p->esplus);
-    if (p->end_pts != MP_NOPTS_VALUE && !starved) {
+    if (p->end_pts != MP_NOPTS_VALUE) {
         double now = esplus_time(p->esplus);
+        // The TV's word that it ran out of sound can come after the next was sent: right
+        // after a jump it did, and with nothing left to play as the answer here, the
+        // pictures were moved by the half second that was there. It holds only once the
+        // clock stands.
+        bool starved = !p->num_queued && esplus_audio_starved(p->esplus);
+        int64_t t = mp_time_ns();
+        if (!starved || now != p->still_at || p->end_pts != p->still_end) {
+            p->still_at = now;
+            p->still_end = p->end_pts;
+            p->still_since = t;
+        }
         if (now == MP_NOPTS_VALUE)
             now = p->start_pts;
-        queued += MPMAX(0, p->end_pts - now);
+        if (t - p->still_since < MP_TIME_MS_TO_NS(300))
+            queued += MPMAX(0, p->end_pts - now);
     }
 
     state->delay = queued;

@@ -146,6 +146,7 @@ struct ra_tex_params {
     bool non_normalized;    // hack for GL_TEXTURE_RECTANGLE macOS idiocy
                             // always set to false, except in macOS code
     bool external_oes;      // hack for GL_TEXTURE_EXTERNAL_OES idiocy
+    bool external_yuv;      // with external_oes: sample as Y, U, V, unconverted
     // If non-NULL, the texture will be created with these contents. Using
     // this does *not* require setting host_mutable. Otherwise, the initial
     // data is undefined.
@@ -547,6 +548,10 @@ struct ra_imgfmt_desc {
     // data must be returned in the first two components. The renderer fixes
     // this later.
     uint8_t components[4][4];
+    // 16 bit components stored in 8 bit 2-channel textures (rg8) as their low
+    // and high bytes, for GPUs without 16 bit normalized textures; shaders
+    // rebuild the value (MPV_TEX16_BYTES=1). Single-component planes only.
+    bool bytes16;
 };
 
 const char *ra_fmt_glsl_format(const struct ra_format *fmt);

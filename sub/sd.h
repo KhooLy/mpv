@@ -18,6 +18,8 @@ enum ass_style_override {
 };
 
 struct sd {
+    // The options that changed are the vertical position and nothing else.
+    bool only_moved;
     struct mpv_global *global;
     struct mp_log *log;
     struct mp_subtitle_opts *opts;

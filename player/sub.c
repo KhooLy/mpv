@@ -191,10 +191,14 @@ static struct attachment_list *get_all_attachments(struct MPContext *mpctx)
         prev_demuxer = t->demuxer;
         for (int i = 0; i < t->demuxer->num_attachments; i++) {
             struct demux_attachment *att = &t->demuxer->attachments[i];
+            // The file's own demuxer outlives its subtitles, so its fonts (tens of MB in
+            // some releases) are used in place. Copying them on each track change held the
+            // picture for up to 0.4 s on a TV. An external file can go while others play.
+            bool stays = t->demuxer == mpctx->demuxer;
             struct demux_attachment copy = {
                 .name = talloc_strdup(list, att->name),
                 .type = talloc_strdup(list, att->type),
-                .data = talloc_memdup(list, att->data, att->data_size),
+                .data = stays ? att->data : talloc_memdup(list, att->data, att->data_size),
                 .data_size = att->data_size,
             };
             MP_TARRAY_APPEND(list, list->entries, list->num_entries, copy);
@@ -243,6 +247,9 @@ void reinit_sub(struct MPContext *mpctx, struct track *track)
     sub_select(track->d_sub, true);
     int order = get_order(mpctx, track);
     osd_set_sub(mpctx->osd, order, track->d_sub);
+
+    if (mpctx->playback_initialized && mpctx->restart_complete && !mpctx->paused)
+        sub_set_late_ok(track->d_sub);
 
     // When paused we have to wait for packets to be available.
     // Retry on a timeout until we get a packet. If still not successful,

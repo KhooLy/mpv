@@ -61,7 +61,6 @@ static int init(struct ra_hwdec *hw)
     p->sink.session = esplus_get(hw->log);
     if (!p->sink.session)
         return -1;
-
     void *window = (void *)(intptr_t)wid;
     int w, h;
     window_size(window, &w, &h);

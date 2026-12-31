@@ -576,6 +576,56 @@ void osd_rescale_bitmaps(struct sub_bitmaps *imgs, int frame_w, int frame_h,
     }
 }
 
+// The lists of a frame's bitmaps. A heavy scene has 2000 and more of them, 140 kB, twice for
+// each frame, made by one thread and freed by another: malloc() gave its heaps back to the
+// system and took new ones all the time. Each time holds up whoever needs the process's
+// memory map, such as the GPU's driver. So the large ones are used again.
+#define LIST_STEP ((size_t)64 << 10)
+#define LIST_SIZES 16
+#define LIST_SPARES 12
+struct list_block {
+    void *mem;
+    int steps;
+};
+
+static struct {
+    mp_static_mutex lock;
+    void *spare[LIST_SIZES + 1][LIST_SPARES];
+    int num[LIST_SIZES + 1];
+} lists = {.lock = MP_STATIC_MUTEX_INITIALIZER};
+
+static void free_list_block(void *p)
+{
+    struct list_block *b = p;
+    mp_mutex_lock(&lists.lock);
+    if (lists.num[b->steps] < LIST_SPARES) {
+        lists.spare[b->steps][lists.num[b->steps]++] = b->mem;
+        b->mem = NULL;
+    }
+    mp_mutex_unlock(&lists.lock);
+    free(b->mem);
+}
+
+// The memory belongs to `parent`. NULL: not a size for this.
+static void *get_list_block(void *parent, size_t size)
+{
+    int steps = (size + LIST_STEP - 1) / LIST_STEP;
+    if (size < LIST_STEP / 2 || steps > LIST_SIZES)
+        return NULL;
+    void *mem = NULL;
+    mp_mutex_lock(&lists.lock);
+    if (lists.num[steps])
+        mem = lists.spare[steps][--lists.num[steps]];
+    mp_mutex_unlock(&lists.lock);
+    if (!mem)
+        mem = malloc(steps * LIST_STEP);
+    if (!mem)
+        return NULL;
+    struct list_block *b = talloc_zero(parent, struct list_block);
+    *b = (struct list_block){mem, steps};
+    talloc_set_destructor(b, free_list_block);
+    return mem;
+}
 #if HAVE_ASS_GPU
 static void unref_scene(void *ref)
 {
@@ -622,8 +672,9 @@ struct sub_bitmaps *sub_bitmaps_copy(struct sub_bitmap_copy_cache **p_cache,
     res->packed = mp_image_new_ref(res->packed);
     talloc_steal(res, res->packed);
 
-    res->parts = NULL;
-    MP_RESIZE_ARRAY(res, res->parts, res->num_parts);
+    res->parts = get_list_block(res, sizeof(res->parts[0]) * res->num_parts);
+    if (!res->parts)
+        MP_RESIZE_ARRAY(res, res->parts, res->num_parts);
     memcpy(res->parts, in->parts, sizeof(res->parts[0]) * res->num_parts);
 
     return res;

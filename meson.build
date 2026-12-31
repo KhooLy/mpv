@@ -1503,6 +1503,8 @@ if features['tizen-esplus']
                      'video/out/hwdec/hwdec_esplus.c',
                      'video/out/tizen_esplus.c',
                      'video/out/tizen_memory.c',
+                     'video/out/tizen_hdr10plus.c',
+                     'video/out/opengl/tbm_dr.c',
                      'video/out/tizen_dlog_tap.c')
 endif
 

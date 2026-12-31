@@ -376,7 +376,9 @@ static struct mp_filter *af_lavcac3enc_create(struct mp_filter *parent,
         goto error;
     }
 
-    if (s->opts->bit_rate) {
+    if (s->opts->bit_rate && s->eac3) {
+        s->bit_rate = s->opts->bit_rate * 1000; // E-AC3 has no table of rates
+    } else if (s->opts->bit_rate) {
         int i;
         for (i = 0; i < 19; i++) {
             if (ac3_bitrate_tab[i] == s->opts->bit_rate) {
@@ -440,7 +442,7 @@ const struct mp_user_filter_entry af_lavcac3enc = {
         .options = (const struct m_option[]) {
             {"tospdif", OPT_BOOL(add_iec61937_header)},
             {"bitrate", OPT_CHOICE(bit_rate,
-                {"auto", 0}, {"default", 0}), M_RANGE(32, 640)},
+                {"auto", 0}, {"default", 0}), M_RANGE(32, 1024)},
             {"minch", OPT_INT(min_channel_num), M_RANGE(2, 6)},
             {"encoder", OPT_STRING(encoder)},
             {"o", OPT_KEYVALUELIST(avopts)},

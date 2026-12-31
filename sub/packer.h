@@ -34,6 +34,18 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
                             int num_image_lists, bool changed, bool video_color_space,
                             int preferred_osd_format, struct sub_bitmaps *out);
 
+// Leave the empty blocks of the images out of the packed picture and draw their
+// opaque insides as stretched parts (dw, dh > w, h). When the parts are
+// enlarged later, their edges have to be rounded so that neighbours still meet.
+void mp_sub_packer_set_sparse(struct mp_sub_packer *p, bool sparse);
+// For a thread that only gets what is left of the processor: the memory of its
+// pictures is made by another one (see `store` in packer.c).
+void mp_sub_packer_set_store(struct mp_sub_packer *p, bool on);
+// Frames since the last call that got no subtitles because packing failed.
+bool mp_sub_packer_uses_map(struct mp_sub_packer *p, int format);
+int mp_sub_packer_take_lost(struct mp_sub_packer *p);
+
+
 #if HAVE_ASS_PICTURES
 void mp_sub_packer_pack_pictures(struct mp_sub_packer *p, ASS_Picture *pictures,
                                  ASS_Image *images, bool changed, bool video_color_space,

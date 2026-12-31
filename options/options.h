@@ -83,6 +83,7 @@ typedef struct mp_vo_opts {
 
     double display_fps_override;
     double timing_offset;
+    double queue_offset;
     int video_sync;
 
     struct m_geometry android_surface_size;
@@ -294,6 +295,7 @@ typedef struct MPOpts {
     double sync_max_audio_change;
     int sync_max_factor;
     int hr_seek;
+    bool seek_keyframes;
     float hr_seek_demuxer_offset;
     bool hr_seek_framedrop;
     double audio_delay;

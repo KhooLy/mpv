@@ -30,6 +30,7 @@
 #if HAVE_TIZEN_ESPLUS
 #include "video/out/tizen_esplus.h"
 #endif
+#include "video/out/tizen_memory.h"
 #include "core.h"
 #include "mpv_talloc.h"
 #include "screenshot.h"
@@ -293,6 +294,8 @@ void reset_playback_state(struct MPContext *mpctx)
     mpctx->ab_loop_clip = true;
     mpctx->restart_complete = false;
     end_rebuffer(mpctx);
+    mpctx->restart_lead_since = -1;
+    mpctx->drawn_since = -1;
     mpctx->paused_for_cache = false;
     mpctx->cache_buffer = 100;
     mpctx->cache_update_pts = MP_NOPTS_VALUE;
@@ -311,6 +314,36 @@ static double calculate_framestep_pts(MPContext *mpctx, double current_time,
     int offset = step_frames == -1 ? 0 : step_frames;
     double pts = mpctx->past_frames[previous_frame].approx_duration * offset;
     return current_time + pts;
+}
+
+static bool is_loaded(struct demux_reader_state *s, double pts)
+{
+    for (int n = 0; n < s->num_seek_ranges; n++) {
+        if (pts >= s->seek_ranges[n].start && pts < s->seek_ranges[n].end - 0.5)
+            return true;
+    }
+    return false;
+}
+
+// A small step whose keyframe would have to be fetched again (1 to 2 s) lands on one
+// that is loaded and closer, as long as that is still a step of at least 3 s.
+static double loaded_keyframe(struct MPContext *mpctx, double from, double target,
+                              double keyframe)
+{
+    if (fabs(target - from) > 15)
+        return keyframe;
+    struct demux_reader_state s;
+    demux_get_reader_state(mpctx->demuxer, &s);
+    double pts = keyframe, before, after;
+    while (!is_loaded(&s, pts)) {
+        if (!demux_mkv_keyframes(mpctx->demuxer->filename,
+                                 target < from ? pts : pts - 0.001, &before, &after))
+            return keyframe;
+        pts = target < from ? after : before;
+        if (pts == MP_NOPTS_VALUE || (target < from ? pts > from - 3 : pts < from + 3))
+            return keyframe;
+    }
+    return pts;
 }
 
 static void mp_seek(MPContext *mpctx, struct seek_params seek)
@@ -355,12 +388,45 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
     default: MP_ASSERT_UNREACHABLE();
     }
 
+    // The TV's decoder needs up to 4 s from the keyframe to a target between two of them.
+    // So the nearest keyframe it is, but never one that does not get us anywhere.
+    double before, after;
+    if (opts->seek_keyframes && seek_pts != MP_NOPTS_VALUE && opts->play_dir > 0 &&
+        (seek.type == MPSEEK_ABSOLUTE || seek.type == MPSEEK_RELATIVE) &&
+        seek.exact <= MPSEEK_EXACT && !(seek.flags & MPSEEK_FLAG_ESPLUS_RETRY) &&
+        fabs(seek_pts - current_time) > 1 &&
+        demux_mkv_keyframes(mpctx->demuxer->filename, seek_pts, &before, &after))
+    {
+        double to = before;
+        if (after != MP_NOPTS_VALUE && (after - seek_pts < seek_pts - before ||
+            (seek_pts > current_time && before < current_time + 1)))
+            to = after;
+        if (seek_pts < current_time && to > current_time - 1)
+            to = before;
+        double loaded = loaded_keyframe(mpctx, current_time, seek_pts, to);
+        MP_MSG(mpctx, MSGL_TV, "jump from %.3f to %.3f: lands on the keyframe at %.3f%s\n",
+                current_time, seek_pts, loaded,
+                loaded != to ? ", the nearest one is not loaded" : "");
+        to = loaded;
+        seek_pts = to + 0.001;
+    }
+
     double demux_pts = seek_pts;
 
     bool hr_seek = seek.exact != MPSEEK_KEYFRAME && seek_pts != MP_NOPTS_VALUE &&
         (seek.exact >= MPSEEK_EXACT || opts->hr_seek == 1 ||
          (opts->hr_seek >= 0 && seek.type == MPSEEK_ABSOLUTE) ||
          (opts->hr_seek == 2 && (!mpctx->vo_chain || mpctx->vo_chain->is_sparse)));
+
+#if HAVE_TIZEN_ESPLUS
+    // The host leaves exact jumps to the TV (hr-seek=no). When mpv decodes the video
+    // it does the exact part itself: the TV's clock started at the target while mpv
+    // was still seconds before it, and all of those pictures came too late.
+    if (seek.exact != MPSEEK_KEYFRAME && seek_pts != MP_NOPTS_VALUE &&
+        seek.type != MPSEEK_FACTOR && esplus_owned_by(mpctx->global) &&
+        esplus_sound_only())
+        hr_seek = true;
+#endif
 
     // Under certain circumstances, prefer SEEK_FACTOR.
     if (seek.type == MPSEEK_FACTOR && !hr_seek &&
@@ -435,8 +501,9 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
     reset_playback_state(mpctx);
 
 #if HAVE_TIZEN_ESPLUS
-    esplus_seek(demux_flags & SEEK_FACTOR ? MP_NOPTS_VALUE : seek_pts,
-                seek.flags & MPSEEK_FLAG_ESPLUS_RETRY);
+    if (esplus_owned_by(mpctx->global))
+        esplus_seek(demux_flags & SEEK_FACTOR ? MP_NOPTS_VALUE : seek_pts,
+                    seek.flags & MPSEEK_FLAG_ESPLUS_RETRY);
 #endif
 
     demux_block_reading(mpctx->demuxer, false);
@@ -1377,6 +1444,63 @@ static void handle_playback_restart(struct MPContext *mpctx)
         mpctx->video_status < STATUS_READY)
         return;
 
+#if HAVE_TIZEN_ESPLUS
+    // The app opens the TV's video path at the first picture, which takes 0.3 to 0.5 s.
+    // With the sound running by then, the first ten pictures were over before one could be
+    // shown, and the next ones came in a rush. Not for videos the TV shows itself.
+    if (mpctx->video_status == STATUS_READY &&
+        !atomic_load(&esplus_drawn) && mpctx->video_out && mpctx->video_out->params &&
+        mpctx->video_out->params->imgfmt != IMGFMT_ESPLUS)
+    {
+        double now = mp_time_sec();
+        if (mpctx->drawn_since < 0)
+            mpctx->drawn_since = now;
+        if (now - mpctx->drawn_since < 1.2) {
+            mp_set_timeout(mpctx, 0.005);
+            return;
+        }
+        MP_WARN(mpctx, "the first picture was not drawn in 1.2 s, starting without it\n");
+        atomic_store(&esplus_drawn, true);
+    }
+    if (mpctx->drawn_since >= 0) {
+        MP_INFO(mpctx, "the start waited %.0f ms for the first picture\n",
+                (mp_time_sec() - mpctx->drawn_since) * 1e3);
+        mpctx->drawn_since = -1;
+    }
+#endif
+
+    // Fluxa (Tizen): before playback starts after a seek or at the start,
+    // let the decoder queue some decoded frames (waiting 1 s at
+    // most), so a busy stretch decoded on the CPU does not drop the first
+    // second while the decoder has no lead.
+    if (mpctx->video_status == STATUS_READY && mpctx->vo_chain &&
+        mpctx->vo_chain->track && mpctx->vo_chain->track->dec)
+    {
+        int lead = 0;
+#if HAVE_TIZEN_ESPLUS
+        if (esplus_owned_by(mpctx->global) && esplus_sound_only())
+            lead = ESPLUS_JUMP_LEAD;
+#endif
+        struct mp_decoder_wrapper *dec = mpctx->vo_chain->track->dec;
+        int queued = lead > 0 ? mp_decoder_wrapper_get_queued_frames(dec) : -1;
+        if (queued >= 0) {
+            double now = mp_time_sec();
+            if (mpctx->restart_lead_since < 0)
+                mpctx->restart_lead_since = now;
+            double waited = now - mpctx->restart_lead_since;
+            if (queued < lead && waited < 1.0 &&
+                !mp_decoder_wrapper_queue_full(dec))
+            {
+                mp_set_timeout(mpctx, 0.005);
+                return;
+            }
+            MP_MSG(mpctx, MSGL_TV, "restart lead: %d decoded frames after %.0f ms\n",
+                    queued, waited * 1000);
+            mpctx->restart_lead_check = 3;
+            mpctx->restart_lead_since = -1;
+        }
+    }
+
     handle_update_cache(mpctx);
 
     if (mpctx->video_status == STATUS_READY) {
@@ -1696,48 +1820,31 @@ void run_playloop(struct MPContext *mpctx)
     if (mpctx->lavfi && mp_filter_has_failed(mpctx->lavfi))
         mpctx->stop_play = AT_END_OF_FILE;
 
-#if HAVE_TIZEN_ESPLUS
-    if (!mpctx->stop_play) {
-        double timeout = INFINITY;
-        double retry_target = MP_NOPTS_VALUE;
-        bool started_video = false;
-        if (!esplus_check_playback(&timeout, &retry_target, &started_video)) {
-            if (!recover_esplus_video(mpctx, started_video))
-                mpctx->stop_play = PT_ERROR;
-        } else if (!mpctx->seek.type && retry_target != MP_NOPTS_VALUE) {
-            mp_seek(mpctx, (struct seek_params){
-                .type = MPSEEK_ABSOLUTE,
-                .amount = retry_target,
-                .exact = MPSEEK_EXACT,
-                .flags = MPSEEK_FLAG_ESPLUS_RETRY,
-            });
-            mp_set_timeout(mpctx, 0);
-        } else if (!mpctx->seek.type) {
-            mp_set_timeout(mpctx, timeout);
-        }
-    }
-    if (mpctx->stop_play)
-        return;
-#endif
+#define TRACED(name, call) do {                     \
+        int64_t start_ = mp_time_ns();              \
+        call;                                       \
+        trace_core_step(mpctx, name, start_);       \
+    } while (0)
 
-    fill_audio_out_buffers(mpctx);
-    write_video(mpctx);
+    TRACED("sound", fill_audio_out_buffers(mpctx));
+    if (update_film_rate(mpctx))
+        TRACED("video", write_video(mpctx));
 
     handle_lazy_streams(mpctx);
 
     handle_playback_restart(mpctx);
 
-    handle_playback_time(mpctx);
+    TRACED("position", handle_playback_time(mpctx));
 
     handle_dummy_ticks(mpctx);
 
     handle_clipboard_updates(mpctx);
 
-    mp_thumbnails_update(mpctx);
+    TRACED("thumbnails", mp_thumbnails_update(mpctx));
 
-    update_osd_msg(mpctx);
+    TRACED("osd text", update_osd_msg(mpctx));
 
-    handle_update_subtitles(mpctx);
+    TRACED("subtitles", handle_update_subtitles(mpctx));
 
     disc_nav_update(mpctx);
 
@@ -1762,19 +1869,50 @@ void run_playloop(struct MPContext *mpctx)
 
     execute_queued_seek(mpctx);
 
+#if HAVE_TIZEN_ESPLUS
+    int64_t esplus_start = mp_time_ns();
+    if (!mpctx->stop_play && !mpctx->seek.type && esplus_owned_by(mpctx->global)) {
+        double timeout = INFINITY;
+        double retry_target = MP_NOPTS_VALUE;
+        bool started_video = false;
+        if (!esplus_check_playback(&timeout, &retry_target, &started_video)) {
+            // Refused sound: the app opens the file again with less. The video is fine.
+            if (esplus_audio_refused() || !recover_esplus_video(mpctx, started_video))
+                mpctx->stop_play = PT_ERROR;
+        } else if (retry_target != MP_NOPTS_VALUE) {
+            mp_seek(mpctx, (struct seek_params){
+                .type = MPSEEK_ABSOLUTE,
+                .amount = retry_target,
+                .exact = MPSEEK_EXACT,
+                .flags = MPSEEK_FLAG_ESPLUS_RETRY,
+            });
+            mp_set_timeout(mpctx, 0);
+        } else {
+            mp_set_timeout(mpctx, timeout);
+        }
+    }
+    trace_core_step(mpctx, "TV player check", esplus_start);
+#endif
+
     if (mpctx->stop_play)
         return;
 
-    handle_osd_redraw(mpctx);
+    TRACED("osd redraw", handle_osd_redraw(mpctx));
 
+    int64_t filter_start = mp_time_ns();
     if (mp_filter_graph_run(mpctx->filter_root))
         mp_wakeup_core(mpctx);
+    trace_core_step(mpctx, "filters", filter_start);
 
+    double planned = mpctx->sleeptime;
+    int64_t sleep_start = mp_time_ns();
     mp_wait_events(mpctx);
+    trace_core_sleep(mpctx, planned, sleep_start);
 
-    handle_update_cache(mpctx);
+    TRACED("cache", handle_update_cache(mpctx));
 
-    mp_process_input(mpctx);
+    TRACED("input", mp_process_input(mpctx));
+#undef TRACED
 
     handle_option_callbacks(mpctx);
 

@@ -46,6 +46,9 @@ struct ao {
     struct mp_log *log; // Using e.g. "[ao/coreaudio]" as prefix
     int init_flags; // AO_INIT_* flags
     bool stream_silence;        // if audio inactive, just play silence
+    bool cap_written;           // write_frames drivers: count the frame already
+                                // written as at most an AAC packet (set in
+                                // get_state; see ao_get_delay())
 
     // The device as selected by the user, usually using ao_device_desc.name
     // from an entry from the list returned by driver->list_devices. If the

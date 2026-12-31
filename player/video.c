@@ -30,12 +30,14 @@
 #include "common/common.h"
 #include "common/encode.h"
 #include "options/m_property.h"
+#include "osdep/threads.h"
 #include "osdep/timer.h"
 
 #include "audio/out/ao.h"
 #include "audio/format.h"
 #include "demux/demux.h"
 #include "stream/stream.h"
+#include "sub/dec_sub.h"
 #include "sub/osd.h"
 #include "common/global.h"
 #include "video/dovi_stats.h"
@@ -43,6 +45,10 @@
 #include "filters/f_decoder_wrapper.h"
 #include "filters/f_enhancement_pair.h"
 #include "video/out/vo.h"
+#if HAVE_TIZEN_ESPLUS
+#include "video/out/tizen_esplus.h"
+#endif
+#include "video/out/tizen_memory.h"
 
 #include "core.h"
 #include "command.h"
@@ -316,8 +322,15 @@ void reinit_video_chain_src(struct MPContext *mpctx, struct track *track)
         track->vo_c = vo_c;
         vo_c->is_coverart = !!track->attached_picture;
         vo_c->is_sparse = track->stream->still_image || vo_c->is_coverart;
-        if (!vo_chain_init_decoder(mpctx, vo_c))
+        if (!vo_chain_init_decoder(mpctx, vo_c)) {
+#if HAVE_TIZEN_ESPLUS
+            if (esplus_refused()) { // say so, instead of sound with a black screen
+                mpctx->error_playing = MPV_ERROR_UNSUPPORTED;
+                mpctx->stop_play = PT_ERROR;
+            }
+#endif
             goto err_out;
+        }
     }
 
     update_vo_chain_el_pair(mpctx);
@@ -358,6 +371,47 @@ void mp_force_video_refresh(struct MPContext *mpctx)
     {
         issue_refresh_seek(mpctx, MPSEEK_VERY_EXACT);
     }
+}
+
+// What a file says about its picture rate can be rounded or wrong. A display that is set
+// to it then keeps a picture too long again and again, so ask the pictures' times. The
+// first ones are there before a picture is shown; a slow source is not waited for.
+// Returns whether the video output may go on. Its setup can block the player until the
+// host has drawn, and the host needs the rate before that: so it is told first.
+bool update_film_rate(struct MPContext *mpctx)
+{
+    struct vo_chain *vo_c = mpctx->vo_chain;
+    if (!vo_c || vo_c->film_rate || vo_c->is_coverart || !vo_c->track ||
+        !vo_c->track->stream || !vo_c->track->dec)
+        return true;
+
+    int num;
+    bool measured;
+    double told = vo_c->track->stream->codec->fps;
+    double rate = demux_stream_film_rate(vo_c->track->stream, &num, &measured);
+    if (!num)
+        return true;
+    double now = mp_time_sec();
+    if (!vo_c->film_rate_since)
+        vo_c->film_rate_since = now;
+    // 48 tell 23.976 from 24.
+    if (num < 48 && now - vo_c->film_rate_since < 0.15) {
+        mp_set_timeout(mpctx, 0.01);
+        return false;
+    }
+
+    vo_c->film_rate = rate > 0 ? rate : -1;
+    MP_INFO(mpctx, "Picture rate: %.3f, the file says %.3f (%s, %d pictures)\n", rate, told,
+            measured ? "measured" : "not measured", num);
+    if (rate > 0 && !mp_decoder_wrapper_is_fps_forced(vo_c->track->dec) && rate != told) {
+        mp_decoder_wrapper_set_container_fps(vo_c->track->dec, rate);
+        vo_c->filter->container_fps = rate;
+        mp_notify_property(mpctx, "container-fps");
+        mp_notify_property(mpctx, "display-mode-hint");
+    }
+    mp_notify_property(mpctx, "film-fps");
+    mp_wakeup_core(mpctx);
+    return false;
 }
 
 static void check_framedrop(struct MPContext *mpctx, struct vo_chain *vo_c)
@@ -644,6 +698,64 @@ static bool check_for_forced_eof(struct MPContext *mpctx)
     return forced_eof;
 }
 
+#if HAVE_TIZEN_ESPLUS
+// After a start or a jump the TV's sound clock stands still for a moment after the first
+// picture is out. Timed by it, the next pictures were 100 to 130 ms off, and the smoothing
+// below took that back over a second: the picture crawled and stumbled. So the second
+// picture waits until the clock runs and is timed by it alone. The same with pictures
+// from the TV's decoder: until its player had started, mpv asked for up to ten that
+// could not be there, and was behind when they came. One for each player's thread.
+static thread_local struct {
+    bool wait, snap;
+    double since, at, tv;
+    double settled; // until then a slow start of the clock is let be
+    double lean;    // how far the pictures stay ahead of the clock because of it
+} start_clock;
+
+// The clock often runs up to 28 ms slow in its first half second. Followed, it cost one
+// uneven picture; that far apart, picture and sound still seem together.
+#define SETTLING_TIME 1.5
+#define MAX_LEAN 0.035
+
+static bool sound_clock_runs(struct MPContext *mpctx)
+{
+    double now = mp_time_sec(), tv = esplus_session_time();
+    if (!start_clock.since)
+        start_clock.since = now;
+    double waited = now - start_clock.since, step = now - start_clock.at;
+    // A jump lands on a keyframe, and the sound often begins some ms after it: then it is
+    // held back for that gap. That is not "no sound": without the wait the next pictures
+    // were timed by a clock that did not run yet, and stumbled for up to a second.
+    struct ao_chain *ao_c = mpctx->ao_chain;
+    bool soon = mpctx->audio_status == STATUS_READY && ao_c &&
+                ao_c->delaying_audio_start && ao_c->delayed_start_gap < 0.15;
+    if (mpctx->paused || waited > 1.0 ||
+        (mpctx->audio_status != STATUS_PLAYING && !soon))
+    {
+        MP_INFO(mpctx, "sound clock not awaited, %.0f ms after the first picture (sound: state %d%s)\n",
+                waited * 1e3, mpctx->audio_status, mpctx->paused ? ", paused" : "");
+        start_clock.wait = false;
+        return true;
+    }
+    if (soon)
+        return false;
+    if (start_clock.at && step < 0.004)
+        return false;
+    bool runs = tv != MP_NOPTS_VALUE && fabs(tv - mpctx->video_pts) < 1.0 &&
+                start_clock.at && start_clock.tv != MP_NOPTS_VALUE &&
+                fabs(tv - start_clock.tv - step) < 0.003;
+    start_clock.at = now;
+    start_clock.tv = tv;
+    if (!runs)
+        return false;
+    start_clock.wait = false;
+    start_clock.snap = true;
+    MP_INFO(mpctx, "sound clock runs %.0f ms after the first picture\n", waited * 1e3);
+    return true;
+}
+
+#endif
+
 /* Update avsync before a new video frame is displayed. Actually, this can be
  * called arbitrarily often before the actual display.
  * This adjusts the time of the next video frame */
@@ -659,6 +771,13 @@ static void update_avsync_before_frame(struct MPContext *mpctx)
     // written past the frame's pts, so the audio sync below shows the frame
     // at its time like any later one.
     bool first_frame = mpctx->video_pts == MP_NOPTS_VALUE;
+#if HAVE_TIZEN_ESPLUS
+    if (first_frame) {
+        memset(&start_clock, 0, sizeof(start_clock));
+        start_clock.wait = esplus_owned_by(mpctx->global) &&
+                           esplus_sound_only();
+    }
+#endif
     if (first_frame && mpctx->audio_status == STATUS_PLAYING) {
         double apts = written_audio_pts(mpctx);
         double pts = mpctx->next_frames[0]->pts;
@@ -671,12 +790,48 @@ static void update_avsync_before_frame(struct MPContext *mpctx)
     } else if (mpctx->display_sync_active || vo->opts->video_sync == VS_NONE) {
         // don't touch the timing
     } else if (mpctx->audio_status == STATUS_PLAYING && !ao_untimed(mpctx->ao)) {
-        double buffered_audio = ao_get_delay(mpctx->ao);
+        double buffered_audio = 0;
+        int64_t least = INT64_MAX;
+        // Asked again if this thread was off its core meanwhile.
+        for (int n = 0; n < 5 && least > MP_TIME_MS_TO_NS(1) / 2; n++) {
+            int64_t from = mp_time_ns();
+            double delay = ao_get_delay(mpctx->ao);
+            int64_t took = mp_time_ns() - from;
+            if (took < least) {
+                least = took;
+                buffered_audio = delay;
+                mpctx->time_frame_at = from + took / 2;
+            }
+        }
+        // time_frame is true at that moment from here on.
+        mpctx->time_frame -= (mpctx->time_frame_at - mpctx->last_time) / 1e9;
+        mpctx->last_time = mpctx->time_frame_at;
+#if HAVE_TIZEN_ESPLUS
+        first_frame |= start_clock.snap;
+        if (start_clock.snap && mpctx->next_frames[0]->imgfmt != IMGFMT_ESPLUS)
+            start_clock.settled = mp_time_sec() + SETTLING_TIME;
+        buffered_audio -= start_clock.lean;
+#endif
 
         double predicted = mpctx->delay / mpctx->video_speed +
                            mpctx->time_frame;
         double difference = buffered_audio - predicted;
         MP_STATS(mpctx, "value %f audio-diff", difference);
+#if HAVE_TIZEN_ESPLUS
+        if (start_clock.settled && !first_frame) {
+            double lean = start_clock.lean + difference;
+            if (fabs(lean) <= MAX_LEAN) {
+                start_clock.lean = lean;
+                buffered_audio = predicted;
+                difference = 0;
+            }
+            if (mp_time_sec() > start_clock.settled) {
+                start_clock.settled = 0;
+                MP_INFO(mpctx, "sound clock moved %.0f ms while it started, left so\n",
+                        start_clock.lean * 1e3);
+            }
+        }
+#endif
 
         if (opts->autosync && !first_frame) {
             /* Smooth reported playback position from AO by averaging
@@ -1106,6 +1261,122 @@ static void apply_video_crop(struct MPContext *mpctx, struct vo *vo)
     }
 }
 
+// What the core did since it gave the VO the last picture. Each player has a core
+// thread of its own, and several can run at once (a trailer beside the video).
+static thread_local struct {
+    int pictures;           // since playback started or was reset
+    int64_t last;           // when the last picture was handed over
+    int no_picture, no_subs, early;
+    int64_t early_at;       // when the VO last did not want it yet, and
+    double early_ms;        // how long it still had to wait then
+    int loops;
+    struct { const char *name; int64_t ns; } longest[3];
+    int64_t asleep, overslept;
+} trace;
+
+static void trace_note(const char *name, int64_t ns)
+{
+    for (int n = 0; n < 3; n++) {
+        if (ns <= trace.longest[n].ns)
+            continue;
+        // A step seen before moves up instead of being listed twice.
+        int from = 2;
+        for (int i = n; i < 3; i++) {
+            if (trace.longest[i].name == name) {
+                from = i;
+                break;
+            }
+        }
+        for (int i = from; i > n; i--)
+            trace.longest[i] = trace.longest[i - 1];
+        trace.longest[n].name = name;
+        trace.longest[n].ns = ns;
+        return;
+    }
+}
+
+void trace_core_step(struct MPContext *mpctx, const char *name, int64_t start)
+{
+    trace_note(name, mp_time_ns() - start);
+}
+
+void trace_core_sleep(struct MPContext *mpctx, double planned, int64_t start)
+{
+    int64_t slept = mp_time_ns() - start;
+    trace.loops++;
+    trace.asleep += slept;
+    if (planned < 10) {
+        int64_t over = slept - (int64_t)(MPMAX(planned, 0) * 1e9);
+        trace.overslept = MPMAX(trace.overslept, over);
+    }
+}
+
+static void trace_picture(struct MPContext *mpctx, int64_t due)
+{
+    int64_t now = mp_time_ns();
+    double before = (due - now) / 1e6;
+    if (mpctx->video_status != STATUS_PLAYING)
+        trace.pictures = 0;
+    if (trace.pictures++ > 48 && before < 28) {
+        struct track *track = mpctx->vo_chain->track;
+        int queued = track && track->dec ?
+                     mp_decoder_wrapper_get_queued_frames(track->dec) : -1;
+        MP_MSG(mpctx, MSGL_TV, "late hand-over: %.0f ms before due, %.0f ms after the "
+                "last | no decoded picture x%d, subtitles not ready x%d, too "
+                "early x%d (last %.0f ms ago with %.0f ms to go) | %d pictures "
+                "decoded ahead | %d loops, asleep %.0f ms, overslept %.0f ms | "
+                "longest: %s %.0f, %s %.0f, %s %.0f ms\n",
+                before, (now - trace.last) / 1e6, trace.no_picture,
+                trace.no_subs, trace.early,
+                trace.early ? (now - trace.early_at) / 1e6 : 0, trace.early_ms,
+                queued, trace.loops, trace.asleep / 1e6, trace.overslept / 1e6,
+                trace.longest[0].name ? trace.longest[0].name : "-",
+                trace.longest[0].ns / 1e6,
+                trace.longest[1].name ? trace.longest[1].name : "-",
+                trace.longest[1].ns / 1e6,
+                trace.longest[2].name ? trace.longest[2].name : "-",
+                trace.longest[2].ns / 1e6);
+    }
+    int pictures = trace.pictures;
+    memset(&trace, 0, sizeof(trace));
+    trace.pictures = pictures;
+    trace.last = now;
+}
+
+#if HAVE_TIZEN_ESPLUS
+#endif
+
+#if HAVE_TIZEN_ESPLUS
+// The first picture after a jump waits until its subtitles are made, 0.25 s at most (then
+// the drawing thread makes them). More pictures are decoded meanwhile, and playback
+// does not begin before those either.
+static bool first_subtitles_ready(struct MPContext *mpctx, double pts)
+{
+    static int64_t since;
+    static double asked = MP_NOPTS_VALUE;
+    if (asked != pts) {
+        asked = pts;
+        since = mp_time_ns();
+    }
+    bool ready = true;
+    for (int n = 0; n < num_ptracks[STREAM_SUB]; n++) {
+        struct track *track = mpctx->current_track[n][STREAM_SUB];
+        if (track && track->d_sub)
+            ready &= sub_control(track->d_sub, SD_CTRL_PREPARE, &pts) != CONTROL_FALSE;
+    }
+    double waited = (mp_time_ns() - since) / 1e6;
+    if (!ready && waited < (esplus_sound_only() ? 900 : 250)) {
+        mp_set_timeout(mpctx, 0.004);
+        return false;
+    }
+    if (waited > 1)
+        MP_MSG(mpctx, MSGL_TV, "subtitles of the first picture: %s after %.0f ms\n",
+                ready ? "ready" : "not ready", waited);
+    asked = MP_NOPTS_VALUE;
+    return true;
+}
+#endif
+
 void write_video(struct MPContext *mpctx)
 {
     struct MPOpts *opts = mpctx->opts;
@@ -1140,6 +1411,7 @@ void write_video(struct MPContext *mpctx)
         goto error;
 
     if (r == VD_WAIT) {
+        trace.no_picture++;
         // Heuristic to detect underruns.
         if (mpctx->video_status == STATUS_PLAYING && !vo_still_displaying(vo) &&
             !vo_c->underrun_signaled)
@@ -1278,25 +1550,63 @@ void write_video(struct MPContext *mpctx)
         mp_mutex_unlock(&vo->params_mutex);
     }
 
+#if HAVE_TIZEN_ESPLUS
+    if (start_clock.wait && mpctx->video_pts != MP_NOPTS_VALUE && mpctx->next_frames[0] &&
+        !sound_clock_runs(mpctx))
+    {
+        mp_set_timeout(mpctx, 0.005);
+        return;
+    }
+#endif
     mpctx->time_frame -= get_relative_time(mpctx);
+    mpctx->time_frame_at = mpctx->last_time;
     update_avsync_before_frame(mpctx);
 
     // Enforce timing subtitles to video frames.
     osd_set_force_video_pts(mpctx->osd, MP_NOPTS_VALUE);
 
-    if (!update_subtitles(mpctx, mpctx->next_frames[0]->pts)) {
+    int64_t subs_start = mp_time_ns();
+    bool subs_ready = update_subtitles(mpctx, mpctx->next_frames[0]->pts);
+    trace_core_step(mpctx, "subtitles for the picture", subs_start);
+    if (!subs_ready) {
+        trace.no_subs++;
         MP_VERBOSE(mpctx, "Video frame delayed due to waiting on subtitles.\n");
         return;
     }
+#if HAVE_TIZEN_ESPLUS
+    if (mpctx->video_pts == MP_NOPTS_VALUE &&
+        !first_subtitles_ready(mpctx, mpctx->next_frames[0]->pts))
+        return;
+#endif
 
     double time_frame = MPMAX(mpctx->time_frame, -1);
-    int64_t pts = mp_time_ns() + (int64_t)(time_frame * 1e9);
+    // Not from now: getting the subtitles took up to 48 ms where thousands of lines begin, or
+    // the thread had no core. The picture was then planned as much too late.
+    int64_t pts = mpctx->time_frame_at + (int64_t)(time_frame * 1e9);
+    static int told;
+    int64_t since = mp_time_ns() - mpctx->time_frame_at;
+    if (since > MP_TIME_MS_TO_NS(10) && told < 100) {
+        told++;
+        MP_MSG(mpctx, MSGL_TV, "%.0f ms between a picture's time and its plan\n", since / 1e6);
+    }
 
     // wait until VO wakes us up to get more frames
     // (NB: in theory, the 1st frame after display sync mode change uses the
     //      wrong waiting mode)
-    if (!vo_is_ready_for_frame(vo, mpctx->display_sync_active ? -1 : pts))
+    if (!vo_is_ready_for_frame(vo, mpctx->display_sync_active ? -1 : pts)) {
+        trace.early++;
+        trace.early_at = mp_time_ns();
+        trace.early_ms = (pts - trace.early_at) / 1e6;
         return;
+    }
+    trace_picture(mpctx, pts);
+#if HAVE_TIZEN_ESPLUS
+    start_clock.snap = false;
+    if (mpctx->restart_lead_check > 0 && mpctx->video_pts != MP_NOPTS_VALUE &&
+        !--mpctx->restart_lead_check && mpctx->vo_chain->track && mpctx->vo_chain->track->dec)
+        MP_MSG(mpctx, MSGL_TV, "%d decoded frames left when the fourth picture went out\n",
+                mp_decoder_wrapper_get_queued_frames(mpctx->vo_chain->track->dec));
+#endif
 
     // In encoding mode, wait for the ao to finish initializing.
     if (mpctx->encode_lavc_ctx && mpctx->current_track[0][STREAM_AUDIO] && !mpctx->ao)

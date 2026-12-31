@@ -17,6 +17,11 @@ void mpgl_osd_generate(struct mpgl_osd *ctx, struct mp_osd_res res, double pts,
 void mpgl_osd_resize(struct mpgl_osd *ctx, struct mp_osd_res res, int stereo_mode);
 bool mpgl_osd_draw_prepare(struct mpgl_osd *ctx, int index,
                            struct gl_shader_cache *sc);
+// Changes when mpgl_osd_generate() left something else to draw than before.
+uint64_t mpgl_osd_state(struct mpgl_osd *ctx);
+// The parts of a target of this size that will be drawn on, in its upper and
+// lower half; an unused one is empty. False if there is nothing to draw.
+bool mpgl_osd_area(struct mpgl_osd *ctx, int w, int h, struct mp_rect area[2]);
 void mpgl_osd_draw_finish(struct mpgl_osd *ctx, int index,
                           struct gl_shader_cache *sc, const struct ra_fbo *fbo);
 

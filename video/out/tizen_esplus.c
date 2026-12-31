@@ -1,4 +1,8 @@
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <sys/ioctl.h>
 #include <math.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -12,6 +16,7 @@
 #include "osdep/timer.h"
 #include "tizen_esplus.h"
 #include "tizen_dlog_tap.h"
+#include "video/out/tizen_memory.h"
 
 
 enum {
@@ -28,6 +33,13 @@ enum {
     SEEK_TIMEOUT_S = 2,
     PREPARE_TIMEOUT_S = 8,
 };
+
+// Multichannel PCM ladder: each step is tried until the TV prepares with it.
+static const struct { int ch, bits; } audio_ladder[] = {
+    {8, 32}, {6, 32}, {6, 16}, {2, 16},
+};
+static atomic_int audio_level;   // for the life of the process
+static atomic_bool audio_refused;
 
 typedef struct {
     uint32_t matrix, bits;
@@ -107,6 +119,7 @@ static struct {
 } fn;
 
 struct esplus {
+    int64_t prepared_at;
     struct mp_log *log;
     int refs;
     void *h;
@@ -121,10 +134,14 @@ struct esplus {
     bool seek_pending, seek_restarting;
     double seek_target;
     int64_t seek_deadline;
+    bool audio_kept;
     int64_t prepare_deadline;
-    int audio_codec, audio_rate, audio_channels;
+    int audio_codec, audio_rate, audio_channels, audio_bits;
     bool audio_needs_reopen;
     int submitted[2];
+    atomic_bool stopping;   // teardown: what the old player reports is void
+    double restart_at;      // mpv should jump here, or MP_NOPTS_VALUE
+    double sought_to;       // where the sound alone was sent to, or MP_NOPTS_VALUE
     _Atomic(int64_t) seek_at;
     atomic_bool audio_starved;
     int64_t report_at;
@@ -145,6 +162,13 @@ struct esplus {
     mp_mutex roi_lock;
     void (*wakeup[2])(void *ctx);
     void *wakeup_ctx[2];
+    int display_delay_ms;   // 0 = not read yet, -1 = unavailable
+    // While jump_thread() sends the sound to its new place h is NULL, but configured[] stays.
+    bool jump_busy;
+    double jump_target;     // of the last jump asked for
+    void *jump_same;        // sound alone: the player that is sent there, it stays
+    uint64_t sought_clock;  // its clock then, ms
+    int64_t jump_at;
 };
 
 static mp_static_mutex lock = MP_STATIC_MUTEX_INITIALIZER;
@@ -285,6 +309,8 @@ static void on_error(int code, void *ud)
 {
     struct esplus *e = ud;
     mp_err(e->log, "callback: error 0x%x\n", code);
+    if (atomic_load(&e->stopping))
+        return;
     atomic_store(&e->failed, true);
     wake(e, -1);
 }
@@ -313,6 +339,8 @@ static void on_eos(void *ud)
 static void on_conflict(void *ud)
 {
     struct esplus *e = ud;
+    if (atomic_load(&e->stopping))
+        return;
     mp_err(e->log, "callback: resource conflicted, lost the decoder to another player\n");
     atomic_store(&e->failed, true);
     wake(e, -1);
@@ -331,10 +359,36 @@ static void on_ready(int type, void *ud)
 static void on_prepared(bool ok, void *ud)
 {
     struct esplus *e = ud;
+    if (atomic_load(&e->stopping)) {
+        // Stopping a player that still prepares ends its prepare as failed.
+        mp_info(e->log, "callback: prepare given up (ok=%d)\n", ok);
+        return;
+    }
     mp_info(e->log, "callback: prepare done ok=%d\n", ok);
+    if (ok && e->configured[ESPLUS_AUDIO])
+        mp_info(e->log, "audio to the TV: %s, %d channels, %d-bit, %d Hz\n",
+                e->audio_codec == ESPLUS_AC3 ? "AC3" : e->audio_codec == ESPLUS_EAC3 ? "EAC3" : "PCM",
+                e->audio_channels, e->audio_bits, e->audio_rate);
+    if (ok)
+        atomic_store(&audio_refused, false);
     atomic_store(&e->prepare_result, ok ? 1 : -1);
     if (!ok) {
-        mp_err(e->log, "prepare failed\n");
+        bool pcm = e->audio_codec == ESPLUS_PCM_S16 || e->audio_codec == ESPLUS_PCM_S32;
+        if (pcm && e->configured[ESPLUS_AUDIO] && (e->audio_channels > 2 || e->audio_bits != 16)) {
+            // More than stereo S16: step the audio down before blaming the video.
+            int lv = atomic_load(&audio_level);
+            int n = MP_ARRAY_SIZE(audio_ladder);
+            while (lv < n - 1 && audio_ladder[lv].ch >= e->audio_channels &&
+                   audio_ladder[lv].bits >= e->audio_bits)
+                lv++;
+            atomic_store(&audio_level, lv);
+            atomic_store(&audio_refused, true);
+            mp_err(e->log, "prepare failed: the TV refused this audio (%d channels, %d-bit, %d Hz); "
+                   "next: up to %d channels, %d-bit\n", e->audio_channels, e->audio_bits,
+                   e->audio_rate, audio_ladder[lv].ch, audio_ladder[lv].bits);
+        } else {
+            mp_err(e->log, "prepare failed\n");
+        }
         atomic_store(&e->failed, true);
     }
     wake(e, -1);
@@ -366,13 +420,14 @@ struct esplus *esplus_get(struct mp_log *log)
     if (load(log)) {
         if (!session) {
             session = talloc_zero(NULL, struct esplus);
+            session->restart_at = session->sought_to = MP_NOPTS_VALUE;
             session->log = mp_log_new(session, log, "esplus");
             session->seek_target = MP_NOPTS_VALUE;
             mp_mutex_init(&session->submit_lock);
             mp_cond_init(&session->submit_idle);
             mp_mutex_init(&session->cb_lock);
             mp_mutex_init(&session->roi_lock);
-            tizen_dlog_tap_attach(session->log);
+            tizen_dlog_tap_install(session->log);
         }
         e = session;
         e->refs++;
@@ -381,14 +436,13 @@ struct esplus *esplus_get(struct mp_log *log)
     return e;
 }
 
-static void teardown(struct esplus *e)
+// Takes 60 to 330 ms, and does not need the session lock.
+static void stop_player(struct esplus *e)
 {
-    if (e->h)
-        MP_INFO(e, "teardown (state %s, prepared %d, started %d)\n",
-                state_name(state_of(e->h)), e->prepared, e->started);
     // Stop first so a submit blocked by the renderer can finish before destruction.
     void *h = atomic_exchange(&live, NULL);
     if (h) {
+        atomic_store(&e->stopping, true);
         fn.stop(h);
         mp_mutex_lock(&e->submit_lock);
         while (e->submitting)
@@ -397,7 +451,20 @@ static void teardown(struct esplus *e)
         fn.close(h);
         if (fn.destroy)
             fn.destroy(h);
+        atomic_store(&e->stopping, false);
     }
+}
+
+static void clear_reports(struct esplus *e)
+{
+    atomic_store(&e->ready[0], false);
+    atomic_store(&e->ready[1], false);
+    atomic_store(&e->prepare_result, 0);
+    atomic_store(&e->failed, false);
+}
+
+static void clear_player(struct esplus *e)
+{
     e->generation++;
     e->h = NULL;
     e->preparing = e->prepared = e->started = e->seek_pending = false;
@@ -406,13 +473,39 @@ static void teardown(struct esplus *e)
     e->seek_deadline = 0;
     e->prepare_deadline = 0;
     atomic_store(&e->seek_at, 0);
-    e->configured[0] = e->configured[1] = false;
-    atomic_store(&e->ready[0], false);
-    atomic_store(&e->ready[1], false);
+    e->audio_kept = false;
+    e->sought_to = MP_NOPTS_VALUE;
+    clear_reports(e);
     atomic_store(&e->audio_starved, false);
-    atomic_store(&e->prepare_result, 0);
-    atomic_store(&e->failed, false);
     memset(e->applied_roi, 0, sizeof(e->applied_roi));
+}
+
+static void log_teardown(struct esplus *e)
+{
+    esplus_runs(false);
+    if (e->h)
+        MP_INFO(e, "teardown (state %s, prepared %d, started %d)\n",
+                state_name(state_of(e->h)), e->prepared, e->started);
+}
+
+static void teardown(struct esplus *e)
+{
+    log_teardown(e);
+    stop_player(e);
+    clear_player(e);
+    e->configured[0] = e->configured[1] = false;
+}
+
+static bool sound_seek_late;            // the TV's clock did not wait for the first packet
+static mp_cond jump_wake, jump_done;    // with the session lock
+static bool jump_ready;                 // the thread runs, for the life of the process
+
+// Whoever changes the player waits for a jump that is being set up. The session lock is
+// held, but not while waiting.
+static void wait_for_jump(struct esplus *e)
+{
+    while (e->jump_busy)
+        mp_cond_wait(&jump_done, &lock);
 }
 
 void esplus_put(struct esplus *e)
@@ -420,6 +513,8 @@ void esplus_put(struct esplus *e)
     if (!e)
         return;
     mp_mutex_lock(&lock);
+    if (e->refs == 1)
+        wait_for_jump(e);
     if (--e->refs == 0) {
         teardown(e);
         tizen_dlog_tap_attach(NULL);
@@ -520,6 +615,7 @@ static bool ensure_open(struct esplus *e);
 void esplus_set_window(struct esplus *e, void *window, int w, int h)
 {
     mp_mutex_lock(&lock);
+    wait_for_jump(e);
     bool open = e->h != NULL;
     e->window = window;
     e->win_w = w;
@@ -539,11 +635,213 @@ void esplus_set_roi(struct esplus *e, int x, int y, int w, int h)
     mp_mutex_unlock(&e->roi_lock);
 }
 
+static _Atomic(struct mpv_global *) owner;
+
+void esplus_own(struct mpv_global *global)
+{
+    atomic_store(&owner, global);
+}
+
+bool esplus_owned_by(struct mpv_global *global)
+{
+    return atomic_load(&owner) == global;
+}
+
+void esplus_disown(struct mpv_global *global)
+{
+    struct mpv_global *own = global;
+    if (atomic_compare_exchange_strong(&owner, &own, NULL))
+        esplus_keep_freed(false);
+}
+
 void esplus_expect(enum esplus_stream type, bool on)
 {
     mp_mutex_lock(&lock);
     expected[type] = on;
     mp_mutex_unlock(&lock);
+}
+
+
+static _Atomic bool refused;
+static _Atomic bool got_hdr10plus;
+
+void esplus_refuse(bool on)
+{
+    atomic_store(&refused, on);
+}
+
+bool esplus_refused(void)
+{
+    return atomic_load(&refused);
+}
+
+bool esplus_on_tv_plane(bool *hdr10plus)
+{
+    mp_mutex_lock(&lock);
+    bool r = session && session->h && session->configured[ESPLUS_VIDEO];
+    mp_mutex_unlock(&lock);
+    *hdr10plus = r && atomic_load(&got_hdr10plus);
+    return r;
+}
+
+// The player throws away each picture that its sink gets after the picture's time, be
+// it by a fraction of a millisecond (max-lateness 0, set in CreateVideoSink_ of
+// libtrackrenderer.so), and then shows one a second until it has caught up. That suits a
+// sink that shows them. We ask for them PICTURES_AHEAD_MS early and show them
+// ourselves, so a late one is still in time. The player has no call for this, and
+// makes the sink itself: learn of it from GStreamer when it joins the pipeline.
+static struct {
+    union { void *p; } sink;    // GWeakRef
+    bool ready;
+    int now;                    // 0: not set yet, 1: keeps late ones, 2: the player's own rule
+    void *(*weak_get)(void *ref);
+    void (*weak_set)(void *ref, void *object);
+    void (*unref)(void *object);
+    void *(*value_object)(const void *value);
+    const char *(*type_name)(void *instance);
+    void (*set_lateness)(void *sink, int64_t ns);
+    int64_t (*get_lateness)(void *sink);
+} late;
+
+
+// What goes into the TV's video decoder and what comes out, whoever shows it. A picture
+// that went in and is not among those that come out before the next one is skipped.
+#define TRACE_PTS 128
+static struct {
+    mp_static_mutex lock;
+    void *(*static_pad)(void *element, const char *name);
+    unsigned long (*add_probe)(void *pad, int mask, void *cb, void *ud, void *destroy);
+    int in[TRACE_PTS];
+    unsigned num_in, num_out, skipped;
+    int last;
+    int64_t last_at;
+    int gap[4];     // ms between the last pictures that came out
+    int64_t start, since;
+    struct mp_log *log; // the running player's
+} trace = {.lock = MP_STATIC_MUTEX_INITIALIZER};
+
+static int on_decoder_buffer(void *pad, void *info, void *ud)
+{
+    // GstPadProbeInfo: type, id, data. GstBuffer: a GstMiniObject (36 bytes here), the
+    // pool, then the time in ns.
+    const char *buffer = ((void **)info)[2];
+    uint64_t pts = buffer ? *(const uint64_t *)(buffer + 40) : UINT64_MAX;
+    if (pts == UINT64_MAX)
+        return 1; // GST_PAD_PROBE_OK
+    int ms = pts / 1000000;
+    int64_t now = mp_time_ns();
+    char lost[80] = "";
+    int num = 0;
+    mp_mutex_lock(&trace.lock);
+    if (!ud) {
+        trace.in[trace.num_in++ % TRACE_PTS] = ms;
+    } else {
+        if (!trace.num_out)
+            trace.start = trace.since = now;
+        for (unsigned n = 0; trace.num_out && n < MPMIN(trace.num_in, TRACE_PTS); n++) {
+            if (trace.in[n] > trace.last + 4 && trace.in[n] < ms - 4) {
+                size_t len = strlen(lost);
+                snprintf(lost + len, sizeof(lost) - len, " %.3f", trace.in[n] / 1e3);
+                num++;
+            }
+        }
+        trace.skipped += num;
+        trace.num_out++;
+        trace.last = ms;
+        memmove(trace.gap + 1, trace.gap, sizeof(trace.gap) - sizeof(trace.gap[0]));
+        trace.gap[0] = trace.last_at ? (now - trace.last_at) / 1000000 : 0;
+        trace.last_at = now;
+    }
+    double played = (now - trace.start) / 1e9;
+    unsigned in = trace.num_in, out = trace.num_out, skipped = trace.skipped;
+    int gap[4];
+    memcpy(gap, trace.gap, sizeof(gap));
+    bool tell = ud && now - trace.since > MP_TIME_S_TO_NS(10);
+    if (tell)
+        trace.since = now;
+    mp_mutex_unlock(&trace.lock);
+    if (num && trace.log)
+        mp_info(trace.log, "TV decoder: skipped%s, %.1f s after its start | ms between the last "
+                "pictures: %d, before it %d %d %d | %u in, %u out\n", lost, played,
+                gap[0], gap[1], gap[2], gap[3], in, out);
+    if (tell && trace.log) {
+        mp_info(trace.log, "TV decoder: %.0f s, %u in, %u out, %u skipped\n",
+                played, in, out, skipped);
+    }
+    return 1;
+}
+
+static void trace_element(void *element, const char *type)
+{
+    if (!strstr(type, "VideoDec") || !trace.static_pad || !trace.add_probe)
+        return;
+    mp_mutex_lock(&trace.lock);
+    trace.num_in = trace.num_out = trace.skipped = 0;
+    trace.last_at = 0;
+    mp_mutex_unlock(&trace.lock);
+    static const char *const names[] = {"sink", "src"};
+    for (int n = 0; n < 2; n++) {
+        void *pad = trace.static_pad(element, names[n]);
+        if (!pad)
+            continue;
+        trace.add_probe(pad, 1 << 4, (void *)on_decoder_buffer, n ? &trace : NULL, NULL);
+        late.unref(pad);
+    }
+}
+
+// "element-added" of any GstBin in the process: the bin, then the element.
+static int on_element_added(void *hint, unsigned num, const void *values, void *ud)
+{
+    // A GValue is a type (a long) and 16 bytes, aligned to 8.
+    const char *value = (const char *)values + 24;
+    void *element = num > 1 ? late.value_object(value) : NULL;
+    const char *name = element ? late.type_name(element) : NULL;
+    // The audio has other sinks; the player uses this one only for pictures it gives away.
+    if (name)
+        trace_element(element, name);
+    if (name && !strcmp(name, "GstFakeSink")) {
+        late.weak_set(&late.sink, element);
+        late.now = 0;
+    }
+    return 1; // stay
+}
+
+static void find_sink(struct esplus *e)
+{
+    if (late.ready)
+        return;
+    void *gobject = dlopen("libgobject-2.0.so.0", RTLD_NOW);
+    void *gst = dlopen("libgstreamer-1.0.so.0", RTLD_NOW);
+    void *base = dlopen("libgstbase-1.0.so.0", RTLD_NOW);
+    if (!gobject || !gst || !base)
+        return;
+    unsigned long (*bin_type)(void) = (unsigned long (*)(void))dlsym(gst, "gst_bin_get_type");
+    unsigned (*lookup)(const char *, unsigned long) =
+        (unsigned (*)(const char *, unsigned long))dlsym(gobject, "g_signal_lookup");
+    void *(*class_ref)(unsigned long) = (void *(*)(unsigned long))dlsym(gobject, "g_type_class_ref");
+    unsigned long (*add_hook)(unsigned, unsigned, void *, void *, void *) =
+        (unsigned long (*)(unsigned, unsigned, void *, void *, void *))
+            dlsym(gobject, "g_signal_add_emission_hook");
+    void (*weak_init)(void *, void *) = (void (*)(void *, void *))dlsym(gobject, "g_weak_ref_init");
+    *(void **)&late.weak_get = dlsym(gobject, "g_weak_ref_get");
+    *(void **)&late.weak_set = dlsym(gobject, "g_weak_ref_set");
+    *(void **)&late.unref = dlsym(gobject, "g_object_unref");
+    *(void **)&late.value_object = dlsym(gobject, "g_value_get_object");
+    *(void **)&late.type_name = dlsym(gobject, "g_type_name_from_instance");
+    *(void **)&late.set_lateness = dlsym(base, "gst_base_sink_set_max_lateness");
+    *(void **)&late.get_lateness = dlsym(base, "gst_base_sink_get_max_lateness");
+    if (!bin_type || !lookup || !class_ref || !add_hook || !weak_init || !late.weak_get ||
+        !late.weak_set || !late.unref || !late.value_object || !late.type_name ||
+        !late.set_lateness || !late.get_lateness || sizeof(void *) != 4)
+        return;
+    *(void **)&trace.static_pad = dlsym(gst, "gst_element_get_static_pad");
+    *(void **)&trace.add_probe = dlsym(gst, "gst_pad_add_probe");
+    weak_init(&late.sink, NULL);
+    class_ref(bin_type()); // the signal exists once the class does
+    unsigned id = lookup("element-added", bin_type());
+    late.ready = id && add_hook(id, 0, (void *)on_element_added, NULL, NULL);
+    MP_INFO(e, "late pictures: %s\n", late.ready ? "looking for the player's sink"
+                                                 : "GStreamer does not tell of new elements");
 }
 
 static bool ensure_open(struct esplus *e)
@@ -561,6 +859,9 @@ static bool ensure_open(struct esplus *e)
         return false;
     }
     atomic_store(&live, e->h);
+    // Not before: the player is what starts GStreamer.
+    trace.log = e->log;
+    find_sink(e);
     if (legacy) {
         fn.set_error_cb(e->h, legacy_error, NULL);
         fn.set_buffer_status_cb(e->h, legacy_buffer, NULL);
@@ -657,10 +958,22 @@ static bool set_video(struct esplus *e, const struct esplus_video_info *info)
     return true;
 }
 
+static bool set_audio(struct esplus *e, enum esplus_audio_codec codec,
+                      int rate, int channels);
+
 bool esplus_video_open(struct esplus *e, const struct esplus_video_info *info)
 {
     mp_mutex_lock(&lock);
+    wait_for_jump(e);
+    atomic_store(&got_hdr10plus, false);
     bool ok = false;
+    if (!e->configured[ESPLUS_VIDEO] && (e->preparing || e->prepared)) {
+        // Another mpv (a trailer's sound) got here first and started the one player there
+        // is without video. It has to go, else the processor decodes the whole video.
+        MP_INFO(e, "a player with sound only is in the way of the video, starting over\n");
+        teardown(e);
+        e->audio_kept = e->audio_needs_reopen = false;
+    }
     if (e->prepared) {
         MP_ERR(e, "video stream changes during playback are not supported\n");
         goto done;
@@ -671,6 +984,7 @@ bool esplus_video_open(struct esplus *e, const struct esplus_video_info *info)
     e->vcodec = info->codec_data_len > 0
         ? talloc_memdup(e, (void *)info->codec_data, info->codec_data_len) : NULL;
     e->vinfo = *info;
+    e->display_delay_ms = 0;   // read again for this frame rate
     e->vinfo.codec_data = e->vcodec;
     ok = set_video(e, &e->vinfo);
 done:
@@ -716,16 +1030,128 @@ static bool reopen(struct esplus *e)
     return true;
 }
 
+// The sound alone goes to its new place in the same player, 10 to 90 ms, while mpv
+// decodes the first pictures; it used to follow after them. The clock stands until the
+// first packet comes, and that comes when mpv starts playback, as before. The session
+// lock is held, but not during the call: mpv's core and the UI do not wait for it.
+//
+// The clock starts HEAD_START_MS before the first picture. In heavy scenes the GPU is 50
+// to 100 ms late with every third picture. Later two or three finished ones wait and
+// nobody sees it, but right after a start there were none, and up to seven were late.
+#define HEAD_START_MS 125
+static void seek_sound(struct esplus *e)
+{
+    double target;
+    int rc;
+    do {
+        target = e->jump_target;
+        uint64_t ms = llrint(MPMAX(0, target * 1e3 - HEAD_START_MS));
+        atomic_store(&e->ready[ESPLUS_AUDIO], false);
+        atomic_store(&e->seek_at, mp_time_ns());
+        mp_mutex_unlock(&lock);
+        rc = fn.seek(e->jump_same, ms);
+        mp_mutex_lock(&lock);
+    } while (!bad(rc) && target != e->jump_target);
+    e->h = e->jump_same;
+    e->jump_same = NULL;
+    e->jump_busy = false;
+    e->seek_target = e->sought_to = target;
+    e->seek_deadline = mp_time_ns() + MP_TIME_S_TO_NS(SEEK_TIMEOUT_S);
+    e->sought_clock = 0;
+    fn.get_playing_time(e->h, &e->sought_clock);
+    MP_INFO(e, "sound sent to %.3f -> %d (state %s) in %.0f ms\n", target, rc,
+            state_name(state_of(e->h)), (mp_time_ns() - e->jump_at) / 1e6);
+    if (bad(rc)) {
+        MP_ERR(e, "seek failed (%d)\n", rc);
+        atomic_store(&e->failed, true);
+    }
+    mp_cond_broadcast(&jump_done);
+    wake(e, -1);
+}
+
+static MP_THREAD_VOID jump_thread(void *arg)
+{
+    mp_thread_set_name("esplus-jump");
+    mp_mutex_lock(&lock);
+    for (;;) {
+        while (!session || !session->jump_busy)
+            mp_cond_wait(&jump_wake, &lock);
+        seek_sound(session);
+    }
+    MP_THREAD_RETURN();
+}
+
+static bool start_jump_thread(void)
+{
+    if (!jump_ready) {
+        mp_cond_init(&jump_wake);
+        mp_cond_init(&jump_done);
+        mp_thread thread;
+        if (mp_thread_create(&thread, jump_thread, NULL))
+            return false;
+        mp_thread_detach(thread);
+        jump_ready = true;
+    }
+    return true;
+}
+
+// Until jump_thread() is done there is no player. The session lock is held.
+static void hand_over_jump(struct esplus *e, double target)
+{
+    e->submitted[0] = e->submitted[1] = 0;
+    e->streak[0] = e->streak[1] = 0;
+    e->seeks++;
+    e->jump_target = target;
+    e->jump_at = mp_time_ns();
+    e->jump_busy = true;
+    mp_cond_signal(&jump_wake);
+}
+
+static bool start_sound_seek(struct esplus *e, double target)
+{
+    if (!start_jump_thread())
+        return false;
+    e->jump_same = e->h;
+    e->h = NULL;
+    e->seek_pending = false;
+    hand_over_jump(e, target);
+    return true;
+}
+
+bool esplus_audio_refused(void)
+{
+    return atomic_exchange(&audio_refused, false);
+}
+
+void esplus_audio_limits(int *max_channels, int *bits)
+{
+    int lv = atomic_load(&audio_level);
+    *max_channels = audio_ladder[lv].ch;
+    *bits = audio_ladder[lv].bits;
+}
+
 bool esplus_audio_open(struct esplus *e, enum esplus_audio_codec codec,
                        int rate, int channels)
 {
     mp_mutex_lock(&lock);
+    wait_for_jump(e);
     bool ok = false;
     if (!ensure_open(e))
         goto done;
-    bool late = e->preparing || e->prepared;
+    int bits = codec == ESPLUS_PCM_S32 ? 32 : 16;
+    bool pcm = codec == ESPLUS_PCM_S16 || codec == ESPLUS_PCM_S32;
+    if (e->audio_kept && e->audio_codec == codec && e->audio_rate == rate && e->audio_channels == channels &&
+        e->audio_bits == bits) {
+        MP_INFO(e, "audio track changed while the player prepares, same stream goes on\n");
+        e->audio_kept = false;
+        e->configured[ESPLUS_AUDIO] = true;
+        ok = true;
+        goto done;
+    }
+    e->audio_kept = false;
+    bool preparing = e->preparing || e->prepared;
     bool rebuild = e->audio_needs_reopen ||
-                   (late && (legacy || !e->prepared || !fn.activate));
+                   (preparing && (legacy || !e->prepared || !fn.activate));
     if (!rebuild) {
         ok = set_audio(e, codec, rate, channels);
         if (ok && e->prepared) {
@@ -734,7 +1160,7 @@ bool esplus_audio_open(struct esplus *e, enum esplus_audio_codec codec,
             ok = !bad(rc);
         }
     }
-    if (!ok && (late || rebuild)) {
+    if (!ok && (preparing || rebuild)) {
         MP_WARN(e, "rebuilding the player for the new audio stream\n");
         ok = reopen(e) && set_audio(e, codec, rate, channels);
     }
@@ -751,6 +1177,9 @@ bool esplus_audio_open(struct esplus *e, enum esplus_audio_codec codec,
     e->audio_codec = codec;
     e->audio_rate = rate;
     e->audio_channels = channels;
+    e->audio_bits = bits;
+    if (pcm && (channels > 2 || bits != 16))
+        MP_INFO(e, "audio: offering the TV %d channels, %d-bit PCM, %d Hz\n", channels, bits, rate);
     e->configured[ESPLUS_AUDIO] = true;
     ok = true;
     MP_INFO(e, "audio stream: codec %d, %d Hz, %d ch\n", codec, rate, channels);
@@ -763,6 +1192,7 @@ done:
 void esplus_close(struct esplus *e, enum esplus_stream type)
 {
     mp_mutex_lock(&lock);
+    wait_for_jump(e);
     if (e->configured[type]) {
         e->configured[type] = false;
         if (e->configured[!type] && e->prepared) {
@@ -772,8 +1202,27 @@ void esplus_close(struct esplus *e, enum esplus_stream type)
                 e->audio_needs_reopen = !fn.deactivate || bad(rc);
         } else if (!e->configured[!type]) {
             teardown(e);
+        } else if (type == ESPLUS_AUDIO) {
+            // Still preparing: the player must not be touched until it has
+            // both streams' data, and the next track has the same format.
+            e->audio_kept = true;
         }
     }
+    mp_mutex_unlock(&lock);
+}
+
+void esplus_hdr_limits(struct esplus *e, double max_luma, double min_luma,
+                       unsigned max_cll, unsigned max_fall)
+{
+    mp_mutex_lock(&lock);
+    if (e->color.max_luma <= 0) {
+        e->color.max_luma = max_luma;
+        e->color.min_luma = min_luma;
+    }
+    if (!e->color.max_cll)
+        e->color.max_cll = max_cll;
+    if (!e->color.max_fall)
+        e->color.max_fall = max_fall;
     mp_mutex_unlock(&lock);
 }
 
@@ -812,6 +1261,7 @@ static void advance(struct esplus *e)
         MP_INFO(e, "prepared (state %s)\n", state_name(state_of(e->h)));
         e->preparing = false;
         e->prepared = true;
+        e->prepared_at = mp_time_ns();
     }
     bool play = e->play || !e->configured[ESPLUS_AUDIO];
     if (e->prepared && play && !e->started) {
@@ -822,7 +1272,10 @@ static void advance(struct esplus *e)
             return;
         }
         e->started = true;
-        MP_INFO(e, "start -> %d (state %s)\n", rc, state_name(state_of(e->h)));
+        esplus_runs(e->configured[ESPLUS_VIDEO]); // not while the processor decodes
+        tizen_dlog_tap_install(e->log);
+        MP_INFO(e, "start -> %d (state %s), %.0f ms after it was ready\n", rc,
+                state_name(state_of(e->h)), (mp_time_ns() - e->prepared_at) / 1e6);
         if (e->paused)
             MP_INFO(e, "pause -> %d\n", fn.pause(e->h));
     }
@@ -842,6 +1295,10 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
 {
     enum esplus_submit res = ESPLUS_ERROR;
     mp_mutex_lock(&lock);
+    if (e->jump_busy) {
+        res = ESPLUS_AGAIN; // woken up when the new player is there
+        goto done;
+    }
     if (atomic_load(&e->failed) || !e->h || !e->configured[type])
         goto done;
     maybe_prepare(e);
@@ -860,8 +1317,8 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
         e->color_sent = false;
         int64_t now = mp_time_ns();
         atomic_store(&e->seek_at, now);
-        e->seek_deadline = now + MP_TIME_S_TO_NS(SEEK_TIMEOUT_S);
         e->seeks++;
+        e->seek_deadline = now + MP_TIME_S_TO_NS(SEEK_TIMEOUT_S);
         int rc = fn.seek(e->h, ms);
         MP_INFO(e, "seek -> %d (state %s)\n", rc, state_name(state_of(e->h)));
         if (bad(rc)) {
@@ -874,6 +1331,22 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
     res = ESPLUS_AGAIN;
     if (!atomic_load(&e->ready[type]))
         goto done;
+    if (type == ESPLUS_AUDIO && !e->submitted[type] && e->sought_to != MP_NOPTS_VALUE) {
+        // The clock must have waited for this packet, else the sound comes too late.
+        uint64_t clock = 0;
+        bool known = !e->paused && !bad(fn.get_playing_time(e->h, &clock));
+        int ran = known ? (int)(clock - e->sought_clock) : 0;
+        MP_INFO(e, "first sound %.0f ms after the jump, the clock moved %d ms since it was "
+                "sent there\n", (mp_time_ns() - e->jump_at) / 1e6, ran);
+        if (ran > 30 && ran < 10000 && fabs(clock / 1e3 - e->sought_to) < 10) {
+            MP_WARN(e, "the clock did not wait for the sound: from now on it is sent there last\n");
+            sound_seek_late = true;
+            e->seek_target = e->sought_to;
+            e->seek_pending = true;
+            e->sought_to = MP_NOPTS_VALUE;
+            goto done;
+        }
+    }
     void *h = e->h;
     unsigned generation = e->generation;
     int count = e->submitted[type]++;
@@ -892,10 +1365,20 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
     };
     es_color color = e->color;
     if (hdr10p_len > 0) {
+        atomic_store(&got_hdr10plus, true);
         pkt.hdr10p = (void *)hdr10p;
         pkt.hdr10p_size = hdr10p_len;
-        if (!e->color_sent)
+        if (!e->color_sent) {
+            // The screen the file was graded on. Files with Dolby Vision often do not say.
+            static const double bt2020[8] = {0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.3290};
+            if (color.prim[0] <= 0 || color.prim[6] <= 0)
+                memcpy(color.prim, bt2020, sizeof(bt2020));
+            if (color.max_luma <= 0) {
+                color.max_luma = 1000;
+                color.min_luma = 0.005;
+            }
             pkt.matroska_color = &color;
+        }
     }
     int64_t t0 = mp_time_ns();
     if (type == ESPLUS_AUDIO)
@@ -916,7 +1399,10 @@ enum esplus_submit esplus_submit(struct esplus *e, enum esplus_stream type,
     if (r == SUBMIT_SUCCESS) {
         if (pkt.matroska_color) {
             e->color_sent = true;
-            MP_INFO(e, "HDR10+ metadata passed to the decoder\n");
+            MP_INFO(e, "HDR10+ metadata passed to the decoder (%d bytes; range %u, red %.3f %.3f, "
+                    "white %.4f %.4f, %.0f / %.4f nits, MaxCLL %u, MaxFALL %u)\n", hdr10p_len,
+                    color.range, color.prim[0], color.prim[1], color.prim[6], color.prim[7],
+                    color.max_luma, color.min_luma, color.max_cll, color.max_fall);
         }
         e->streak[type] = 0;
         res = ESPLUS_OK;
@@ -952,10 +1438,11 @@ void esplus_flush(struct esplus *e, enum esplus_stream type)
     mp_mutex_lock(&lock);
     MP_INFO(e, "flush %s (h %d, prepared %d, preparing %d, started %d, state %s)%s\n",
             type ? "video" : "audio", !!e->h, e->prepared, e->preparing, e->started,
-            state_name(state_of(e->h)), e->h && e->prepared ? "" : ", no seek will follow");
+            state_name(state_of(e->h)), e->jump_busy ? ", the sound is on its way" :
+            e->h && e->prepared ? "" : ", no seek will follow");
     if (e->h && e->prepared) {
         e->seek_pending = true;
-        e->seek_target = MP_NOPTS_VALUE;
+        e->seek_target = e->sought_to = MP_NOPTS_VALUE;
         e->seek_deadline = 0;
         e->seek_restarting = false;
     }
@@ -966,6 +1453,22 @@ void esplus_seek(double target, bool retry)
 {
     mp_mutex_lock(&lock);
     struct esplus *e = session;
+    // A jump resets the sound first, then the video. A packet that the decoder thread
+    // sent in between looked like a reset of the sound alone, and mpv was asked to go
+    // back to that packet right after the jump. This seek starts both over anyway.
+    if (e && e->restart_at != MP_NOPTS_VALUE) {
+        MP_INFO(e, "not going back to %.3f, a seek came\n", e->restart_at);
+        e->restart_at = MP_NOPTS_VALUE;
+    }
+    if (e && e->jump_busy) {
+        if (!retry && target != MP_NOPTS_VALUE) {
+            MP_INFO(e, "seek request %.3f instead of %.3f, before its player is there\n",
+                    target, e->jump_target);
+            e->jump_target = target;
+            goto done;
+        }
+        wait_for_jump(e);
+    }
     if (!e || !e->h || (!e->configured[0] && !e->configured[1]))
         goto done;
 
@@ -978,6 +1481,9 @@ void esplus_seek(double target, bool retry)
             MP_INFO(e, "playback starts at the first packet, ignoring the early seek\n");
             goto done;
         }
+        if (!e->configured[ESPLUS_VIDEO] && e->started && !legacy && !sound_seek_late &&
+            target != MP_NOPTS_VALUE && !atomic_load(&e->failed) && start_sound_seek(e, target))
+            goto done;
         e->seek_target = target;
         e->seek_pending = true;
         goto done;
@@ -1014,6 +1520,9 @@ bool esplus_check_playback(double *timeout, double *retry_target,
     *started_video = e && e->started && e->configured[ESPLUS_VIDEO];
     if (e && e->configured[ESPLUS_VIDEO] && !*started_video) {
         *timeout = MPMIN(*timeout, 0.25);
+        // Nothing sent yet: the file is slow, not the player.
+        if (e->preparing && !e->submitted[ESPLUS_VIDEO])
+            e->prepare_deadline = mp_time_ns() + MP_TIME_S_TO_NS(PREPARE_TIMEOUT_S);
         if (e->preparing && atomic_load(&e->prepare_result) == 0 &&
             mp_time_ns() >= e->prepare_deadline)
         {
@@ -1021,7 +1530,13 @@ bool esplus_check_playback(double *timeout, double *retry_target,
             atomic_store(&e->failed, true);
         }
     }
-    if (e && e->seek_deadline && !atomic_load(&e->failed)) {
+    // The sound output asks every 125 ms only: the start came 80 ms late.
+    if (e && e->h && !e->started && !atomic_load(&e->failed))
+        advance(e);
+    if (e && e->restart_at != MP_NOPTS_VALUE) {
+        *retry_target = e->restart_at;
+        e->restart_at = MP_NOPTS_VALUE;
+    } else if (e && e->seek_deadline && !atomic_load(&e->failed)) {
         bool ready = !e->seek_restarting || e->prepared;
         for (int n = 0; n < 2; n++)
             ready &= !e->configured[n] || atomic_load(&e->ready[n]);
@@ -1029,8 +1544,9 @@ bool esplus_check_playback(double *timeout, double *retry_target,
         if (ready) {
             e->seek_deadline = 0;
         } else {
-            *timeout = MP_TIME_NS_TO_S(e->seek_deadline - mp_time_ns());
-            if (*timeout <= 0) {
+            double left = MP_TIME_NS_TO_S(e->seek_deadline - mp_time_ns());
+            *timeout = MPMIN(*timeout, left);
+            if (left <= 0) {
                 e->seek_deadline = 0;
                 if (e->seek_restarting) {
                     MP_ERR(e, "seek recovery timed out\n");
@@ -1042,7 +1558,8 @@ bool esplus_check_playback(double *timeout, double *retry_target,
             }
         }
     }
-    bool ok = !e || !atomic_load(&e->failed);
+    // During a jump only a report of the old player can have set it.
+    bool ok = !e || e->jump_busy || !atomic_load(&e->failed);
     mp_mutex_unlock(&lock);
     return ok;
 }
@@ -1052,12 +1569,16 @@ void esplus_play(struct esplus *e, bool play)
     mp_mutex_lock(&lock);
     e->play = play;
     advance(e);
+    if (e->prepared && !e->started)
+        wake(e, ESPLUS_VIDEO); // mpv's core times the start
     mp_mutex_unlock(&lock);
 }
 
 void esplus_pause(struct esplus *e, bool paused)
 {
     mp_mutex_lock(&lock);
+    if (e->jump_same)
+        wait_for_jump(e);
     if (e->paused != paused && e->started) {
         int rc = paused ? fn.pause(e->h) : fn.resume(e->h);
         MP_INFO(e, "%s -> %d\n", paused ? "pause" : "resume", rc);
@@ -1066,6 +1587,41 @@ void esplus_pause(struct esplus *e, bool paused)
     }
     e->paused = paused;
     mp_mutex_unlock(&lock);
+}
+
+bool esplus_video_active(struct esplus *e)
+{
+    mp_mutex_lock(&lock);
+    bool active = e->configured[ESPLUS_VIDEO];
+    mp_mutex_unlock(&lock);
+    return active;
+}
+
+bool esplus_clock_starts_at(double pts)
+{
+    double at = MP_NOPTS_VALUE;
+    mp_mutex_lock(&lock);
+    struct esplus *e = session;
+    if (e && e->configured[ESPLUS_AUDIO] && !e->submitted[ESPLUS_AUDIO]) {
+        if (e->jump_busy)
+            at = e->jump_target;
+        else if (!e->configured[ESPLUS_VIDEO])
+            at = e->sought_to;
+    }
+    if (e && !e->jump_busy && e->seek_pending)
+        at = e->seek_target;
+    mp_mutex_unlock(&lock);
+    // The first picture is at the target or up to one picture after it.
+    return at != MP_NOPTS_VALUE && pts > at - 0.01 && pts < at + 0.05;
+}
+
+bool esplus_sound_only(void)
+{
+    mp_mutex_lock(&lock);
+    bool r = session && session->configured[ESPLUS_AUDIO] &&
+             !session->configured[ESPLUS_VIDEO];
+    mp_mutex_unlock(&lock);
+    return r;
 }
 
 bool esplus_started(struct esplus *e)
@@ -1093,4 +1649,108 @@ double esplus_time(struct esplus *e)
         t = ms / 1e3;
     mp_mutex_unlock(&lock);
     return t;
+}
+
+double esplus_session_time(void)
+{
+    struct esplus *e = session;
+    return e ? esplus_time_nowait(e) : MP_NOPTS_VALUE;
+}
+
+double esplus_time_nowait(struct esplus *e)
+{
+    double t = MP_NOPTS_VALUE;
+    if (mp_mutex_trylock(&lock))
+        return t;
+    uint64_t ms;
+    if (e->h && e->started && !bad(fn.get_playing_time(e->h, &ms)))
+        t = ms / 1e3;
+    mp_mutex_unlock(&lock);
+    return t;
+}
+
+// Samsung display driver (sdp_drm), read-only GET_STATUS queries, found by
+// static analysis of the S95C firmware:
+//  - type 5 (DELAY_INFO): the driver's fixed model of the video plane's
+//    delay for a frame rate (169 ms for 23.976p progressive, select 1);
+//  - type 22 (GVSYNC_INFO): extra frames the motion processing (FRC) holds
+//    video back in the current mode (0-2 output frames).
+// Graphics (Fluxa's window with the subtitles) skip both.
+struct sdp_get_status { uint32_t type, pad; uint64_t in_ptr, out_ptr; };
+struct sdp_delay_in {
+    uint32_t plane_id, rsv0[3];
+    uint16_t fps_x100;
+    uint8_t progressive, rsv1[5];
+    uint8_t select, rsv2[7];
+};
+#define SDP_GET_STATUS 0xC0186459u
+#define DRM_SET_CLIENT_CAP 0x4010640du
+#define DRM_GET_PLANE_RES 0xC01064B5u
+
+static int sdp_ioctl(int fd, uint32_t type, void *in, void *out)
+{
+    struct sdp_get_status req = {.type = type, .in_ptr = (uintptr_t)in,
+                                 .out_ptr = (uintptr_t)out};
+    int r;
+    do {
+        r = ioctl(fd, SDP_GET_STATUS, &req);
+    } while (r == -1 && (errno == EINTR || errno == EAGAIN));
+    return r ? -errno : 0;
+}
+
+int esplus_display_delay_ms(struct esplus *e)
+{
+    if (!e)
+        return -1;
+    if (e->display_delay_ms)
+        return e->display_delay_ms;
+    e->display_delay_ms = -1;
+    unsigned num = e->vinfo.fps_num, den = e->vinfo.fps_den;
+    unsigned fps_x100 = den ? (unsigned)((num * 100ull + den / 2) / den) : 0;
+    // The driver only knows these rates (others count as 60): snap 23.98 to 23.97.
+    static const unsigned rates[] = {2397, 2400, 2500, 2997, 3000, 5000, 5994, 6000};
+    for (int i = 0; i < MP_ARRAY_SIZE(rates); i++) {
+        if (abs((int)fps_x100 - (int)rates[i]) <= 2)
+            fps_x100 = rates[i];
+    }
+    if (fps_x100 < 1000 || fps_x100 > 12000) {
+        MP_WARN(e, "display delay: no frame rate (%u/%u)\n", num, den);
+        return -1;
+    }
+    int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        MP_WARN(e, "display delay: /dev/dri/card0: %s\n", mp_strerror(errno));
+        return -1;
+    }
+    uint64_t cap[2] = {2 /* universal planes */, 1};
+    ioctl(fd, DRM_SET_CLIENT_CAP, cap);
+    uint32_t planes[64];
+    struct { uint64_t ptr; uint32_t count, pad; } res = {(uintptr_t)planes, 64, 0};
+    int nplanes = 0;
+    if (ioctl(fd, DRM_GET_PLANE_RES, &res) == 0)
+        nplanes = MPMIN(res.count, 64);
+    uint64_t model = 0;
+    int plane = -1, err = -ENODEV;
+    for (int i = 0; i < nplanes && plane < 0; i++) {
+        struct sdp_delay_in in = {.plane_id = planes[i], .fps_x100 = fps_x100,
+                                  .progressive = 1, .select = 1};
+        err = sdp_ioctl(fd, 5, &in, &model);
+        if (!err)
+            plane = planes[i];
+    }
+    uint32_t gap[2] = {0};
+    int gap_err = sdp_ioctl(fd, 22, NULL, gap);
+    close(fd);
+    if (plane < 0 || model == 0 || model > 1000) {
+        MP_WARN(e, "display delay: model query failed (%d planes, error %d)\n",
+                nplanes, err);
+        return -1;
+    }
+    unsigned gap_frames = gap_err ? 0 : MPMIN(gap[0], 4);
+    e->display_delay_ms = (int)model + (int)lrint(gap_frames * 1000.0 / 60);
+    MP_INFO(e, "display delay: TV model %d ms for %.3f fps (plane %d), motion "
+            "processing %u frames%s, video %d ms behind graphics\n", (int)model,
+            fps_x100 / 100.0, plane, gap_frames, gap_err ? " (query failed)" : "",
+            e->display_delay_ms);
+    return e->display_delay_ms;
 }

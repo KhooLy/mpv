@@ -189,6 +189,10 @@ struct vo_chain {
 
     bool underrun;
     bool underrun_signaled;
+
+    // Pictures a second by their times (film-fps), 0 until that is decided.
+    double film_rate;
+    double film_rate_since;
 };
 
 // Like vo_chain, for audio.
@@ -361,6 +365,10 @@ typedef struct MPContext {
 
     enum playback_status video_status, audio_status;
     bool restart_complete;
+    // When the decoder started building its lead after a seek (Fluxa).
+    double restart_lead_since;
+    double drawn_since;         // when the start began to wait for the first picture
+    int restart_lead_check;     // pictures until the log says how many are left
     int play_dir;
     // Factors to multiply with opts->playback_speed to get the total audio or
     // video speed (usually 1.0, but can be set to by the sync code).
@@ -388,6 +396,7 @@ typedef struct MPContext {
     double delay;
     // AV sync: time in seconds until next frame should be shown
     double time_frame;
+    int64_t time_frame_at;      // when that was true, mp_time_ns()
     // How much video timing has been changed to make it match the audio
     // timeline. Used for status line information only.
     double total_avsync_change;
@@ -763,6 +772,10 @@ void reinit_video_chain(struct MPContext *mpctx);
 void reinit_video_chain_src(struct MPContext *mpctx, struct track *track);
 int reinit_video_filters(struct MPContext *mpctx);
 void write_video(struct MPContext *mpctx);
+bool update_film_rate(struct MPContext *mpctx);
+// Finds out why a picture reached the VO late (logs "late hand-over").
+void trace_core_step(struct MPContext *mpctx, const char *name, int64_t start);
+void trace_core_sleep(struct MPContext *mpctx, double planned, int64_t start);
 void mp_force_video_refresh(struct MPContext *mpctx);
 void uninit_video_out(struct MPContext *mpctx);
 void uninit_video_chain(struct MPContext *mpctx);

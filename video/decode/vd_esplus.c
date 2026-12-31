@@ -1,8 +1,11 @@
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <libavcodec/avcodec.h>
 #include <libavcodec/bsf.h>
+#include <libavutil/opt.h>
+#include <libplacebo/utils/libav.h>
 
 #include "common/av_common.h"
 #include "common/common.h"
@@ -14,6 +17,7 @@
 #include "video/hwdec.h"
 #include "video/mp_image.h"
 #include "video/out/tizen_esplus.h"
+#include "video/out/tizen_hdr10plus.h"
 
 #define REORDER_DEPTH 8
 
@@ -24,12 +28,16 @@ struct priv {
     struct esplus *esplus;
     struct mp_image_params params;
     AVBSFContext *bsf;
+    int w, h;
     AVPacket *in, *out;
     struct demux_packet *held;
     double pending[REORDER_DEPTH + 1];
     int num_pending;
     bool need_keyframe;
     bool eof;
+    struct esplus_hdr10p *hdr10p; // Dolby Vision: its brightness data as HDR10+
+    const uint8_t *send;          // the bytes for `held`
+    int send_len;
 };
 
 static const struct {
@@ -156,10 +164,25 @@ static int find_hdr10plus(uint8_t *out, int max, const uint8_t *data, int len)
     return 0;
 }
 
+// The bytes of a packet just converted. Once, because a full TV is asked again with the same.
+static void take(struct priv *p, struct demux_packet *pkt)
+{
+    p->send = p->bsf ? p->out->data : pkt->buffer;
+    p->send_len = p->bsf ? p->out->size : pkt->len;
+    if (!p->hdr10p)
+        return;
+    p->send = esplus_hdr10p_apply(p->hdr10p, p->send, p->send_len, &p->send_len);
+    struct esplus_hdr_static limits;
+    if (esplus_hdr10p_static(p->hdr10p, &limits)) {
+        esplus_hdr_limits(p->esplus, limits.lum_max, limits.lum_min,
+                          limits.max_cll, limits.max_fall);
+    }
+}
+
 static enum esplus_submit submit(struct priv *p, struct demux_packet *pkt)
 {
-    const void *data = p->bsf ? p->out->data : pkt->buffer;
-    int len = p->bsf ? p->out->size : pkt->len;
+    const uint8_t *data = p->send;
+    int len = p->send_len;
     double pts = pkt->pts != MP_NOPTS_VALUE ? pkt->pts : pkt->dts;
     uint8_t hdr10p[512];
     int hdr10p_len = strcmp(p->codec->codec, "hevc") == 0
@@ -242,6 +265,7 @@ static void process(struct mp_filter *f)
             return;
         }
         p->held = pkt;
+        take(p, pkt);
     }
 
     switch (submit(p, p->held)) {
@@ -278,6 +302,8 @@ static void destroy(struct mp_filter *f)
     struct priv *p = f->priv;
 
     TA_FREEP(&p->held);
+    esplus_hdr10p_free(p->hdr10p);
+    p->hdr10p = NULL;
     av_bsf_free(&p->bsf);
     av_packet_free(&p->in);
     av_packet_free(&p->out);
@@ -297,6 +323,132 @@ static const struct mp_filter_info vd_esplus_filter = {
     .destroy = destroy,
 };
 
+// H.264 profile_idc from the codec header (avcC or an Annex B SPS), -1 if unknown.
+static int h264_profile(const struct mp_codec_params *c)
+{
+    const uint8_t *d = c->extradata;
+    int n = c->extradata_size;
+    if (!n && c->lav_codecpar) {
+        d = c->lav_codecpar->extradata;
+        n = c->lav_codecpar->extradata_size;
+    }
+    if (d && n >= 4 && d[0] == 1)
+        return d[1];   // avcC: AVCProfileIndication
+    for (int i = 0; d && i + 4 < n; i++) {
+        if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 && (d[i + 3] & 0x1f) == 7)
+            return d[i + 4];
+    }
+    if (c->lav_codecpar && c->lav_codecpar->profile > 0)
+        return c->lav_codecpar->profile & 0xff;
+    return -1;
+}
+
+struct bits { const uint8_t *d; int n, at; };
+
+static unsigned bits_get(struct bits *b, int num)
+{
+    unsigned v = 0;
+    for (; num > 0; num--, b->at++)
+        v = v << 1 | (b->at < b->n * 8 ? b->d[b->at >> 3] >> (7 - (b->at & 7)) & 1 : 0);
+    return v;
+}
+
+static unsigned bits_ue(struct bits *b)
+{
+    int zeros = 0;
+    while (zeros < 24 && b->at < b->n * 8 && !bits_get(b, 1))
+        zeros++;
+    return (1u << zeros) - 1 + bits_get(b, zeros);
+}
+
+// What an HEVC video asks of the decoder, from its hvcC header. False if it has none.
+static bool hevc_needs(const struct mp_codec_params *c, int *chroma, int *depth, int *stored)
+{
+    const uint8_t *d = c->extradata;
+    int n = c->extradata_size;
+    if (!n && c->lav_codecpar) {
+        d = c->lav_codecpar->extradata;
+        n = c->lav_codecpar->extradata_size;
+    }
+    if (!d || n < 23 || d[0] != 1)
+        return false;
+    *chroma = d[16] & 3;
+    *depth = 8 + MPMAX(d[17] & 7, d[18] & 7);
+    *stored = 0;
+    int at = 23;
+    for (int arrays = d[22]; arrays > 0 && at + 3 <= n; arrays--) {
+        int type = d[at] & 0x3f, units = d[at + 1] << 8 | d[at + 2];
+        at += 3;
+        for (; units > 0 && at + 2 <= n; units--) {
+            int len = d[at] << 8 | d[at + 1];
+            at += 2;
+            if (len > n - at)
+                return true;
+            if (type == 33 && len > 15 && !*stored) {
+                uint8_t sps[256];
+                int num = 0;
+                for (int i = 2; i < len && num < (int)sizeof(sps); i++) {
+                    if (i >= 4 && d[at + i] == 3 && !d[at + i - 1] && !d[at + i - 2])
+                        continue; // emulation prevention
+                    sps[num++] = d[at + i];
+                }
+                struct bits b = {sps, num};
+                bits_get(&b, 4);
+                int layers = bits_get(&b, 3);
+                bits_get(&b, 1);
+                b.at += 96;             // profile and level
+                if (!layers) {          // else more of those follow; not seen in films
+                    bits_ue(&b);
+                    if (bits_ue(&b) == 3)
+                        bits_get(&b, 1);
+                    bits_ue(&b), bits_ue(&b);
+                    if (bits_get(&b, 1))
+                        bits_ue(&b), bits_ue(&b), bits_ue(&b), bits_ue(&b);
+                    bits_ue(&b), bits_ue(&b), bits_ue(&b);
+                    bits_get(&b, 1);
+                    *stored = bits_ue(&b) + 1;
+                }
+            }
+            at += len;
+        }
+    }
+    return true;
+}
+
+// A Matroska file need not say what its colours are, the HEVC header in it does. Without
+// them mpv takes an HDR film for SDR. Only fills in what is not known.
+static void hevc_colors(const struct mp_codec_params *c, struct mp_image_params *params)
+{
+    const uint8_t *d = c->extradata;
+    int n = c->extradata_size;
+    if (!n && c->lav_codecpar) {
+        d = c->lav_codecpar->extradata;
+        n = c->lav_codecpar->extradata_size;
+    }
+    const AVCodec *lavc = avcodec_find_decoder(AV_CODEC_ID_HEVC);
+    if (params->color.transfer != PL_COLOR_TRC_UNKNOWN || !d || n <= 0 || !lavc)
+        return;
+    AVCodecContext *avctx = avcodec_alloc_context3(lavc);
+    if (!avctx)
+        return;
+    avctx->thread_count = 1;
+    avctx->extradata = av_mallocz(n + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (avctx->extradata) {
+        memcpy(avctx->extradata, d, n);
+        avctx->extradata_size = n;
+        if (avcodec_open2(avctx, lavc, NULL) >= 0) {
+            params->color.transfer = pl_transfer_from_av(avctx->color_trc);
+            if (params->color.primaries == PL_COLOR_PRIM_UNKNOWN)
+                params->color.primaries = pl_primaries_from_av(avctx->color_primaries);
+            if (params->repr.sys == PL_COLOR_SYSTEM_UNKNOWN)
+                params->repr.sys = pl_system_from_av(avctx->colorspace);
+            if (params->repr.levels == PL_COLOR_LEVELS_UNKNOWN)
+                params->repr.levels = pl_levels_from_av(avctx->color_range);
+        }
+    }
+    avcodec_free_context(&avctx);
+}
+
 static struct mp_decoder *create(struct mp_filter *parent,
                                  struct mp_codec_params *codec,
                                  const char *decoder)
@@ -309,6 +461,28 @@ static struct mp_decoder *create(struct mp_filter *parent,
     if (index < 0 || codec->dovi_layer == 2)
         return NULL;
 
+    struct AVCodecParameters *par = codec->lav_codecpar;
+
+    // The TV's decoder says nothing about a video it cannot do: 4:4:4 stays black, and
+    // one that needs more than the 6 pictures its level allows in 4K falls into blocks.
+    // Up to 1080p the processor can try; in 4K it is far too slow.
+    esplus_refuse(false);
+    int chroma, depth, stored;
+    if (!strcmp(codec->codec, "hevc") && hevc_needs(codec, &chroma, &depth, &stored)) {
+        int width = par && par->width ? par->width : codec->disp_w;
+        int height = par && par->height ? par->height : codec->disp_h;
+        bool large = width * (int64_t)height > 8912896 / 2;
+        bool format = chroma != 1 || depth > 10;
+        mp_info(parent->log, "HEVC %dx%d: chroma format %d, %d bits, %d pictures stored\n",
+                width, height, chroma, depth, stored);
+        if (format || (large && stored > 6)) {
+            mp_err(parent->log, "HEVC: more than the TV's decoder can do, %s\n",
+                   large ? "not played" : "decoded by mpv");
+            esplus_refuse(large);
+            return NULL;
+        }
+    }
+
     struct mp_stream_info *info = mp_filter_find_stream_info(parent);
     if (!info || !info->hwdec_devs) {
         if (!esplus_headless())
@@ -320,6 +494,19 @@ static struct mp_decoder *create(struct mp_filter *parent,
             info->hwdec_devs, IMGFMT_ESPLUS, AV_HWDEVICE_TYPE_NONE);
         if (!sink)
             return NULL;
+    }
+
+    // H.264 High 10 / 4:2:2 / 4:4:4 (anime "Hi10P"): Samsung's decoder does not
+    // take them (S95C: prepare failed, error 0xfe6c1008), so FFmpeg decodes them
+    // and mpv draws them.
+    if (!strcmp(codec->codec, "h264")) {
+        int prof = h264_profile(codec);
+        if (prof == 110 || prof == 122 || prof == 244 || prof == 44) {
+            mp_info(parent->log, "esplus: H.264 %s (profile %d): decoded by mpv, not the TV\n",
+                    prof == 110 ? "High 10 (Hi10P)" : prof == 122 ? "High 4:2:2" : "High 4:4:4",
+                    prof);
+            return NULL;
+        }
     }
 
     struct mp_filter *f = mp_filter_create(parent, &vd_esplus_filter);
@@ -348,6 +535,9 @@ static struct mp_decoder *create(struct mp_filter *parent,
         return NULL;
     }
 
+    p->w = w;
+    p->h = h;
+    esplus_own(f->global);
     p->esplus = esplus_get(f->log);
     if (!p->esplus) {
         talloc_free(f);
@@ -394,6 +584,21 @@ static struct mp_decoder *create(struct mp_filter *parent,
         .chroma_location = codec->chroma_location,
         .rotate = codec->rotate,
     };
+    if (!strcmp(codec->codec, "hevc"))
+        hevc_colors(codec, &p->params);
+    // Samsung TVs show HDR10+, not Dolby Vision. Only where the TV shows the video itself
+    // and the picture without Dolby Vision is HDR10.
+    if (codec->dovi && !strcmp(codec->codec, "hevc")) {
+        enum pl_color_transfer trc = codec->color.transfer;
+        if (codec->dv_profile != 7 && codec->dv_profile != 8) {
+            MP_INFO(p, "Dolby Vision profile %d: no HDR10+ from it (no HDR10 picture inside)\n",
+                    codec->dv_profile);
+        } else if (trc != PL_COLOR_TRC_UNKNOWN && trc != PL_COLOR_TRC_PQ) {
+            MP_INFO(p, "Dolby Vision over a picture that is not HDR10: no HDR10+ from it\n");
+        } else {
+            p->hdr10p = esplus_hdr10p_new(p->log, codec->dv_profile);
+        }
+    }
     MP_VERBOSE(p, "%s %dx%d on the hardware video plane\n", codec->codec, w, h);
     return &p->public;
 }

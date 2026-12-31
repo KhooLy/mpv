@@ -43,6 +43,11 @@
 #include "config.h"
 
 #include "video/fmt-conversion.h"
+#if HAVE_TIZEN_ESPLUS
+#include "video/out/opengl/tbm_dr.h"
+#include "video/out/tizen_memory.h"
+
+#endif
 
 #include "filters/f_decoder_wrapper.h"
 #include "filters/filter_internal.h"
@@ -346,6 +351,7 @@ typedef struct lavc_ctx {
     bool dr_failed;
     struct mp_image_pool *dr_pool;
     int dr_imgfmt, dr_w, dr_h, dr_stride_align;
+    int dr_made;
 
     struct mp_decoder public;
 } vd_ffmpeg_ctx;
@@ -1660,9 +1666,9 @@ static int get_buffer2_direct(AVCodecContext *avctx, AVFrame *pic, int flags)
 
     // (For simplicity, we realloc on any parameter change, instead of trying
     // to be clever.)
-    if (stride_align != p->dr_stride_align || w != p->dr_w || h != p->dr_h ||
-        imgfmt != p->dr_imgfmt)
-    {
+    bool other_size = stride_align != p->dr_stride_align || w != p->dr_w ||
+                      h != p->dr_h || imgfmt != p->dr_imgfmt;
+    if (other_size) {
         mp_image_pool_clear(p->dr_pool);
         p->dr_imgfmt = imgfmt;
         p->dr_w = w;
@@ -1677,6 +1683,9 @@ static int get_buffer2_direct(AVCodecContext *avctx, AVFrame *pic, int flags)
         bool host_cached = p->opts->dr == -1; // auto
         int dr_flags = host_cached ? VO_DR_FLAG_HOST_CACHED : 0;
         MP_DBG(p, "Allocating new%s DR image...\n", host_cached ? " (host-cached)" : "");
+#if HAVE_TIZEN_ESPLUS
+        tbm_dr_make_ahead(vd->log, other_size);
+#endif
         img = vo_get_image(p->vo, imgfmt, w, h, stride_align, dr_flags);
         if (!img) {
             MP_DBG(p, "...failed..\n");
@@ -1688,6 +1697,23 @@ static int get_buffer2_direct(AVCodecContext *avctx, AVFrame *pic, int flags)
         // dealing with magic ourselves. (Normally this never fails.)
         mp_image_pool_add(p->dr_pool, img);
         img = mp_image_pool_get_no_alloc(p->dr_pool, imgfmt, w, h);
+#if HAVE_TIZEN_ESPLUS
+        // About 35 are needed, and the last ones were made seconds after the start. Each takes
+        // up to 54 ms under a lock of libtbm, and the picture on its way to the screen came too
+        // late. So nine at a time, when nothing moves yet: the first picture needs six or seven.
+        p->dr_made = other_size ? 1 : p->dr_made + 1;
+        int all = esplus_memory_for(170 << 20) / MPMAX(w * h * 3, 1) + 9;
+        if (HAVE_TIZEN_ESPLUS) {
+            for (int n = 0; n < 8 && p->dr_made < all; n++) {
+                tbm_dr_make_ahead(vd->log, false);
+                struct mp_image *more = vo_get_image(p->vo, imgfmt, w, h, stride_align, dr_flags);
+                if (!more)
+                    break;
+                mp_image_pool_add(p->dr_pool, more);
+                p->dr_made++;
+            }
+        }
+#endif
         if (!img)
             goto fallback;
     }
@@ -1888,6 +1914,11 @@ static int decode_frame(struct mp_filter *vd)
     mpi->pkt_duration = mp_pts_from_av(ctx->pic->duration, &ctx->codec_timebase);
 
     av_frame_unref(ctx->pic);
+
+#if HAVE_TIZEN_ESPLUS
+    if (!ctx->use_hwdec && mpi->planes[0])
+        tbm_dr_hand_over(mpi->planes[0], vd->log);
+#endif
 
     MP_TARRAY_APPEND(ctx, ctx->delay_queue, ctx->num_delay_queue, mpi);
     return ret;

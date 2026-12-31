@@ -490,6 +490,19 @@ typedef enum mpv_render_param_type {
      * Ignored with MPV_RENDER_API_TYPE_SW.
      */
     MPV_RENDER_PARAM_RENDERER = 27,
+    /**
+     * Fluxa: for mpv_render_context_get_info(), int64_t*: the target time of the
+     * picture that mpv_render_context_render() drew last, 0 if that was no new
+     * timed one. A picture can come between the question for the next one
+     * (MPV_RENDER_PARAM_NEXT_FRAME_INFO) and the drawing.
+     */
+    MPV_RENDER_PARAM_FLUXA_DRAWN_TIME = 1002,
+    /**
+     * Fluxa: no data. Draws what the next frame needs besides its target (its
+     * subtitles), for when no target is free yet. Returns 1 if there was something
+     * to draw. mpv_render_context_set_parameter() only, on the thread that renders.
+     */
+    MPV_RENDER_PARAM_FLUXA_PREPARE = 1002,
 } mpv_render_param_type;
 
 typedef enum mpv_render_transfer {

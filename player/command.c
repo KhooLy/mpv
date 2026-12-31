@@ -69,6 +69,9 @@
 #include "common/global.h"
 #include "video/dovi_stats.h"
 #include "video/out/vo.h"
+#if HAVE_TIZEN_ESPLUS
+#include "video/out/tizen_esplus.h"
+#endif
 #include "video/csputils.h"
 #include "video/hwdec.h"
 #include "audio/aframe.h"
@@ -898,6 +901,8 @@ static const char *audio_reason(struct MPContext *mpctx, const char *mode,
     if (strcmp(mode, "passthrough") == 0)
         return "output accepts this codec";
     if (strcmp(mode, "transcode") == 0) {
+        if (!ao_c->transcode)
+            return "encoded by an audio filter";
         if (mpctx->opts->audio_ac3_transcode != 2)
             return "forced by audio-ac3-transcode";
         if (ao_c->caps.max_channels <= 2)
@@ -914,6 +919,26 @@ static const char *audio_reason(struct MPContext *mpctx, const char *mode,
         return "output accepts no compressed audio";
     return "multichannel PCM";
 }
+
+#if HAVE_TIZEN_ESPLUS
+static int mp_property_tizen_video(void *ctx, struct m_property *prop,
+                                   int action, void *arg)
+{
+    bool hdr10plus;
+    if (!esplus_on_tv_plane(&hdr10plus))
+        return M_PROPERTY_UNAVAILABLE;
+    if (action == M_PROPERTY_GET_TYPE) {
+        *(struct m_option *)arg = (struct m_option){.type = CONF_TYPE_NODE};
+        return M_PROPERTY_OK;
+    }
+    if (action != M_PROPERTY_GET)
+        return M_PROPERTY_NOT_IMPLEMENTED;
+    struct mpv_node *res = arg;
+    node_init(res, MPV_FORMAT_NODE_MAP, NULL);
+    node_map_add_flag(res, "hdr10-plus", hdr10plus);
+    return M_PROPERTY_OK;
+}
+#endif
 
 static int mp_property_audio_status(void *ctx, struct m_property *prop,
                                     int action, void *arg)
@@ -934,8 +959,10 @@ static int mp_property_audio_status(void *ctx, struct m_property *prop,
     int rate, format;
     struct mp_chmap ch;
     ao_get_format(mpctx->ao, &rate, &format, &ch);
-    bool transcoding = ao_c->transcode && af_fmt_is_spdif(format);
-    const char *mode = strncmp(dec, "spdif_", 6) == 0 ? "passthrough" :
+    bool passthrough = strncmp(dec, "spdif_", 6) == 0;
+    // Also by an encoder in --af, not only by --audio-ac3-transcode.
+    bool transcoding = af_fmt_is_spdif(format) && !passthrough;
+    const char *mode = passthrough ? "passthrough" :
                        transcoding ? "transcode" : "decode";
 
     struct mpv_node *res = arg;
@@ -949,7 +976,8 @@ static int mp_property_audio_status(void *ctx, struct m_property *prop,
 
     node_map_add_string(res, "mode", mode);
     if (transcoding)
-        node_map_add_string(res, "transcode-codec", ao_c->transcode);
+        node_map_add_string(res, "transcode-codec",
+                            format == AF_FORMAT_S_EAC3 ? "eac3" : "ac3");
     node_map_add_string(res, "decoder", dec);
     node_map_add_string(res, "reason", audio_reason(mpctx, mode, c->channels.num));
     node_map_add_flag(res, "passthrough-failed", ao_c->spdif_failed);
@@ -3848,6 +3876,17 @@ static int mp_property_fps(void *ctx, struct m_property *prop,
     return m_property_float_ro(action, arg, fps);
 }
 
+/// Video fps by the times of its pictures (RO), once decided
+static int mp_property_film_fps(void *ctx, struct m_property *prop,
+                                int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    double fps = mpctx->vo_chain ? mpctx->vo_chain->film_rate : 0;
+    if (fps <= 0)
+        return M_PROPERTY_UNAVAILABLE;
+    return m_property_double_ro(action, arg, fps);
+}
+
 static int mp_property_display_mode_hint(void *ctx, struct m_property *prop,
                                          int action, void *arg)
 {
@@ -4134,6 +4173,106 @@ static int mp_property_sub_lines(void *ctx, struct m_property *prop,
     }
     }
     return M_PROPERTY_NOT_IMPLEMENTED;
+}
+
+static bool signs_only(const char *title, bool forced)
+{
+    return forced || (title && (strcasestr(title, "sign") || strcasestr(title, "song")));
+}
+
+static char *ass_time(void *ctx, double t)
+{
+    int cs = MPMAX(0, (int) lrint(t * 100));
+    return talloc_asprintf(ctx, "%d:%02d:%02d.%02d", cs / 360000, cs / 6000 % 60,
+                           cs / 100 % 60, cs % 100);
+}
+
+// Without tags, and with line breaks as such.
+static bstr ass_plain(void *ctx, bstr raw)
+{
+    char *plain = talloc_array(ctx, char, raw.len + 1);
+    size_t len = 0;
+    bool tag = false;
+    for (size_t k = 0; k < raw.len; k++) {
+        char ch = raw.start[k];
+        if (ch == '{' || ch == '}') {
+            tag = ch == '{';
+        } else if (!tag && ch == '\\' && k + 1 < raw.len && strchr("Nnh", raw.start[k + 1])) {
+            plain[len++] = raw.start[++k] == 'h' ? ' ' : '\n';
+        } else if (!tag) {
+            plain[len++] = ch;
+        }
+    }
+    plain[len] = '\0';
+    return (bstr) {plain, len};
+}
+
+// What is said, like sub-lines but only from a minute ago to as far as the demuxer has read,
+// and without signs and songs. If the subtitles are off or have signs only, a full track of
+// the file tells it. Nothing is loaded for it.
+static int mp_property_spoken_lines(void *ctx, struct m_property *prop, int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    struct track *on = mpctx->current_track[0][STREAM_SUB];
+    if (on && signs_only(on->title, on->forced_track))
+        on = NULL;
+    // These may be long lists: not while a video plays.
+    if (on && on->d_sub && !(on->stream && on->stream->passed))
+        return mpctx->paused ? mp_property_sub_lines(ctx, prop, action, arg) : M_PROPERTY_UNAVAILABLE;
+    if (action == M_PROPERTY_GET_TYPE) {
+        *(struct m_option *)arg = (struct m_option){.type = CONF_TYPE_NODE};
+        return M_PROPERTY_OK;
+    }
+    if (action != M_PROPERTY_GET && action != M_PROPERTY_GET_NODE)
+        return M_PROPERTY_NOT_IMPLEMENTED;
+
+    void *tmp = talloc_new(NULL);
+    struct passed_line *lines = NULL;
+    int num = 0;
+    bool ass = false;
+    double from = get_playback_time(mpctx);
+    from = from == MP_NOPTS_VALUE ? 0 : from - 60;
+    if (on) {
+        num = demux_get_passed(on->stream, tmp, &lines);
+        ass = !strcmp(on->stream->codec->codec, "ass");
+    }
+    for (int english = 1; english >= 0 && !num; english--) {
+        for (int n = 0; n < mpctx->num_tracks && !num; n++) {
+            struct track *t = mpctx->tracks[n];
+            if (t->type != STREAM_SUB || !t->stream || signs_only(t->title, t->forced_track) ||
+                (english && !bstr_case_startswith(bstr0(t->lang), bstr0("en"))))
+                continue;
+            num = demux_get_passed(t->stream, tmp, &lines);
+            ass = t->stream->codec->codec && !strcmp(t->stream->codec->codec, "ass");
+        }
+    }
+    struct mpv_node *node = arg;
+    node_init(node, MPV_FORMAT_NODE_ARRAY, NULL);
+    for (int i = 0; i < num; i++) {
+        if (lines[i].end < from)
+            continue;
+        bstr text = bstr0(lines[i].text), skip;
+        char *full = NULL;
+        if (ass) {      // number, layer, style, name, three margins, effect, text
+            bstr layer;
+            bstr_split_tok(text, ",", &skip, &text);
+            bstr_split_tok(text, ",", &layer, &text);
+            full = talloc_asprintf(tmp, "Dialogue: %.*s,%s,%s,%.*s", BSTR_P(layer),
+                                   ass_time(tmp, lines[i].start), ass_time(tmp, lines[i].end),
+                                   BSTR_P(text));
+            for (int k = 0; k < 6; k++)
+                bstr_split_tok(text, ",", &skip, &text);
+            text = ass_plain(tmp, text);
+        }
+        struct mpv_node *entry = node_array_add(node, MPV_FORMAT_NODE_MAP);
+        node_map_add_string(entry, "text", bstrto0(tmp, text));
+        node_map_add_double(entry, "start", lines[i].start);
+        node_map_add_double(entry, "end", lines[i].end);
+        if (full)
+            node_map_add_string(entry, "ass-full", full);
+    }
+    talloc_free(tmp);
+    return M_PROPERTY_OK;
 }
 
 static int mp_property_playlist_current_pos(void *ctx, struct m_property *prop,
@@ -5326,6 +5465,7 @@ static const struct m_property mp_properties_base[] = {
     {"current-vo", mp_property_vo},
     {"current-gpu-context", mp_property_gpu_context},
     {"container-fps", mp_property_fps},
+    {"film-fps", mp_property_film_fps},
     {"display-mode-hint", mp_property_display_mode_hint},
     {"estimated-vf-fps", mp_property_vf_fps},
     {"video-aspect-override", mp_property_video_aspect_override},
@@ -5335,6 +5475,9 @@ static const struct m_property mp_properties_base[] = {
     {"hwdec-dolby-vision-current", mp_property_hwdec_dolby_vision_current},
     {"dolby-vision-status", mp_property_dovi_status},
     {"audio-status", mp_property_audio_status},
+#if HAVE_TIZEN_ESPLUS
+    {"tizen-video", mp_property_tizen_video},
+#endif
     {"dolby-vision-summary", mp_property_dovi_summary},
     {"hwdec-interop", mp_property_hwdec_interop},
 
@@ -5382,6 +5525,8 @@ static const struct m_property mp_properties_base[] = {
     {"secondary-sub-end", mp_property_sub_end,
         .priv = (void *)&(const int){1}},
     {"sub-lines", mp_property_sub_lines,
+        .priv = (void *)&(const int){0}},
+    {"spoken-lines", mp_property_spoken_lines,
         .priv = (void *)&(const int){0}},
     {"secondary-sub-lines", mp_property_sub_lines,
         .priv = (void *)&(const int){1}},

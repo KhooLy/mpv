@@ -410,6 +410,11 @@ Playback Control
     :yes:      Use precise seeks whenever possible.
     :always:   Same as ``yes`` (for compatibility).
 
+``--seek-keyframes=<yes|no>``
+    Jumps in Matroska files land on the nearest keyframe, also those that ask for an
+    exact time (default: yes with Tizen's player, no elsewhere). Without it the TV's
+    decoder can need seconds to get from the keyframe to the time asked for.
+
 ``--hr-seek-demuxer-offset=<seconds>``
     This option exists to work around failures to do precise seeks (as in
     ``--hr-seek``) caused by bugs or limitations in the demuxers for some file
@@ -4590,6 +4595,11 @@ Demuxer
     impression about how much data the backbuffer contains.
 
     See ``--list-options`` for defaults and value range.
+
+``--demuxer-spare-back-secs=<seconds>``
+    Keep more than this many seconds of past data only while the system has
+    memory to spare, which is an eighth of all memory (default: 0, always keep
+    what ``--demuxer-max-back-bytes`` allows). Only known on Tizen TVs.
 
 ``--demuxer-donate-buffer=<yes|no>``
     Whether to let the back buffer use part of the forward buffer (default: yes).

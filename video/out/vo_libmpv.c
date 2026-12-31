@@ -25,6 +25,7 @@
 #include "common/global.h"
 #include "player/client.h"
 
+#include "config.h"
 #include "libmpv.h"
 
 #if HAVE_MACOS_COCOA_CB
@@ -90,6 +91,7 @@ struct mpv_render_context {
     int64_t expected_flip_count;    // next vsync event for next_frame
     bool redrawing;                 // next_frame was a redraw request
     int64_t flip_count;
+    int64_t drawn_time;             // target time of the last picture drawn, 0 if it was not new
     struct vo_frame *cur_frame;
     struct mp_image_params img_params;
     int vp_w, vp_h;
@@ -408,6 +410,7 @@ int mpv_render_context_render(mpv_render_context *ctx, mpv_render_param *params)
 
     struct vo_frame *frame = ctx->next_frame;
     int64_t wait_present_count = ctx->present_count;
+    ctx->drawn_time = frame && frame->current && !frame->redraw && !frame->repeat ? frame->pts : 0;
     if (frame) {
         ctx->next_frame = NULL;
         if (!(frame->redraw || !frame->current))
@@ -475,6 +478,19 @@ uint64_t mpv_render_context_update(mpv_render_context *ctx)
 int mpv_render_context_set_parameter(mpv_render_context *ctx,
                                      mpv_render_param param)
 {
+    if (param.type == MPV_RENDER_PARAM_FLUXA_PREPARE) {
+        if (!ctx->renderer->fns->prepare)
+            return MPV_ERROR_NOT_IMPLEMENTED;
+        mp_mutex_lock(&ctx->lock);
+        // What is still to be set up is left to mpv_render_context_render().
+        bool ready = ctx->next_frame && !ctx->need_resize && !ctx->need_reconfig &&
+                     !ctx->need_reset && !ctx->need_update_external;
+        struct vo_frame *frame = ready ? vo_frame_ref(ctx->next_frame) : NULL;
+        mp_mutex_unlock(&ctx->lock);
+        bool drew = frame && ctx->renderer->fns->prepare(ctx->renderer, frame);
+        talloc_free(frame);
+        return drew;
+    }
     return ctx->renderer->fns->set_parameter(ctx->renderer, param);
 }
 
@@ -485,6 +501,10 @@ int mpv_render_context_get_info(mpv_render_context *ctx,
     mp_mutex_lock(&ctx->lock);
 
     switch (param.type) {
+    case MPV_RENDER_PARAM_FLUXA_DRAWN_TIME:
+        *(int64_t *)param.data = ctx->drawn_time;
+        res = 0;
+        break;
     case MPV_RENDER_PARAM_NEXT_FRAME_INFO: {
         mpv_render_frame_info *info = param.data;
         *info = (mpv_render_frame_info){0};
@@ -496,6 +516,14 @@ int mpv_render_context_get_info(mpv_render_context *ctx,
                 (frame->repeat ? MPV_RENDER_FRAME_INFO_REPEAT : 0) |
                 (frame->display_synced && !frame->redraw ?
                     MPV_RENDER_FRAME_INFO_BLOCK_VSYNC : 0);
+            // Bit 32 (Fluxa): the TV shows the video on its own plane, the
+            // picture only carries subtitles. Bit 34: decoded on the processor.
+#if HAVE_TIZEN_ESPLUS
+            if (frame->current && frame->current->imgfmt == IMGFMT_ESPLUS)
+                info->flags |= UINT64_C(1) << 32;
+            else if (frame->current)
+                info->flags |= UINT64_C(1) << 34;
+#endif
             info->target_time = frame->pts;
         }
         res = 0;

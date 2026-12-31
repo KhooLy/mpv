@@ -23,6 +23,8 @@ enum sd_ctrl {
     SD_CTRL_RESET_SOFT,
     SD_CTRL_UPDATE_OPTS,
     SD_CTRL_APPLY_DVDNAV,   // const struct stream_nav_state *
+    SD_CTRL_PREPARE,        // double *, time of the picture that comes first: make its
+                            // subtitles. CONTROL_FALSE: not ready yet
 };
 
 enum sd_text_type {
@@ -71,6 +73,7 @@ struct sd_times sub_get_times(struct dec_sub *sub, double pts);
 struct sub_lines *sub_get_lines(struct dec_sub *sub);
 
 void sub_reset(struct dec_sub *sub);
+void sub_set_late_ok(struct dec_sub *sub);
 void sub_select(struct dec_sub *sub, bool selected);
 void sub_set_recorder_sink(struct dec_sub *sub, struct mp_recorder_sink *sink);
 void sub_set_play_dir(struct dec_sub *sub, int dir);

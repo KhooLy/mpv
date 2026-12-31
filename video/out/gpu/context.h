@@ -105,6 +105,7 @@ struct ra_swapchain {
 struct ra_fbo {
     struct ra_tex *tex;
     bool flip; // rendering needs to be inverted
+    bool yuv;  // the target stores Y, U, V (GL_EXT_YUV_target), not RGB
 
     // Host system's colorspace that it will be interpreting
     // the frame buffer as.

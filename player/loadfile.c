@@ -491,15 +491,17 @@ void reselect_demux_stream(struct MPContext *mpctx, struct track *track,
     double pts = get_current_time(mpctx);
     if (pts != MP_NOPTS_VALUE) {
         pts += get_track_seek_offset(mpctx, track);
-        if (track->type == STREAM_SUB)
-            pts -= 10.0;
+        if (track->type == STREAM_SUB) {
+            // Reading back for lines already on screen stalls the video on the TV.
+            pts -= HAVE_TIZEN_ESPLUS ? 0.0 : 10.0;
+        }
     }
     if (refresh_only) {
         demuxer_refresh_track(track->demuxer, track->stream, pts);
     } else if (track->type == STREAM_SUB && track->demuxer == mpctx->demuxer &&
                track->demuxer->opts->hold_subs)
     {
-        if (track->selected && mpctx->playback_initialized)
+        if (track->selected)
             demuxer_reposition_track(track->demuxer, track->stream, pts);
         else
             demuxer_hold_track(track->demuxer, track->stream);
@@ -2195,7 +2197,8 @@ static void play_current_file(struct MPContext *mpctx)
 
     update_internal_pause_state(mpctx);
 
-    mpctx->error_playing = 0;
+    if (mpctx->stop_play != PT_ERROR) // the video was refused, see reinit_video_chain_src()
+        mpctx->error_playing = 0;
     mpctx->in_playloop = true;
     while (!mpctx->stop_play)
         run_playloop(mpctx);

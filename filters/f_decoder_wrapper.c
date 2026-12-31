@@ -39,7 +39,10 @@
 #include "demux/packet.h"
 #include "demux/packet_pool.h"
 #if HAVE_TIZEN_ESPLUS
+#include <dirent.h>
+#include <sys/resource.h>
 #include "video/out/tizen_esplus.h"
+#include "video/out/tizen_memory.h"
 #endif
 #if HAVE_WEBOS_STARFISH
 #include "video/out/webos_starfish.h"
@@ -262,6 +265,8 @@ struct priv {
     bool attached_picture;
     bool pts_reset;
     int attempt_framedrops; // try dropping this many frames
+    bool queue_set;         // the queue's limits, since the last jump
+    int64_t framedrop_logged; // last log of mpv's own decoder framedrop
     int dropped_frames; // total frames _probably_ dropped
     int extra_hw_frames; // extra surfaces retained outside the decoder
 
@@ -362,6 +367,21 @@ static void reset_decoder(struct priv *p)
         mp_filter_reset(p->decoder->f);
 }
 
+#if HAVE_TIZEN_ESPLUS
+extern const struct m_sub_options ao_conf;
+
+// Not for an instance that writes its sound to a file or drops it (the app reads
+// subtitles and speech ahead that way): the TV's player would wait for that sound.
+static bool sound_for_tv(struct mpv_global *global)
+{
+    struct ao_opts *opts = mp_get_config_group(NULL, global, &ao_conf);
+    struct m_obj_settings *list = opts->audio_driver_list;
+    bool r = !list || !list[0].name || !list[0].name[0] || !strcmp(list[0].name, "esplus");
+    talloc_free(opts);
+    return r;
+}
+#endif
+
 static void decf_reset(struct mp_filter *f)
 {
     struct priv *p = f->priv;
@@ -375,6 +395,8 @@ static void decf_reset(struct mp_filter *f)
     p->attempt_framedrops = 0;
     p->dropped_frames = 0;
     mp_mutex_unlock(&p->cache_lock);
+
+    p->queue_set = false;
 
     p->coverart_returned = 0;
     p->eof_output = false;
@@ -596,6 +618,8 @@ static bool reinit_decoder(struct priv *p)
             update_cached_values(p);
             return true;
         }
+        if (esplus_refused())
+            return false;
     }
 #endif
 
@@ -694,7 +718,7 @@ static bool reinit_decoder(struct priv *p)
     update_cached_values(p);
 
 #if HAVE_TIZEN_ESPLUS
-    if (p->codec->type == STREAM_AUDIO)
+    if (p->codec->type == STREAM_AUDIO && sound_for_tv(p->decf->global))
         esplus_expect(ESPLUS_AUDIO, !!p->decoder);
 #endif
 
@@ -783,6 +807,22 @@ int mp_decoder_wrapper_get_frames_dropped(struct mp_decoder_wrapper *d)
     return res;
 }
 
+// Decoded frames waiting in the output queue (vd-queue), or -1 without one.
+int mp_decoder_wrapper_get_queued_frames(struct mp_decoder_wrapper *d)
+{
+    struct priv *p = d->f->priv;
+    if (!p->queue)
+        return -1;
+    return mp_async_queue_get_frames(p->queue);
+}
+
+// Whether the output queue is full (vd-queue), so waiting gains nothing.
+bool mp_decoder_wrapper_queue_full(struct mp_decoder_wrapper *d)
+{
+    struct priv *p = d->f->priv;
+    return p->queue && mp_async_queue_is_full(p->queue);
+}
+
 double mp_decoder_wrapper_get_container_fps(struct mp_decoder_wrapper *d)
 {
     struct priv *p = d->f->priv;
@@ -790,6 +830,20 @@ double mp_decoder_wrapper_get_container_fps(struct mp_decoder_wrapper *d)
     double res = p->fps;
     thread_unlock(p);
     return res;
+}
+
+void mp_decoder_wrapper_set_container_fps(struct mp_decoder_wrapper *d, double fps)
+{
+    struct priv *p = d->f->priv;
+    thread_lock(p);
+    p->fps = fps;
+    thread_unlock(p);
+}
+
+bool mp_decoder_wrapper_is_fps_forced(struct mp_decoder_wrapper *d)
+{
+    struct priv *p = d->f->priv;
+    return p->opts->fps_override > 0;
 }
 
 void mp_decoder_wrapper_set_spdif_flag(struct mp_decoder_wrapper *d, bool spdif)
@@ -1178,6 +1232,21 @@ static bool is_new_segment(struct priv *p, struct mp_frame frame)
            (p->play_dir < 0 && pkt->back_restart && p->packet_fed);
 }
 
+#if HAVE_TIZEN_ESPLUS
+static void update_queue_config(struct priv *p);
+
+// At the first packet after a jump of a video that mpv decodes: the queue's limits may be
+// others by now, they depend on the TV's free memory.
+static void jumped(struct priv *p)
+{
+    if (p->queue_set || !p->queue || p->header->type != STREAM_VIDEO ||
+        p->start_pts != MP_NOPTS_VALUE || !esplus_sound_only())
+        return;
+    p->queue_set = true;
+    update_queue_config(p);
+}
+#endif
+
 static void feed_packet(struct priv *p)
 {
     if (!p->decoder || !mp_pin_in_needs_data(p->decoder->f->pins[0]))
@@ -1227,9 +1296,16 @@ static void feed_packet(struct priv *p)
         int framedrop_type = 0;
 
         mp_mutex_lock(&p->cache_lock);
-        if (p->attempt_framedrops)
-            framedrop_type = 1;
+        int attempt = p->attempt_framedrops;
         mp_mutex_unlock(&p->cache_lock);
+        if (attempt) {
+            framedrop_type = 1;
+            int64_t now = mp_time_ns();
+            if (now - p->framedrop_logged > MP_TIME_S_TO_NS(5)) {
+                MP_INFO(p, "decoder framedrop requested: %d behind\n", attempt);
+                p->framedrop_logged = now;
+            }
+        }
 
         if (start_pts != MP_NOPTS_VALUE && packet && p->play_dir > 0 &&
             packet->pts < start_pts - .005 && !p->has_broken_packet_pts)
@@ -1240,6 +1316,11 @@ static void feed_packet(struct priv *p)
 
     if (!p->dec_dispatch && p->public.recorder_sink)
         mp_recorder_feed_packet(p->public.recorder_sink, packet);
+
+#if HAVE_TIZEN_ESPLUS
+    if (packet)
+        jumped(p);
+#endif
 
     double pkt_pts = packet ? packet->pts : MP_NOPTS_VALUE;
     double pkt_dts = packet ? packet->dts : MP_NOPTS_VALUE;
@@ -1414,6 +1495,18 @@ static void update_queue_config(struct priv *p)
         .max_samples = p->queue_opts->max_samples,
         .max_duration = p->queue_opts->max_duration,
     };
+#if HAVE_TIZEN_ESPLUS
+    // Pictures of a decoder on the CPU: 1080p with 10 bits has 6 MB each, and those that
+    // the GPU reads in place cannot be swapped out. 170 MB are a second and more of it, on
+    // the TV this was made on; a TV with less memory keeps less, but never fewer than
+    // playback starts with. (The TV's own decoder keeps its pictures itself.)
+    if (p->header->type == STREAM_VIDEO && p->codec)
+    {
+        int64_t least = (ESPLUS_JUMP_LEAD + 2) * (int64_t)p->codec->disp_w * p->codec->disp_h * 7 / 2;
+        int64_t most = MPMAX(least, (int64_t)esplus_memory_for(170 << 20));
+        cfg.max_bytes = MPMIN(cfg.max_bytes, most);
+    }
+#endif
     mp_async_queue_set_config(p->queue, cfg);
 }
 
@@ -1502,7 +1595,8 @@ static void public_f_destroy(struct mp_filter *f)
     mp_filter_free_children(f);
 
 #if HAVE_TIZEN_ESPLUS
-    if (p->codec && p->codec->type == STREAM_AUDIO && !p->is_group)
+    if (p->codec && p->codec->type == STREAM_AUDIO && !p->is_group &&
+        sound_for_tv(f->global))
         esplus_expect(ESPLUS_AUDIO, false);
 #endif
 #if HAVE_WEBOS_STARFISH

@@ -21,8 +21,14 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include <assert.h>
+#include <stdatomic.h>
+#include <stdlib.h>
 
 #include "config.h"
+#if HAVE_TIZEN_ESPLUS
+#include <sys/mman.h>
+#include "video/out/tizen_memory.h"
+#endif
 
 #include <ass/ass.h>
 #include <ass/ass_types.h>
@@ -30,13 +36,25 @@
 #include <subrandr/subrandr.h>
 #endif
 
+#include <libavutil/mem.h>
+
 #include "common/common.h"
+#include "osdep/threads.h"
+#include "osdep/timer.h"
 #include "packer.h"
 #include "img_convert.h"
 #include "osd.h"
 #include "video/out/bitmap_packer.h"
 #include "video/mp_image.h"
 #include "video/mp_image_pool.h"
+
+// Memory of finished pictures, kept for the next ones.
+#define KEEP_BLOCKS 128
+#if HAVE_TIZEN_ESPLUS
+#define KEEP_BYTES esplus_memory_for(48 << 20) // at most this much unused
+#else
+#define KEEP_BYTES (48 << 20)
+#endif
 
 struct mp_sub_packer {
     struct sub_bitmap *cached_parts; // only for the array memory
@@ -47,16 +65,562 @@ struct mp_sub_packer {
     bool cached_subs_valid;
     struct sub_bitmap rgba_imgs[MP_SUB_BB_LIST_MAX];
     struct bitmap_packer *packer;
+    // Flat blocks left out (mp_sub_packer_set_sparse).
+    bool sparse;
+    struct packed_src *srcs;    // the images the cached parts were cut from
+    int num_srcs;
+    struct small_src *small;    // for each cached part
+    int lost;                   // frames that could not be packed
+    bool store;                 // memory from the store below
 };
+
+// A part of an image that libass left small: copied as it is and enlarged by the graphics
+// chip, which does what libass would have done, with a fraction of the bytes.
+struct small_src {
+    const struct ass_image *img;    // NULL: an ordinary part
+    int x, y;                       // in its small pixels
+};
+
+struct packed_src {
+    uint64_t id;
+    int w, h, x, y;
+    int first, num;             // its parts in cached_parts
+};
+
+// All packers share it: the threads that render ahead make dozens of pictures of
+// up to 4 MB, of a different size each. Fresh memory for each of them was 1300 page
+// faults a picture, and those hold up every other thread that needs the memory map.
+static struct {
+    mp_mutex lock;
+    int packers;
+    struct block { uint8_t *mem; size_t size; bool used; } b[KEEP_BLOCKS];
+} mem = {.lock = MP_STATIC_MUTEX_INITIALIZER};
+
+
+static void trim_blocks(size_t most)
+{
+    size_t idle = 0;
+    for (int n = 0; n < KEEP_BLOCKS; n++) {
+        struct block *b = &mem.b[n];
+        if (!b->mem || b->used)
+            continue;
+        idle += b->size;
+        if (idle > most) {
+            idle -= b->size;
+            av_free(b->mem);
+            *b = (struct block){0};
+        }
+    }
+}
+
+#if HAVE_TIZEN_ESPLUS
+// The threads that render ahead only get what is left of the processor. Every new page
+// takes the process's memory map, and one of them that is pushed off its core just then
+// keeps it: the next one that maps memory waits for that thread, and all others, the
+// drawing thread among them, wait behind it. A sign that appears at once needs 20000
+// new pages in two seconds. So a thread of ordinary priority makes the pages, in one
+// piece of addresses that is mapped once: after that the map never changes for it.
+#define STORE_UNIT  (64 << 10)
+#define STORE_UNITS 4096        // 256 MB of addresses, half if there is no room
+#define STORE_PAGE  4096
+enum { UNIT_NONE, UNIT_WANTED, UNIT_MADE };
+static struct {                 // mem.lock
+    bool tried;
+    uint8_t *base;
+    int units;
+    mp_cond wake, made;
+    bool used[STORE_UNITS];
+    uint8_t state[STORE_UNITS];
+    uint16_t len[STORE_UNITS];  // of the picture that starts here
+    int num_wanted, num_idle;   // idle: made and not used
+    int num_used, most_used;    // most: since the last look at the free memory
+    int most_idle;              // while memory is low, else -1
+    int64_t looked;
+} store = {.most_idle = -1};
+
+#define LOOK_NS MP_TIME_S_TO_NS(5)
+
+static int store_most_idle(void)
+{
+    int most = mem.packers ? KEEP_BYTES / STORE_UNIT : 0;
+    return store.most_idle < 0 ? most : MPMIN(most, store.most_idle);
+}
+
+// When the TV is short of memory, only what the last seconds needed is kept: the
+// system would push the rest out anyway, and fetch it back when a frame wants it.
+static void store_look(void)
+{
+    int needed = store.most_used - store.num_used;
+    store.most_used = store.num_used;
+    mp_mutex_unlock(&mem.lock);
+    bool low = esplus_memory_low();
+    mp_mutex_lock(&mem.lock);
+    store.most_idle = low ? MPMAX(needed, 0) + (2 << 20) / STORE_UNIT : -1;
+    store.looked = mp_time_ns();
+}
+
+static MP_THREAD_VOID store_thread(void *arg)
+{
+    mp_thread_set_name("sub/memory");
+    mp_mutex_lock(&mem.lock);
+    for (;;) {
+        if (store.num_wanted) {
+            int n = 0;
+            while (store.state[n] != UNIT_WANTED)
+                n++;
+            mp_mutex_unlock(&mem.lock);
+            volatile uint8_t *at = store.base + n * (size_t)STORE_UNIT;
+            for (int i = 0; i < STORE_UNIT; i += STORE_PAGE)
+                at[i] = 0;
+            mp_mutex_lock(&mem.lock);
+            store.state[n] = UNIT_MADE;
+            if (!--store.num_wanted)
+                mp_cond_broadcast(&store.made);
+        } else if (store.num_idle > store_most_idle()) {
+            // Give back from the far end; that only reads the memory map.
+            int end = store.units;
+            while (store.used[end - 1] || store.state[end - 1] != UNIT_MADE)
+                end--;
+            int most = MPMIN(store.num_idle - store_most_idle(), 16), n = end;
+            while (n > 0 && end - n < most && !store.used[n - 1] &&
+                   store.state[n - 1] == UNIT_MADE)
+                store.used[--n] = true;
+            store.num_idle -= end - n;
+            mp_mutex_unlock(&mem.lock);
+            madvise(store.base + n * (size_t)STORE_UNIT, (end - n) * (size_t)STORE_UNIT,
+                    MADV_DONTNEED);
+            mp_mutex_lock(&mem.lock);
+            for (int i = n; i < end; i++) {
+                store.used[i] = false;
+                store.state[i] = UNIT_NONE;
+            }
+        } else if (store.num_idle <= (2 << 20) / STORE_UNIT) {
+            mp_cond_wait(&store.wake, &mem.lock);
+        } else if (mp_time_ns() - store.looked >= LOOK_NS) {
+            store_look();
+        } else {
+            mp_cond_timedwait(&store.wake, &mem.lock, LOOK_NS);
+        }
+    }
+    MP_THREAD_RETURN();
+}
+
+// NULL: no room, or no store.
+static uint8_t *store_get(size_t need, size_t *size)
+{
+    int num = (need + STORE_UNIT - 1) / STORE_UNIT, at = -1;
+    mp_mutex_lock(&mem.lock);
+    // Rather where all pages are there already.
+    for (int pass = 0; pass < 2 && at < 0 && store.base; pass++) {
+        for (int n = 0, run = 0; n < store.units && at < 0; n++) {
+            bool fits = !store.used[n] && (pass || store.state[n] == UNIT_MADE);
+            run = fits ? run + 1 : 0;
+            if (run == num)
+                at = n + 1 - num;
+        }
+    }
+    if (at >= 0) {
+        bool wait = false;
+        for (int n = at; n < at + num; n++) {
+            store.used[n] = true;
+            if (store.state[n] == UNIT_MADE) {
+                store.num_idle--;
+            } else {
+                store.state[n] = UNIT_WANTED;
+                store.num_wanted++;
+                wait = true;
+            }
+        }
+        store.len[at] = num;
+        store.num_used += num;
+        store.most_used = MPMAX(store.most_used, store.num_used);
+        if (wait)
+            mp_cond_signal(&store.wake);
+        for (int n = at; n < at + num; n++) {
+            while (store.state[n] != UNIT_MADE)
+                mp_cond_wait(&store.made, &mem.lock);
+        }
+    }
+    mp_mutex_unlock(&mem.lock);
+    *size = num * (size_t)STORE_UNIT;
+    return at < 0 ? NULL : store.base + at * (size_t)STORE_UNIT;
+}
+
+// mem.lock is held. Whether it was from the store.
+static bool store_done(uint8_t *data)
+{
+    if (!store.base || data < store.base ||
+        data >= store.base + store.units * (size_t)STORE_UNIT)
+        return false;
+    int at = (data - store.base) / STORE_UNIT;
+    for (int n = at; n < at + store.len[at]; n++)
+        store.used[n] = false;
+    // The first ones to be kept: from now on the thread looks at the free memory.
+    bool first = store.num_idle <= (2 << 20) / STORE_UNIT;
+    store.num_idle += store.len[at];
+    store.num_used -= store.len[at];
+    store.len[at] = 0;
+    if (store.num_idle > store_most_idle() ||
+        (first && store.num_idle > (2 << 20) / STORE_UNIT))
+        mp_cond_signal(&store.wake);
+    return true;
+}
+
+#ifdef ASS_NV_API_MEMORY
+// libass draws the shapes with blocks as large, and gives back most of them when a
+// frame is done: both take what the other leaves, and the same limit is for both.
+static void *libass_get(size_t need)
+{
+    size_t size;
+    return store_get(need, &size);
+}
+
+static int libass_give(void *ptr, size_t size)
+{
+    mp_mutex_lock(&mem.lock);
+    bool ours = store_done(ptr);
+    mp_mutex_unlock(&mem.lock);
+    return ours;
+}
+#endif
+
+// Called by a thread of ordinary priority: the new one gets the same.
+static void store_start(void)
+{
+    if (store.tried)
+        return;
+    store.tried = true;
+    size_t size;
+    void *base = MAP_FAILED;
+    for (int n = STORE_UNITS; n >= STORE_UNITS / 2 && base == MAP_FAILED; n /= 2) {
+        store.units = n;
+        size = (n + 1) * (size_t)STORE_UNIT;    // one more to align it
+        base = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    }
+    if (base == MAP_FAILED)
+        return;
+    mp_cond_init(&store.wake);
+    mp_cond_init(&store.made);
+    store.base = (uint8_t *)MP_ALIGN_UP((uintptr_t)base, STORE_UNIT);
+    mp_thread thread;
+    if (mp_thread_create(&thread, store_thread, NULL)) {
+        munmap(base, size);
+        store.base = NULL;
+        return;
+    }
+    mp_thread_detach(thread);
+#ifdef ASS_NV_API_MEMORY
+    ass_nv_set_memory(libass_get, libass_give);
+#endif
+}
+#endif
+
+static void block_done(void *opaque, uint8_t *data)
+{
+    mp_mutex_lock(&mem.lock);
+#if HAVE_TIZEN_ESPLUS
+    if (store_done(data)) {
+        mp_mutex_unlock(&mem.lock);
+        return;
+    }
+#endif
+    for (int n = 0; n < KEEP_BLOCKS; n++) {
+        if (mem.b[n].mem == data) {
+            mem.b[n].used = false;
+            data = NULL;
+            break;
+        }
+    }
+    trim_blocks(mem.packers ? KEEP_BYTES : 0);
+    mp_mutex_unlock(&mem.lock);
+    av_free(data);
+}
+
+static void packer_free(void *ptr)
+{
+    mp_mutex_lock(&mem.lock);
+    if (!--mem.packers) {
+        trim_blocks(0);
+#if HAVE_TIZEN_ESPLUS
+        if (store.base)
+            mp_cond_signal(&store.wake);
+#endif
+    }
+    mp_mutex_unlock(&mem.lock);
+}
 
 // Free with talloc_free().
 struct mp_sub_packer *mp_sub_packer_alloc(void *ta_parent)
 {
     struct mp_sub_packer *p = talloc_zero(ta_parent, struct mp_sub_packer);
+    talloc_set_destructor(p, packer_free);
+    mp_mutex_lock(&mem.lock);
+    mem.packers++;
+#if HAVE_TIZEN_ESPLUS
+    store_start();
+#endif
+    mp_mutex_unlock(&mem.lock);
     p->packer = talloc_zero(p, struct bitmap_packer);
     p->packer->padding = 1; // assume bilinear sampling
     p->pool = mp_image_pool_new(p);
     return p;
+}
+
+// The id of an image's pixels (struct sub_bitmap.id), 0 if libass has none.
+static uint64_t image_id(const ASS_Image *img)
+{
+#ifdef ASS_NV_API_IMAGE_ID
+    return ass_nv_image_id(img);
+#else
+    return 0;
+#endif
+}
+
+// Whether the images are, in order, the bitmaps (id, w, h) of the packed
+// picture of the last call.
+static bool same_bitmaps(struct mp_sub_packer *p, ASS_Image **image_lists,
+                         int num_image_lists)
+{
+    int n = 0;
+    for (int l = 0; l < num_image_lists; l++) {
+        for (struct ass_image *img = image_lists[l]; img; img = img->next) {
+            if (img->w == 0 || img->h == 0)
+                continue;
+            if (n >= p->num_srcs)
+                return false;
+            struct packed_src *s = &p->srcs[n++];
+            uint64_t id = image_id(img);
+            if (!id || id != s->id || img->w != s->w || img->h != s->h)
+                return false;
+        }
+    }
+    return n == p->num_srcs && n > 0;
+}
+
+int mp_sub_packer_take_lost(struct mp_sub_packer *p)
+{
+    int lost = p->lost;
+    p->lost = 0;
+    return lost;
+}
+
+void mp_sub_packer_set_store(struct mp_sub_packer *p, bool on)
+{
+    p->store = on;
+}
+
+// Whether flat blocks of libass images are taken from their map and never read.
+bool mp_sub_packer_uses_map(struct mp_sub_packer *p, int format)
+{
+    return p->sparse && format != SUBBITMAP_BGRA;
+}
+
+void mp_sub_packer_set_sparse(struct mp_sub_packer *p, bool sparse)
+{
+    if (sparse != p->sparse)
+        p->cached_subs_valid = false;
+    p->sparse = sparse;
+}
+
+#define SPARSE_MIN 48       // smaller bitmaps are packed whole
+#define SPARSE_GAP 2        // flat runs up to this many blocks join mixed ones
+#define SPARSE_MAX_COLS 1024
+
+// 0 or 1 if every pixel of the block is 0 or 255, 2 otherwise.
+static int block_class(const uint8_t *p, ptrdiff_t stride, int w, int h)
+{
+    uint64_t any = 0, all = UINT64_MAX;
+    for (int y = 0; y < h; y++, p += stride) {
+        int x = 0;
+        for (; x + 8 <= w; x += 8) {
+            uint64_t v;
+            memcpy(&v, p + x, 8);
+            any |= v;
+            all &= v;
+        }
+        for (; x < w; x++) {
+            any |= p[x];
+            all &= p[x] | ~UINT64_C(0xFF);
+        }
+        if (any && all != UINT64_MAX)
+            return 2;
+    }
+    return !any ? 0 : 1;
+}
+
+struct sparse_run {
+    int x, w, y, h, cls;
+};
+
+static void add_run(struct mp_sub_packer *p, struct sub_bitmaps *res,
+                    const struct ass_image *img, struct sparse_run r)
+{
+    static const uint8_t opaque = 255;
+    MP_TARRAY_GROW(p, p->cached_parts, res->num_parts);
+    MP_TARRAY_GROW(p, p->small, res->num_parts);
+    p->small[res->num_parts] = (struct small_src){0};
+    struct sub_bitmap *b = &p->cached_parts[res->num_parts++];
+    *b = (struct sub_bitmap){
+        .bitmap = r.cls == 1 ? (void *)&opaque
+                             : img->bitmap + r.y * (ptrdiff_t)img->stride + r.x,
+        .stride = r.cls == 1 ? 1 : img->stride,
+        .libass.color = img->color,
+        .w = r.cls == 1 ? 1 : r.w, .h = r.cls == 1 ? 1 : r.h,
+        .dw = r.w, .dh = r.h,
+        .x = img->dst_x + r.x, .y = img->dst_y + r.y,
+    };
+#ifdef ASS_NV_API_SMALL
+    int w, h, by = ass_nv_image_small(img, &w, &h);
+    if (by && r.cls != 1) {
+        int cols, ox, oy;
+        ass_nv_image_flat(img, &cols, &ox, &oy);
+        p->small[res->num_parts - 1] = (struct small_src){img, (r.x + ox) / by, (r.y + oy) / by};
+        b->bitmap = NULL;
+        b->w = r.w / by;
+        b->h = r.h / by;
+    }
+#endif
+}
+
+// Cut the image into 16x16 blocks: empty ones are dropped, opaque ones become
+// quads that stretch one opaque texel (the packer pads it with itself), and
+// only the rest is copied and uploaded. Drawn 1:1 the result has the same
+// pixels. Big signs drawn as shapes are flat almost everywhere.
+static void add_sparse(struct mp_sub_packer *p, struct sub_bitmaps *res,
+                       const struct ass_image *img)
+{
+    int map_cols = 0, ox = 0, oy = 0;
+    const unsigned char *map = NULL;
+#ifdef ASS_NV_API_IMAGE_FLAT
+    map = ass_nv_image_flat(img, &map_cols, &ox, &oy);
+#endif
+    int bx0 = ox >> 4, px = ox & 15;
+    int cols = (img->w + px + 15) >> 4;
+    // With a map the flat blocks may not be written at all (mp_sub_packer_uses_map).
+    if ((!map && (img->w < SPARSE_MIN || img->h < SPARSE_MIN)) || cols > SPARSE_MAX_COLS) {
+        add_run(p, res, img, (struct sparse_run){0, img->w, 0, img->h, 2});
+        return;
+    }
+    uint8_t cls[SPARSE_MAX_COLS];
+    struct sparse_run open[SPARSE_MAX_COLS], next[SPARSE_MAX_COLS];
+    int num_open = 0;
+    int left = 0, right = img->w, top = 0, bottom = img->h;
+#ifdef ASS_NV_API_SMALL
+    int all_w, all_h;
+    if (map && ass_nv_image_small(img, &all_w, &all_h)) {
+        // Whole blocks, also where that is a bit outside of the picture.
+        left = -px;
+        top = -(oy & 15);
+        right = MPMIN(cols * 16 - px, all_w - ox);
+        bottom = MPMIN(MP_ALIGN_UP(img->h + oy, 16), all_h) - oy;
+    }
+#endif
+    for (int y = top, bh; y < bottom; y += bh) {
+        bh = MPMIN(16 - ((y + oy) & 15), bottom - y);
+        if (map) {
+            memcpy(cls, map + ((y + oy) >> 4) * (ptrdiff_t)map_cols + bx0, cols);
+        } else {
+            for (int c = 0; c < cols; c++)
+                cls[c] = block_class(img->bitmap + y * (ptrdiff_t)img->stride + c * 16,
+                                     img->stride, MPMIN(16, img->w - c * 16), bh);
+        }
+        for (int c = 0, e; c < cols; c = e) {
+            for (e = c + 1; e < cols && cls[e] == cls[c];)
+                e++;
+            // 3: another image has it (ASS_NV_API_SMALL 2)
+            if (cls[c] < 2 && e - c <= SPARSE_GAP && c > 0 && e < cols &&
+                cls[c - 1] == 2 && cls[e] == 2)
+                memset(cls + c, 2, e - c);
+        }
+        int o = 0, num = 0;
+        for (int c = 0, e; c < cols; c = e) {
+            for (e = c + 1; e < cols && cls[e] == cls[c];)
+                e++;
+            if (!cls[c] || cls[c] == 3)
+                continue;
+            int x0 = MPMAX(c * 16 - px, left), x1 = MPMIN(e * 16 - px, right);
+            while (o < num_open && open[o].x + open[o].w <= x0)
+                add_run(p, res, img, open[o++]);
+            if (o < num_open && open[o].x == x0 && open[o].w == x1 - x0 &&
+                open[o].cls == cls[c])
+            {
+                next[num] = open[o++];      // goes on below the row above
+                next[num++].h += bh;
+            } else {
+                next[num++] = (struct sparse_run){x0, x1 - x0, y, bh, cls[c]};
+            }
+        }
+        while (o < num_open)
+            add_run(p, res, img, open[o++]);
+        memcpy(open, next, num * sizeof(next[0]));
+        num_open = num;
+    }
+    for (int o = 0; o < num_open; o++)
+        add_run(p, res, img, open[o]);
+}
+
+// Up to a quarter more, so that similar frames share pictures.
+static int img_size(int size, int least)
+{
+    int step = least;
+    while (step * 8 <= size)
+        step *= 2;
+    return MP_ALIGN_UP(size, step);
+}
+
+// A picture of at least this size. New ones are cleared by the system page by page,
+// megabytes for each frame, so those nobody uses any more are taken again.
+static struct mp_image *get_img(struct mp_sub_packer *p, int fmt, int w, int h)
+{
+    w = MP_ALIGN_UP(w, 64);
+    int need = mp_image_get_alloc_size(fmt, w, h, 64);
+    if (need < 0)
+        return NULL;
+    // Room to align the start: av_malloc() gives 16 bytes on ARM, and without it
+    // mp_image_from_buffer() fails and the frame has no subtitles.
+    need += 64;
+    uint8_t *found = NULL;
+    size_t size = 0;
+#if HAVE_TIZEN_ESPLUS
+    if (p->store)
+        found = store_get(need, &size);
+#endif
+    mp_mutex_lock(&mem.lock);
+    int best = -1, room = -1;
+    for (int n = 0; n < KEEP_BLOCKS && !found; n++) {
+        struct block *b = &mem.b[n];
+        if (!b->mem) {
+            room = n;
+        } else if (!b->used && b->size >= need && b->size / 8 <= need &&
+                   (best < 0 || b->size < mem.b[best].size)) {
+            best = n;
+        }
+    }
+    if (best >= 0) {
+        mem.b[best].used = true;
+        found = mem.b[best].mem;
+        size = mem.b[best].size;
+    }
+    mp_mutex_unlock(&mem.lock);
+    if (!found) {
+        size = img_size(need, 64 << 10);
+        found = av_malloc(size);
+        if (!found)
+            return NULL;
+        if (room >= 0) {
+            mp_mutex_lock(&mem.lock);
+            for (room = 0; room < KEEP_BLOCKS && mem.b[room].mem;)
+                room++;
+            if (room < KEEP_BLOCKS)
+                mem.b[room] = (struct block){found, size, true};
+            mp_mutex_unlock(&mem.lock);
+        }
+    }
+    struct mp_image *img = mp_image_from_buffer(fmt, w, h, 64, found, size, NULL, block_done);
+    if (!img)
+        block_done(NULL, found);
+    return img;
 }
 
 static bool pack(struct mp_sub_packer *p, struct sub_bitmaps *res, int imgfmt)
@@ -76,7 +640,10 @@ static bool pack(struct mp_sub_packer *p, struct sub_bitmaps *res, int imgfmt)
     res->packed_h = bb[1].y;
 
     talloc_free(p->cached_img);
-    p->cached_img = mp_image_pool_get(p->pool, imgfmt, p->packer->w, p->packer->h);
+    // As large as what is in it. The packer keeps the size of the largest frame so
+    // far (up to 4096x2048), and frames rendered ahead are kept by the dozen: on a
+    // TV that took 168 MB at once for one busy sign, and everything stalled.
+    p->cached_img = get_img(p, imgfmt, res->packed_w, res->packed_h);
     if (!p->cached_img) {
         packer_reset(p->packer);
         return false;
@@ -84,6 +651,8 @@ static bool pack(struct mp_sub_packer *p, struct sub_bitmaps *res, int imgfmt)
     talloc_steal(p, p->cached_img);
 
     res->packed = p->cached_img;
+    static atomic_uint_least64_t packed_ids;
+    res->packed_id = atomic_fetch_add(&packed_ids, 1) + 1;
 
     for (int n = 0; n < res->num_parts; n++) {
         struct sub_bitmap *b = &res->parts[n];
@@ -177,6 +746,48 @@ static void draw_ass_rgba(unsigned char *src, int src_w, int src_h,
     }
 }
 
+// Busy signs are a thousand pieces of about 20x20 pixels: a call of memcpy() for each row
+// cost more than the bytes. Reads and writes nothing outside of the w pixels.
+static void copy_piece(uint8_t *dst, const uint8_t *src, int w, int h,
+                       ptrdiff_t dst_stride, ptrdiff_t src_stride)
+{
+    if (w > 128) {
+        memcpy_pic(dst, src, w, h, dst_stride, src_stride);
+    } else if (w >= 16) {
+        for (; h > 0; h--, dst += dst_stride, src += src_stride) {
+            for (int x = 0; x + 16 < w; x += 16)
+                memcpy(dst + x, src + x, 16);
+            memcpy(dst + w - 16, src + w - 16, 16);
+        }
+    } else if (w >= 8) {
+        for (; h > 0; h--, dst += dst_stride, src += src_stride) {
+            memcpy(dst, src, 8);
+            memcpy(dst + w - 8, src + w - 8, 8);
+        }
+    } else if (w >= 4) {
+        for (; h > 0; h--, dst += dst_stride, src += src_stride) {
+            memcpy(dst, src, 4);
+            memcpy(dst + w - 4, src + w - 4, 4);
+        }
+    } else if (w > 0) {
+        for (; h > 0; h--, dst += dst_stride, src += src_stride) {
+            dst[0] = src[0];
+            dst[w / 2] = src[w / 2];
+            dst[w - 1] = src[w - 1];
+        }
+    }
+}
+
+// The pieces lie all over the memory: ask for one while the ones before it are copied.
+static inline void fetch_piece(const struct sub_bitmap *b)
+{
+    if (!b->bitmap || b->w > 128)
+        return;
+    const uint8_t *row = b->bitmap;
+    for (int y = 0; y < b->h && y < 32; y++, row += b->stride)
+        __builtin_prefetch(row);
+}
+
 static bool pack_libass(struct mp_sub_packer *p, struct sub_bitmaps *res)
 {
     if (!pack(p, res, IMGFMT_Y8))
@@ -189,7 +800,18 @@ static bool pack_libass(struct mp_sub_packer *p, struct sub_bitmaps *res)
     for (int n = 0; n < res->num_parts; n++) {
         struct sub_bitmap *b = &res->parts[n];
         void *pdata = base + b->src_y * stride + b->src_x;
-        memcpy_pic(pdata, b->bitmap, b->w, b->h, stride, b->stride);
+        if (n + 2 < res->num_parts)
+            fetch_piece(&res->parts[n + 2]);
+#ifdef ASS_NV_API_SMALL
+        struct small_src *s = &p->small[n];
+        if (s->img) {
+            ass_nv_image_small_copy(s->img, s->x, s->y, b->w, b->h, pdata, stride);
+            b->bitmap = pdata;
+            b->stride = stride;
+            continue;
+        }
+#endif
+        copy_piece(pdata, b->bitmap, b->w, b->h, stride, b->stride);
         fill_padding_1(pdata, b->w, b->h, stride, padding);
 
         b->bitmap = pdata;
@@ -266,6 +888,7 @@ static bool pack_rgba(struct mp_sub_packer *p, struct sub_bitmaps *res, int num_
     return true;
 }
 
+#if HAVE_ASS_PICTURES
 static void add_images(struct mp_sub_packer *p, struct sub_bitmaps *res, ASS_Image *img)
 {
     for (; img; img = img->next) {
@@ -284,6 +907,7 @@ static void add_images(struct mp_sub_packer *p, struct sub_bitmaps *res, ASS_Ima
         res->num_parts++;
     }
 }
+#endif
 
 // Pack the contents of image_lists[0] to image_lists[num_image_lists-1] into
 // a single image, and make *out point to it. *out is completely overwritten.
@@ -304,6 +928,36 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
         return;
     }
 
+    if (format == SUBBITMAP_LIBASS && p->cached_subs_valid &&
+        p->cached_subs.format == SUBBITMAP_LIBASS &&
+        p->cached_subs.video_color_space == video_color_space &&
+        same_bitmaps(p, image_lists, num_image_lists))
+    {
+        // The same bitmaps as the packed picture already holds (a fade, a
+        // colour change, a move by whole pixels): only the positions and
+        // colours change, and the picture is shared instead of copied again.
+        int n = 0;
+        for (int l = 0; l < num_image_lists; l++) {
+            for (struct ass_image *img = image_lists[l]; img; img = img->next) {
+                if (img->w == 0 || img->h == 0)
+                    continue;
+                struct packed_src *s = &p->srcs[n++];
+                for (int i = s->first; i < s->first + s->num; i++) {
+                    struct sub_bitmap *b = &p->cached_parts[i];
+                    b->libass.color = img->color;
+                    b->x += img->dst_x - s->x;
+                    b->y += img->dst_y - s->y;
+                }
+                s->x = img->dst_x;
+                s->y = img->dst_y;
+            }
+        }
+        p->cached_subs.parts = p->cached_parts;
+        *out = p->cached_subs;
+        out->change_id = 1;
+        return;
+    }
+
     *out = (struct sub_bitmaps){.change_id = 1};
     p->cached_subs_valid = false;
 
@@ -313,9 +967,26 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
         .parts = p->cached_parts,
         .video_color_space = video_color_space,
     };
+    bool sparse = p->sparse && format == SUBBITMAP_LIBASS;
+    p->num_srcs = 0;
 
-    for (int n = 0; n < num_image_lists; n++)
-        add_images(p, &res, image_lists[n]);
+    for (int n = 0; n < num_image_lists; n++) {
+        for (struct ass_image *img = image_lists[n]; img; img = img->next) {
+            if (img->w == 0 || img->h == 0)
+                continue;
+            struct packed_src src = {
+                .id = image_id(img), .w = img->w, .h = img->h,
+                .x = img->dst_x, .y = img->dst_y, .first = res.num_parts,
+            };
+            if (sparse)
+                add_sparse(p, &res, img);
+            else
+                add_run(p, &res, img, (struct sparse_run){0, img->w, 0, img->h, 2});
+            src.num = res.num_parts - src.first;
+            MP_TARRAY_APPEND(p, p->srcs, p->num_srcs, src);
+        }
+    }
+    res.parts = p->cached_parts;
 
     bool r = false;
     if (format == SUBBITMAP_BGRA) {
@@ -324,14 +995,18 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
         r = pack_libass(p, &res);
     }
 
-    if (!r)
+    if (!r) {
+        p->lost += res.num_parts > 0;
         return;
+    }
 
     *out = res;
     p->cached_subs = res;
     p->cached_subs.change_id = 0;
     p->cached_subs_valid = true;
 }
+
+
 
 #if HAVE_ASS_PICTURES
 void mp_sub_packer_pack_pictures(struct mp_sub_packer *p, ASS_Picture *pictures,

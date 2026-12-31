@@ -1,3 +1,6 @@
+#include <stdlib.h>
+#include <string.h>
+
 #include "common/common.h"
 #include "common/msg.h"
 #include "video/img_format.h"
@@ -300,6 +303,26 @@ bool ra_get_imgfmt_desc(struct ra *ra, int imgfmt, struct ra_imgfmt_desc *out)
         res.num_planes = regfmt.num_planes;
         res.component_bits = regfmt.component_size * 8;
         res.component_pad = regfmt.component_pad;
+        // Byte pairs instead of integer textures plus a conversion pass per
+        // plane, on the Tizen TV, when every plane has one component.
+        bool bytes16 = HAVE_TIZEN_ESPLUS && regfmt.component_size == 2 &&
+                       regfmt.component_type == MP_COMPONENT_TYPE_UINT &&
+                       !ra_find_unorm_format(ra, 2, 1) &&
+                       ra_find_unorm_format(ra, 1, 2) &&
+                       ra->glsl_version >= 130; // texelFetch, textureSize
+        for (int n = 0; n < regfmt.num_planes; n++)
+            bytes16 &= regfmt.planes[n].num_components == 1;
+        if (bytes16) {
+            for (int n = 0; n < regfmt.num_planes; n++) {
+                res.planes[n] = ra_find_unorm_format(ra, 1, 2);
+                res.components[n][0] = regfmt.planes[n].components[0];
+            }
+            res.component_type = RA_CTYPE_UNORM;
+            res.bytes16 = true;
+            res.chroma_w = 1 << regfmt.chroma_xs;
+            res.chroma_h = 1 << regfmt.chroma_ys;
+            goto supported;
+        }
         for (int n = 0; n < regfmt.num_planes; n++) {
             struct mp_regular_imgfmt_plane *plane = &regfmt.planes[n];
             res.planes[n] = find_plane_format(ra, regfmt.component_size,

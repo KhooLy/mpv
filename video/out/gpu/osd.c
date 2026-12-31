@@ -20,10 +20,13 @@
 #include <limits.h>
 
 #include "common/common.h"
+#include "osdep/timer.h"
 #include "common/msg.h"
 #include "video/csputils.h"
 #include "video/mp_image.h"
 #include "osd.h"
+#include "sub/osd_state.h"
+#include "video/out/tizen_memory.h"
 
 #define GLSL(x) gl_sc_add(sc, #x "\n");
 
@@ -50,7 +53,13 @@ static const struct ra_renderpass_input vertex_vao[] = {
 struct mpgl_osd_part {
     enum sub_bitmap_format format;
     int change_id;
-    struct ra_tex *texture;
+    uint64_t packed_id;         // packed picture the texture holds
+    // Bitmaps of animated subtitles change every frame. Writing over the
+    // texture the GPU still draws the last picture with makes the driver wait
+    // for it or copy it, so changes go round robin.
+    struct ra_tex *texture;     // the one to draw with, in ring[]
+    struct ra_tex *ring[3];
+    int next;
     int w, h;
     int num_subparts;
     struct sub_bitmap *subparts;
@@ -65,11 +74,62 @@ struct mpgl_osd {
     struct mpgl_osd_part *parts[MAX_OSD_PARTS];
     const struct ra_format *fmt_table[SUBBITMAP_COUNT];
     bool formats[SUBBITMAP_COUNT];
+    // Counts the changes of what is to be drawn.
+    uint64_t state;
+    bool changed;
     // temporary
     int stereo_mode;
     struct mp_osd_res osd_res;
     void *scratch;
 };
+
+static bool make_slot(struct mpgl_osd *ctx, struct mpgl_osd_part *osd,
+                      struct ra_tex **slot)
+{
+    struct ra_tex_params params = {
+        .dimensions = 2,
+        .w = osd->w,
+        .h = osd->h,
+        .d = 1,
+        .format = ctx->fmt_table[osd->format],
+        .render_src = true,
+        .src_linear = true,
+        .host_mutable = true,
+    };
+    *slot = ra_tex_create(ctx->ra, &params);
+    return *slot;
+}
+
+// Subtitles start small and grow in the middle of playback, and pictures drawn
+// around that took up to 0.1 s on a TV. So their textures are made in a size that
+// is enough for 1080p before the first picture, and filled once so that the driver
+// has their memory.
+static void make_sub_textures(struct mpgl_osd *ctx)
+{
+    struct mpgl_osd_part *osd = ctx->parts[OSDTYPE_SUB];
+    enum { SIZE = 2048 };
+    if (!ctx->fmt_table[SUBBITMAP_LIBASS] || ctx->ra->max_texture_wh < SIZE)
+        return;
+    int64_t start = mp_time_ns();
+    osd->format = SUBBITMAP_LIBASS;
+    osd->w = osd->h = SIZE;
+    void *empty = talloc_zero_size(NULL, SIZE * SIZE);
+    int made = 0;
+    for (int i = 0; i < MP_ARRAY_SIZE(osd->ring); i++) {
+        struct ra_tex_upload_params params = {
+            .src = empty,
+            .invalidate = true,
+            .stride = SIZE,
+        };
+        if (!make_slot(ctx, osd, &osd->ring[i]))
+            break;
+        params.tex = osd->ring[i];
+        made += ctx->ra->fns->tex_upload(ctx->ra, &params);
+    }
+    talloc_free(empty);
+    MP_INFO(ctx, "subtitle textures: %d of %dx%d made in %.1f ms\n", made, SIZE, SIZE,
+            (mp_time_ns() - start) / 1e6);
+}
 
 struct mpgl_osd *mpgl_osd_init(struct ra *ra, struct mp_log *log,
                                struct osd_state *osd)
@@ -91,6 +151,8 @@ struct mpgl_osd *mpgl_osd_init(struct ra *ra, struct mp_log *log,
     for (int n = 0; n < SUBBITMAP_COUNT; n++)
         ctx->formats[n] = !!ctx->fmt_table[n];
 
+    make_sub_textures(ctx);
+
     return ctx;
 }
 
@@ -101,7 +163,8 @@ void mpgl_osd_destroy(struct mpgl_osd *ctx)
 
     for (int n = 0; n < MAX_OSD_PARTS; n++) {
         struct mpgl_osd_part *p = ctx->parts[n];
-        ra_tex_free(ctx->ra, &p->texture);
+        for (int i = 0; i < MP_ARRAY_SIZE(p->ring); i++)
+            ra_tex_free(ctx->ra, &p->ring[i]);
     }
     talloc_free(ctx);
 }
@@ -129,16 +192,18 @@ static bool upload_osd(struct mpgl_osd *ctx, struct mpgl_osd_part *osd,
     const struct ra_format *fmt = ctx->fmt_table[imgs->format];
     mp_assert(fmt);
 
-    if (!osd->texture || req_w > osd->w || req_h > osd->h ||
+    if (!osd->w || req_w > osd->w || req_h > osd->h ||
         osd->format != imgs->format)
     {
-        ra_tex_free(ra, &osd->texture);
+        for (int i = 0; i < MP_ARRAY_SIZE(osd->ring); i++)
+            ra_tex_free(ra, &osd->ring[i]);
+        osd->texture = NULL;
 
         osd->format = imgs->format;
         osd->w = MPMAX(32, req_w);
         osd->h = MPMAX(32, req_h);
 
-        MP_VERBOSE(ctx, "Reallocating OSD texture to %dx%d.\n", osd->w, osd->h);
+        MP_INFO(ctx, "Reallocating OSD texture to %dx%d.\n", osd->w, osd->h);
 
         if (osd->w > ra->max_texture_wh || osd->h > ra->max_texture_wh) {
             MP_ERR(ctx, "OSD bitmaps do not fit on a surface with the maximum "
@@ -146,31 +211,43 @@ static bool upload_osd(struct mpgl_osd *ctx, struct mpgl_osd_part *osd,
                    ra->max_texture_wh);
             goto done;
         }
-
-        struct ra_tex_params params = {
-            .dimensions = 2,
-            .w = osd->w,
-            .h = osd->h,
-            .d = 1,
-            .format = fmt,
-            .render_src = true,
-            .src_linear = true,
-            .host_mutable = true,
-        };
-        osd->texture = ra_tex_create(ra, &params);
-        if (!osd->texture)
-            goto done;
     }
 
+    struct ra_tex **slot = &osd->ring[osd->next];
+    osd->next = (osd->next + 1) % MP_ARRAY_SIZE(osd->ring);
+    osd->texture = NULL;
+    if (!*slot && !make_slot(ctx, osd, slot))
+        goto done;
+
     struct ra_tex_upload_params params = {
-        .tex = osd->texture,
+        .tex = *slot,
         .src = imgs->packed->planes[0],
         .invalidate = true,
         .rc = &(struct mp_rect){0, 0, imgs->packed_w, imgs->packed_h},
         .stride = imgs->packed->stride[0],
     };
 
+    int64_t start = mp_time_ns();
     ok = ra->fns->tex_upload(ra, &params);
+    osd->texture = *slot;
+
+    // How much of the drawing time goes into subtitle bitmaps, every 10 s.
+    static struct { int64_t since, sum, max; double mb; int n; } up;
+    int64_t now = mp_time_ns();
+    up.n++;
+    up.sum += now - start;
+    up.max = MPMAX(up.max, now - start);
+    up.mb += params.stride * (double)imgs->packed_h / 1e6;
+    if (!up.since)
+        up.since = now;
+    if (now - up.since > MP_TIME_S_TO_NS(10)) {
+        MP_INFO(ctx, "subtitle upload 10s: %d uploads, avg %.1f ms, max %.1f "
+                "ms, avg %.2f MB, texture %dx%d\n", up.n, up.sum / 1e6 / up.n,
+                up.max / 1e6, up.mb / up.n, osd->w, osd->h);
+        up.since = now;
+        up.sum = up.max = up.n = 0;
+        up.mb = 0;
+    }
 
 done:
     return ok;
@@ -187,8 +264,14 @@ static void gen_osd_cb(void *pctx, struct sub_bitmaps *imgs)
 
     bool ok = true;
     if (imgs->change_id != osd->change_id) {
-        if (!upload_osd(ctx, osd, imgs))
+        ctx->changed = true;
+        // The same packed picture as last time (the packer shares it when a
+        // frame has the same bitmaps): only the positions or colours changed.
+        bool have = imgs->packed_id && imgs->packed_id == osd->packed_id &&
+                    osd->texture && osd->format == imgs->format;
+        if (!have && !upload_osd(ctx, osd, imgs))
             ok = false;
+        osd->packed_id = ok ? imgs->packed_id : 0;
 
         osd->change_id = imgs->change_id;
     }
@@ -225,6 +308,55 @@ bool mpgl_osd_draw_prepare(struct mpgl_osd *ctx, int index,
     }
 
     return true;
+}
+
+uint64_t mpgl_osd_state(struct mpgl_osd *ctx)
+{
+    return ctx->state;
+}
+
+static double size_of(struct mp_rect rc)
+{
+    return mp_rect_w(rc) * (double)mp_rect_h(rc);
+}
+
+bool mpgl_osd_area(struct mpgl_osd *ctx, int w, int h, struct mp_rect area[2])
+{
+    bool any = false;
+    area[0] = area[1] = (struct mp_rect){0};
+    for (int n = 0; n < MAX_OSD_PARTS; n++) {
+        struct mpgl_osd_part *part = ctx->parts[n];
+        if (!part->format || !part->texture)
+            continue;
+        for (int i = 0; i < part->num_subparts; i++) {
+            struct sub_bitmap *b = &part->subparts[i];
+            struct mp_rect rc = {b->x, b->y, b->x + b->dw, b->y + b->dh};
+            if (!mp_rect_intersection(&rc, &(struct mp_rect){0, 0, w, h}))
+                continue;
+            // Mostly signs above and dialogue below: one area for each spares
+            // what is between them.
+            struct mp_rect *half = &area[rc.y0 + rc.y1 > h];
+            if (half->x1)
+                mp_rect_union(half, &rc);
+            else
+                *half = rc;
+            any = true;
+        }
+    }
+    // Where the two overlap much, one is less than both.
+    struct mp_rect both = area[0];
+    mp_rect_union(&both, &area[1]);
+    if (area[0].x1 && area[1].x1 && size_of(both) <= size_of(area[0]) + size_of(area[1])) {
+        area[0] = both;
+        area[1] = (struct mp_rect){0};
+    }
+    int div[2];
+    mp_get_3d_side_by_side(ctx->stereo_mode, div);
+    if (any && (div[0] > 1 || div[1] > 1)) {
+        area[0] = (struct mp_rect){0, 0, w, h};
+        area[1] = (struct mp_rect){0};
+    }
+    return any;
 }
 
 static void write_quad(struct vertex *va, struct gl_transform t,
@@ -308,18 +440,28 @@ static void set_res(struct mpgl_osd *ctx, struct mp_osd_res res, int stereo_mode
 
     res.w /= div[0];
     res.h /= div[1];
+    ctx->changed |= !osd_res_equals(ctx->osd_res, res);
     ctx->osd_res = res;
 }
 
 void mpgl_osd_generate(struct mpgl_osd *ctx, struct mp_osd_res res, double pts,
                        int stereo_mode, int draw_flags)
 {
-    for (int n = 0; n < MAX_OSD_PARTS; n++)
+    int before[MAX_OSD_PARTS];
+    for (int n = 0; n < MAX_OSD_PARTS; n++) {
+        before[n] = ctx->parts[n]->num_subparts;
         ctx->parts[n]->num_subparts = 0;
+    }
 
     set_res(ctx, res, stereo_mode);
 
     osd_draw(ctx->osd, ctx->osd_res, pts, draw_flags, ctx->formats, gen_osd_cb, ctx);
+
+    for (int n = 0; n < MAX_OSD_PARTS; n++)
+        ctx->changed |= before[n] != ctx->parts[n]->num_subparts;
+    if (ctx->changed || ctx->stereo_mode != stereo_mode)
+        ctx->state++;
+    ctx->changed = false;
     ctx->stereo_mode = stereo_mode;
 }
 

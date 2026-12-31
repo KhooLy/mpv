@@ -80,6 +80,9 @@ struct render_backend_fns {
     // Implementation of mpv_render_context_render().
     int (*render)(struct render_backend *ctx, mpv_render_param *params,
                   struct vo_frame *frame);
+    // Do what is possible for the next frame without a target. Returns whether
+    // there was something. Optional.
+    bool (*prepare)(struct render_backend *ctx, struct vo_frame *frame);
     // Free all data in ctx->priv.
     void (*destroy)(struct render_backend *ctx);
 };

@@ -34,6 +34,7 @@
 #include "common/recorder.h"
 #include "misc/dispatch.h"
 #include "osdep/threads.h"
+#include "video/out/tizen_memory.h"
 
 extern const struct sd_functions sd_ass;
 extern const struct sd_functions sd_lavc;
@@ -72,6 +73,7 @@ struct dec_sub {
     int play_dir;
     int order;
     double last_pkt_pts;
+    bool late_ok; // see sub_set_late_ok()
     atomic_bool preload_attempted;
     double video_fps;
     double sub_speed;
@@ -386,6 +388,13 @@ void sub_read_packets(struct dec_sub *sub, double video_pts, bool force,
         if (st <= 0) {
             *packets_read = st < 0 || (sub->last_pkt_pts != MP_NOPTS_VALUE &&
                                        sub->last_pkt_pts > video_pts);
+            if (*packets_read) {
+                // (Without min_pts it doesn't tell how far the demuxer is.)
+                if (st == 0 || min_pts != MP_NOPTS_VALUE)
+                    sub->late_ok = false;
+            } else if (sub->late_ok && !force) {
+                *packets_read = true;
+            }
             break;
         }
 
@@ -426,11 +435,26 @@ void sub_redecode_cached_packets(struct dec_sub *sub)
     mp_mutex_unlock(&sub->lock);
 }
 
+// The track was selected during playback: the video goes on until its packets have
+// been read up to the current position for the first time, and lines appear once
+// they are there. Ends with sub_reset(): after a seek, the video waits for them.
+void sub_set_late_ok(struct dec_sub *sub)
+{
+    mp_mutex_lock(&sub->lock);
+    sub->late_ok = true;
+    mp_mutex_unlock(&sub->lock);
+}
+
 // Unref sub_bitmaps.rc to free the result. May return NULL.
 struct sub_bitmaps *sub_get_bitmaps(struct dec_sub *sub, struct mp_osd_res dim,
                                     int format, double pts)
 {
+    int64_t asked = mp_time_ns();
     mp_mutex_lock(&sub->lock);
+    int64_t locked = mp_time_ns();
+    if (locked - asked > MP_TIME_MS_TO_NS(8))
+        MP_MSG(sub, MSGL_TV, "subtitles: the picture waited %.0f ms while lines were read\n",
+                (locked - asked) / 1e6);
 
     pts = pts_to_subtitle(sub, pts);
 
@@ -502,6 +526,7 @@ void sub_reset(struct dec_sub *sub)
         sub->sd->driver->reset(sub->sd);
     sub->last_pkt_pts = MP_NOPTS_VALUE;
     sub->last_vo_pts = MP_NOPTS_VALUE;
+    sub->late_ok = false;
     destroy_cached_pkts(sub);
     demux_packet_pool_push(sub->packet_pool, sub->new_segment);
     sub->new_segment = NULL;
@@ -536,11 +561,27 @@ int sub_control(struct dec_sub *sub, enum sd_ctrl cmd, void *arg)
             a[0] = pts_from_subtitle(sub, arg2[0]);
         break;
     }
+    case SD_CTRL_PREPARE: {
+        double pts = pts_to_subtitle(sub, *(double *)arg);
+        if (sub->sd->driver->control)
+            r = sub->sd->driver->control(sub->sd, cmd, &pts);
+        break;
+    }
     case SD_CTRL_UPDATE_OPTS: {
         uint64_t flags = *(uint64_t *)arg;
-        if (m_config_cache_update(sub->opts_cache))
+        struct mp_subtitle_shared_opts was = *sub->shared_opts;
+        bool changed = m_config_cache_update(sub->opts_cache);
+        if (changed)
             update_subtitle_speed(sub);
         m_config_cache_update(sub->shared_opts_cache);
+        const struct mp_subtitle_shared_opts *is = sub->shared_opts;
+        int n = sub->order > 0 ? 1 : 0;
+        sub->sd->only_moved =
+            !changed && !(flags & (UPDATE_SUB_HARD | UPDATE_SUB_FILT)) &&
+            was.sub_pos[n] != is->sub_pos[n] && was.sub_delay[n] == is->sub_delay[n] &&
+            was.sub_scale[n] == is->sub_scale[n] &&
+            was.sub_visibility[n] == is->sub_visibility[n] &&
+            was.ass_style_override[n] == is->ass_style_override[n];
         propagate = true;
         if (flags & UPDATE_SUB_HARD) {
             // forget about the previous preload because

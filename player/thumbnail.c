@@ -57,6 +57,7 @@
 #include "options/options.h"
 #include "options/path.h"
 #include "video/mp_image.h"
+#include "video/out/vo.h"
 #include "video/sws_utils.h"
 #include "thumbnail.h"
 
@@ -100,6 +101,9 @@ struct thumbnailer {
     bool finished;
     bool hold;
     bool eager;
+    // Fluxa: main-thread state for holding work while playback needs the CPU.
+    double hold_until;
+    int64_t hold_drops;
     int want;
     int hover;
     int dir;
@@ -963,6 +967,11 @@ static void lower_priority(void)
 {
 #ifdef __linux__
     setpriority(PRIO_PROCESS, 0, 10);
+    // Fluxa: only run when a core would otherwise idle.
+#ifdef SCHED_IDLE
+    struct sched_param sp = {0};
+    pthread_setschedparam(pthread_self(), SCHED_IDLE, &sp);
+#endif
 #elif defined(__APPLE__)
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 #elif defined(_WIN32)
@@ -1462,8 +1471,19 @@ void mp_thumbnails_update(struct MPContext *mpctx)
     struct thumbnailer *t = mpctx->thumbnailer;
     if (!t)
         return;
+    // Fluxa: also hold while a seek or start is settling (on a TV 15 s longer),
+    // and for 5 s after the video dropped frames: a second CPU decode (Hi10P)
+    // costs the main decoder the time it needs to catch up. A picture the
+    // seek bar asks for still goes first.
+    double now = mp_time_sec();
+    if (!mpctx->restart_complete || mpctx->video_status < STATUS_PLAYING)
+        t->hold_until = MPMAX(t->hold_until, now + (HAVE_TIZEN_ESPLUS ? 15 : 0));
+    int64_t drops = mpctx->video_out ? vo_get_drop_count(mpctx->video_out) : 0;
+    if (drops > t->hold_drops)
+        t->hold_until = MPMAX(t->hold_until, now + 5);
+    t->hold_drops = drops;
     mp_mutex_lock(&t->lock);
-    bool hold = mpctx->paused_for_cache;
+    bool hold = mpctx->paused_for_cache || now < t->hold_until;
     if (hold != t->hold) {
         t->hold = hold;
         mp_cond_broadcast(&t->cond);

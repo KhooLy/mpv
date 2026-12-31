@@ -44,6 +44,10 @@
 #if HAVE_WEBOS_STARFISH
 #include "video/out/webos_starfish.h"
 #endif
+#include "config.h"
+#if HAVE_TIZEN_ESPLUS
+#include "video/out/tizen_esplus.h"
+#endif
 #include "core.h"
 
 #if HAVE_ANDROID
@@ -1069,6 +1073,16 @@ void audio_start_ao(struct MPContext *mpctx)
             mpctx->delay += apts - pts;
             ao_c->delayed_start_speed = 0;
         }
+#if HAVE_TIZEN_ESPLUS
+        // The TV plays each packet at its time stamp, and its clock starts at the jump's
+        // target: it waits for the gap itself. Waiting here too made it twice as long,
+        // up to 95 ms.
+        if (ao_c->delaying_audio_start && speed == 1 && esplus_clock_starts_at(pts)) {
+            MP_INFO(mpctx, "sound begins %.0f ms after the picture, the TV waits for it\n",
+                    ao_c->delayed_start_gap * 1e3);
+            ao_c->delaying_audio_start = false;
+        }
+#endif
         if (ao_c->delaying_audio_start) {
             // Start audio once the video has played the gap to it. The video
             // pts moves in frame steps and ahead of the display, so the gap

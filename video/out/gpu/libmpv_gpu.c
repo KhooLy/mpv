@@ -1,6 +1,11 @@
+#include <libavutil/macros.h>
+
 #include "config.h"
 #include "hwdec.h"
 #include "libmpv_gpu.h"
+#if HAVE_TIZEN_ESPLUS
+#include "video/out/tizen_memory.h"
+#endif
 #include "mpv/render_gl.h"
 #include "video.h"
 #include "video/out/libmpv.h"
@@ -216,8 +221,25 @@ static int render(struct render_backend *ctx, mpv_render_param *params,
                                              &(int){0});
 
     struct ra_fbo target = {.tex = tex, .flip = flip};
-    gl_video_render_frame(p->renderer, frame, &target, RENDER_FRAME_DEF);
+    // Fluxa: internal_format "NV12" says that the FBO is a YUV picture
+    // (GL_EXT_YUV_target). It is set to 0 once that was drawn, so the caller can
+    // tell a libmpv that does not know this, or cannot. -1: nothing was drawn,
+    // the caller's last picture is to stay.
+    mpv_opengl_fbo *fbo =
+        get_mpv_render_param(params, MPV_RENDER_PARAM_OPENGL_FBO, NULL);
+    if (fbo && fbo->internal_format == MKTAG('N', 'V', '1', '2')) {
+        target.yuv = true;
+        bool kept = false;
+        if (gl_video_render_yuv(p->renderer, frame, &target, RENDER_FRAME_DEF, &kept))
+            fbo->internal_format = kept ? -1 : 0;
+    } else {
+        gl_video_render_frame(p->renderer, frame, &target, RENDER_FRAME_DEF);
+    }
     p->context->fns->done_frame(p->context, frame->display_synced);
+#if HAVE_TIZEN_ESPLUS
+    if (frame->current && !(fbo && fbo->internal_format == -1))
+        atomic_store(&esplus_drawn, true);
+#endif
 
     return 0;
 }
@@ -258,6 +280,12 @@ static void destroy(struct render_backend *ctx)
     libmpv_gpu_context_destroy(&p->context);
 }
 
+static bool prepare(struct render_backend *ctx, struct vo_frame *frame)
+{
+    struct priv *p = ctx->priv;
+    return gl_video_prepare_yuv(p->renderer, frame);
+}
+
 const struct render_backend_fns render_backend_gpu = {
     .renderer = MPV_RENDER_RENDERER_GPU,
     .init = init,
@@ -269,6 +297,7 @@ const struct render_backend_fns render_backend_gpu = {
     .resize = resize,
     .get_target_size = get_target_size,
     .render = render,
+    .prepare = prepare,
     .get_image = get_image,
     .screenshot = screenshot,
     .perfdata = perfdata,

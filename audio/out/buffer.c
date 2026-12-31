@@ -55,6 +55,8 @@ struct buffer_state {
     struct mp_filter *filter_root;
     struct mp_filter *input;    // connected to queue
     struct mp_aframe *pending;  // last, not fully consumed output
+    int written_size;           // write_frames AOs: longest frame written
+    int written_before;         // the same before the last reset
 
     bool streaming;             // AO streaming active
     bool playing;               // logically playing audio from buffer
@@ -292,6 +294,21 @@ int ao_control(struct ao *ao, enum aocontrol cmd, void *arg)
     return r;
 }
 
+// How much later than its sound a picture is due by ao_get_delay(), because the packet
+// written last is counted twice (see there). 0 for most outputs.
+double ao_get_ahead(struct ao *ao)
+{
+    struct buffer_state *p = ao->buffer_state;
+    if (!ao->driver->write_frames)
+        return 0;
+    mp_mutex_lock(&p->lock);
+    int held = MPMAX(p->written_size, p->written_before);
+    if (ao->cap_written)
+        held = MPMIN(held, (int)(ao->samplerate * 1024LL / 48000));
+    mp_mutex_unlock(&p->lock);
+    return held / (double)ao->samplerate;
+}
+
 double ao_get_delay(struct ao *ao)
 {
     struct buffer_state *p = ao->buffer_state;
@@ -310,8 +327,22 @@ double ao_get_delay(struct ao *ao)
     }
 
     int64_t pending = mp_async_queue_get_samples(p->queue);
-    if (p->pending)
-        pending += mp_aframe_get_size(p->pending);
+    int held = p->pending ? mp_aframe_get_size(p->pending) : 0;
+    if (ao->driver->write_frames) {
+        // The driver already has this frame and counts it in its own delay; it
+        // only stays here until the next write. The A/V timing was tuned with
+        // it counted twice, but frames differ in length: 4096-sample FLAC
+        // packets arrive as 1920, 1920 and 256 samples, and each time the last
+        // write was a short one the delay read 35 ms less and pictures went out
+        // that much early. Count the longest one written, so it stays the same.
+        p->written_size = MPMAX(p->written_size, held);
+        held = p->streaming ? p->written_size : held;
+        // While the TV decodes the video, cap it at an AAC packet, so all
+        // codecs get the timing the TV subtitle delay was tuned with.
+        if (ao->cap_written)
+            held = MPMIN(held, (int)(ao->samplerate * 1024LL / 48000));
+    }
+    pending += held;
 
     mp_mutex_unlock(&p->lock);
     return driver_delay + pending / (double)ao->samplerate;
@@ -346,6 +377,9 @@ void ao_reset(struct ao *ao)
     p->recover_pause = false;
     p->hw_paused = false;
     p->end_time_ns = 0;
+    if (p->written_size)
+        p->written_before = p->written_size;
+    p->written_size = 0;
 
     mp_mutex_unlock(&p->lock);
 
