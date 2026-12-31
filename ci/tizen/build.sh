@@ -109,7 +109,7 @@ if [ ! -f "$work/ffmpeg/.done" ]; then
             --enable-static --disable-shared --enable-pic --enable-neon \
             --disable-programs --disable-doc --disable-autodetect --disable-devices \
             --enable-version3 --enable-network --enable-mbedtls --enable-libxml2 \
-            --disable-encoders --enable-encoder=mjpeg,png,ac3 \
+            --disable-encoders --enable-encoder=mjpeg,png,ac3,eac3 \
             --disable-muxers --enable-muxer=image2,mjpeg,spdif \
             --enable-swresample --enable-swscale --enable-avfilter &&
         make -j"$jobs" install)
@@ -134,43 +134,6 @@ meson_dep harfbuzz -Dglib=disabled -Dgobject=disabled -Dcairo=disabled \
     -Dutilities=disabled -Dbenchmark=disabled -Dgraphite2=disabled \
     -Dsubset=disabled -Draster=disabled -Dvector=disabled -Dgpu=disabled
 
-# libunibreak 8.0.1: mpvNova builds libass with it (line breaking).
-if [ ! -f "$work/unibreak/.done" ]; then
-    mkdir -p "$work/unibreak"
-    curl -fsSL https://github.com/adah1972/libunibreak/releases/download/libunibreak_8_0_1/libunibreak-8.0.1.tar.gz |
-        tar -xz -C "$work/unibreak" --strip-components=1
-    (cd "$work/unibreak" &&
-        CC="${cross}gcc" AR="${cross}ar" RANLIB="${cross}ranlib" CFLAGS="$arch_flags -O2" \
-        ./configure --host=arm-linux-gnueabi --prefix="$prefix" --libdir="$prefix/lib" \
-            --with-pic --enable-static --disable-shared &&
-        make -j"$jobs" install)
-    touch "$work/unibreak/.done"
-fi
-
-# mpvNova-libass (Laskco) 6dc26f5d55, plus third_party/libass-nv-6dc26f5d55.patch:
-# Nuvio's libass-nv API and 32-bit Arm NEON engine, and from KhooLy/libass the
-# stateless renderer + history check (mpv's render-ahead), the parser fast
-# path, the Android font provider, parser-state and fonts-dir fixes. Defines as mpvNova
-# (ASS_EVENT_THREADS) and the hybrid (mpvNova's armv7 NEON engine). Keyed to
-# the patch like FFmpeg.
-lapatch=libass-nv-6dc26f5d55.patch
-lakey=$(sha256sum "$src/third_party/$lapatch" | cut -c1-16)
-# LIBASS_REPO/LIBASS_REF: a libass that already has the patch (and more).
-[ -z "${LIBASS_REPO:-}" ] || lakey="$LIBASS_REPO ${LIBASS_REF:-}"
-if [ "$(cat "$work/libass/.key" 2>/dev/null)" != "$lakey" ]; then
-    rm -rf "$work/libass"
-fi
-if [ -n "${LIBASS_REPO:-}" ]; then
-    fetch libass "$LIBASS_REPO" "${LIBASS_REF:-HEAD}"
-else
-    fetch libass https://github.com/Laskco/mpvNova-libass.git 6dc26f5d55be50c23ad2fac714b3cff865a1e922 "$lapatch"
-fi
-echo "$lakey" > "$work/libass/.key"
-meson_dep libass -Dfontconfig=disabled -Ddirectwrite=disabled -Dcoretext=disabled \
-    -Dlibunibreak=enabled -Dasm=disabled -Dtest=disabled -Dcompare=disabled -Dprofile=disabled \
-    -Dcheckasm=disabled -Dfuzz=disabled -Drequire-system-font-provider=false \
-    "-Dc_args=-march=armv7-a -mfpu=neon -mfloat-abi=softfp -fPIC -D__NO_STRING_INLINES -DASS_EVENT_THREADS -DASS_NV_ARMV7_NOVA=1"
-
 fetch libplacebo https://github.com/haasn/libplacebo.git master libplacebo-gles-compute.patch
 meson_dep libplacebo -Dtests=false -Ddemos=false -Dbench=false -Dfuzz=false \
     -Dvulkan=disabled -Dopengl=enabled -Dd3d11=disabled -Dshaderc=disabled \
@@ -181,7 +144,7 @@ static="libxml2.a:libmbedtls.a:libmbedx509.a:libmbedcrypto.a:libstdc++.a"
 [ -f "$work/mpv/build.ninja" ] || meson setup "$work/mpv" "$src" \
     --cross-file "$work/cross.ini" --prefix "$prefix" --libdir lib \
     --buildtype release --default-library shared \
-    -Dass-renderer=libass -Dlibmpv=true -Dcplayer=false -Dgpl=true -Dbuild-date=false -Dtests=false \
+    -Dbetterass:gpu=disabled -Dlibmpv=true -Dcplayer=false -Dgpl=true -Dbuild-date=false -Dtests=false \
     -Dlua=disabled -Djavascript=disabled -Dcplugins=disabled -Diconv=disabled \
     -Dlcms2=disabled -Dlibarchive=disabled -Dlibavdevice=disabled \
     -Dlibbluray=disabled -Ddvdnav=disabled -Ddvda=disabled -Dcdda=disabled -Dlibcurl=disabled \

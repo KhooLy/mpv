@@ -322,9 +322,8 @@ static void draw_ass_rgba(uint8_t *dst, ptrdiff_t dst_stride,
     }
 }
 
-// A libass part drawn at another size than its bitmap (dw/dh != w/h; the
-// Nuvio split render's soft pass, or a lowered sub-ass-render-scale): scale
-// the coverage bilinearly with edge clamping, as the GPU OSD samples it.
+// A libass part drawn at another size than its bitmap (dw/dh != w/h, when
+// sub-ass-render-scale is lowered): scale the coverage bilinearly with edge clamping, as the GPU OSD samples it.
 static void render_ass_scaled(struct mp_draw_sub_cache *p, struct sub_bitmap *s)
 {
     int x0 = MPMAX(s->x, 0), y0 = MPMAX(s->y, 0);

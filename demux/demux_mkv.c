@@ -54,6 +54,7 @@
 #include "misc/bstr.h"
 #include "osdep/threads.h"
 #include "osdep/timer.h"
+#include "video/out/tizen_steps.h"
 #include "stream/stream.h"
 #include "video/csputils.h"
 #include "video/mp_image.h"
@@ -3202,7 +3203,7 @@ static void log_jump(demuxer_t *demuxer, struct block_info *block)
     int64_t now = mp_time_ns(), size = 0;
     for (int n = 0; n < block->num_laces; n++)
         size += block->laces[n]->size;
-    MP_INFO(demuxer, "jump: data for %.3f after %.0f ms: seek call %.0f, first block %.0f, "
+    MP_MSG(demuxer, MSGL_TV, "jump: data for %.3f after %.0f ms: seek call %.0f, first block %.0f, "
             "then %.2f MB with %.1f s of video before it, and %.2f MB for the keyframe, %.0f\n",
             block->timecode / 1e9, (now - mkv_d->jump.asked) / 1e6,
             (mkv_d->jump.sought - mkv_d->jump.asked) / 1e6,
@@ -3740,7 +3741,7 @@ static bool read_lines_on_screen(struct demuxer *demuxer, const struct mkv_index
                      !demuxer->is_network || back > places * 1000000.0;
         ok = num < NUM_SUB_PREROLL_PACKETS &&
              (worth || secs > mkv_d->opts->subtitle_preroll_secs_index);
-        MP_INFO(demuxer, "jump: %d lines on screen in %d places, the first %.1f MB and %.1f s "
+        MP_MSG(demuxer, MSGL_TV, "jump: %d lines on screen in %d places, the first %.1f MB and %.1f s "
                 "before the video: %s (a request takes %.0f ms, reading %.1f MB/s)\n", num, places,
                 back / 1e6, secs, ok ? "reading just these" : "reading on from there",
                 cost.request * 1e3, cost.speed / 1e6);
@@ -3766,7 +3767,7 @@ static bool read_lines_on_screen(struct demuxer *demuxer, const struct mkv_index
     stream_control(demuxer->stream, STREAM_CTRL_SET_REQUEST_SIZE, &(int64_t){0});
 
     if (ok) {
-        MP_INFO(demuxer, "jump: %d lines on screen read from %d places in %.0f ms\n",
+        MP_MSG(demuxer, MSGL_TV, "jump: %d lines on screen read from %d places in %.0f ms\n",
                 num, places, (mp_time_ns() - start) / 1e6);
     } else {
         MP_WARN(demuxer, "jump: the lines on screen are not where the index says, "

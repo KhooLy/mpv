@@ -42,7 +42,6 @@
 #include "osdep/threads.h"
 #include "osdep/timer.h"
 #include "packer.h"
-#include "nv_engine.h"
 #include "img_convert.h"
 #include "osd.h"
 #include "video/out/bitmap_packer.h"
@@ -66,9 +65,8 @@ struct mp_sub_packer {
     bool cached_subs_valid;
     struct sub_bitmap rgba_imgs[MP_SUB_BB_LIST_MAX];
     struct bitmap_packer *packer;
-    bool reuse;
     // Flat blocks left out (mp_sub_packer_set_sparse).
-    bool sparse_ok, sparse;
+    bool sparse;
     struct packed_src *srcs;    // the images the cached parts were cut from
     int num_srcs;
     struct small_src *small;    // for each cached part
@@ -366,12 +364,6 @@ struct mp_sub_packer *mp_sub_packer_alloc(void *ta_parent)
     p->packer = talloc_zero(p, struct bitmap_packer);
     p->packer->padding = 1; // assume bilinear sampling
     p->pool = mp_image_pool_new(p);
-    // MPV_SUB_PACK_REUSE=0: always copy the bitmaps again.
-    const char *reuse = getenv("MPV_SUB_PACK_REUSE");
-    p->reuse = !reuse || strcmp(reuse, "0");
-    // MPV_SUB_PACK_SPARSE=0: pack whole bitmaps.
-    const char *sparse = getenv("MPV_SUB_PACK_SPARSE");
-    p->sparse_ok = !sparse || strcmp(sparse, "0");
     return p;
 }
 
@@ -421,7 +413,7 @@ void mp_sub_packer_set_store(struct mp_sub_packer *p, bool on)
 // Whether flat blocks of libass images are taken from their map and never read.
 bool mp_sub_packer_uses_map(struct mp_sub_packer *p, int format)
 {
-    return p->sparse && p->sparse_ok && format != SUBBITMAP_BGRA;
+    return p->sparse && format != SUBBITMAP_BGRA;
 }
 
 void mp_sub_packer_set_sparse(struct mp_sub_packer *p, bool sparse)
@@ -936,7 +928,7 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
         return;
     }
 
-    if (p->reuse && format == SUBBITMAP_LIBASS && p->cached_subs_valid &&
+    if (format == SUBBITMAP_LIBASS && p->cached_subs_valid &&
         p->cached_subs.format == SUBBITMAP_LIBASS &&
         p->cached_subs.video_color_space == video_color_space &&
         same_bitmaps(p, image_lists, num_image_lists))
@@ -975,7 +967,7 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
         .parts = p->cached_parts,
         .video_color_space = video_color_space,
     };
-    bool sparse = p->sparse && p->sparse_ok && format == SUBBITMAP_LIBASS;
+    bool sparse = p->sparse && format == SUBBITMAP_LIBASS;
     p->num_srcs = 0;
 
     for (int n = 0; n < num_image_lists; n++) {
@@ -1014,129 +1006,7 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
     p->cached_subs_valid = true;
 }
 
-#ifdef ASS_NV_SPLIT
-struct nv_split_ref {
-    unsigned long long key;
-    int idx;
-};
 
-static int nv_split_cmp(const void *pa, const void *pb)
-{
-    const struct nv_split_ref *a = pa, *b = pb;
-    if (a->key != b->key)
-        return a->key < b->key ? -1 : 1;
-    return a->idx - b->idx; // stable: keep libass's order within a key
-}
-
-void mp_sub_packer_pack_ass_split(struct mp_sub_packer *p, ASS_Image *sharp,
-                                  ASS_Image *soft, int k, bool changed,
-                                  bool video_color_space, struct sub_bitmaps *out)
-{
-    if (p->cached_subs_valid && !changed &&
-        p->cached_subs.format == SUBBITMAP_LIBASS)
-    {
-        *out = p->cached_subs;
-        return;
-    }
-
-    *out = (struct sub_bitmaps){.change_id = 1};
-    p->cached_subs_valid = false;
-
-    int count = 0;
-    for (int pass = 0; pass < 2; pass++) {
-        for (ASS_Image *img = pass ? soft : sharp; img; img = img->next)
-            count += img->w && img->h;
-    }
-
-    struct sub_bitmaps res = {
-        .change_id = changed,
-        .format = SUBBITMAP_LIBASS,
-        .video_color_space = video_color_space,
-    };
-    struct nv_split_ref *refs = talloc_array(NULL, struct nv_split_ref, MPMAX(count, 1));
-    struct sub_bitmap *tmp = talloc_array(refs, struct sub_bitmap, MPMAX(count, 1));
-    int n = 0;
-    for (int pass = 0; pass < 2; pass++) {
-        int s = pass ? k : 1;
-        for (ASS_Image *img = pass ? soft : sharp; img; img = img->next) {
-            if (!img->w || !img->h)
-                continue;
-            tmp[n] = (struct sub_bitmap){
-                .bitmap = img->bitmap,
-                .stride = img->stride,
-                .libass.color = img->color,
-                .w = img->w, .h = img->h,
-                .dw = img->w * s, .dh = img->h * s,
-                .x = img->dst_x * s, .y = img->dst_y * s,
-                .id = image_id(img),
-            };
-            refs[n] = (struct nv_split_ref){ass_nv_image_key(img), n};
-            n++;
-        }
-    }
-    qsort(refs, n, sizeof(refs[0]), nv_split_cmp);
-
-    MP_TARRAY_GROW(p, p->cached_parts, n);
-    for (int i = 0; i < n; i++)
-        p->cached_parts[i] = tmp[refs[i].idx];
-    res.parts = p->cached_parts;
-    res.num_parts = n;
-    talloc_free(refs);
-
-    if (!pack_libass(p, &res))
-        return;
-
-    *out = res;
-    p->cached_subs = res;
-    p->cached_subs.change_id = 0;
-    p->cached_subs_valid = true;
-}
-#endif
-
-#ifdef ASS_NV_SPLIT
-void mp_sub_packer_pack_nv(struct mp_sub_packer *p, const struct nv_part *parts,
-                           int num_parts, bool changed, bool video_color_space,
-                           struct sub_bitmaps *out)
-{
-    if (p->cached_subs_valid && !changed &&
-        p->cached_subs.format == SUBBITMAP_LIBASS)
-    {
-        *out = p->cached_subs;
-        return;
-    }
-
-    *out = (struct sub_bitmaps){.change_id = 1};
-    p->cached_subs_valid = false;
-
-    MP_TARRAY_GROW(p, p->cached_parts, num_parts);
-    for (int i = 0; i < num_parts; i++) {
-        const struct nv_part *s = &parts[i];
-        p->cached_parts[i] = (struct sub_bitmap){
-            .bitmap = (void *)s->bitmap,
-            .stride = s->stride,
-            .libass.color = s->color,
-            .w = s->w, .h = s->h,
-            .dw = s->dw, .dh = s->dh,
-            .x = s->x, .y = s->y,
-        };
-    }
-    struct sub_bitmaps res = {
-        .change_id = changed,
-        .format = SUBBITMAP_LIBASS,
-        .video_color_space = video_color_space,
-        .parts = p->cached_parts,
-        .num_parts = num_parts,
-    };
-
-    if (!pack_libass(p, &res))
-        return;
-
-    *out = res;
-    p->cached_subs = res;
-    p->cached_subs.change_id = 0;
-    p->cached_subs_valid = true;
-}
-#endif
 
 #if HAVE_ASS_PICTURES
 void mp_sub_packer_pack_pictures(struct mp_sub_packer *p, ASS_Picture *pictures,

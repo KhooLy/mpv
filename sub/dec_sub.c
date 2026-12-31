@@ -34,6 +34,7 @@
 #include "common/recorder.h"
 #include "misc/dispatch.h"
 #include "osdep/threads.h"
+#include "video/out/tizen_steps.h"
 
 extern const struct sd_functions sd_ass;
 extern const struct sd_functions sd_lavc;
@@ -452,7 +453,7 @@ struct sub_bitmaps *sub_get_bitmaps(struct dec_sub *sub, struct mp_osd_res dim,
     mp_mutex_lock(&sub->lock);
     int64_t locked = mp_time_ns();
     if (locked - asked > MP_TIME_MS_TO_NS(8))
-        MP_INFO(sub, "subtitles: the picture waited %.0f ms while lines were read\n",
+        MP_MSG(sub, MSGL_TV, "subtitles: the picture waited %.0f ms while lines were read\n",
                 (locked - asked) / 1e6);
 
     pts = pts_to_subtitle(sub, pts);

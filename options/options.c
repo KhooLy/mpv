@@ -1111,7 +1111,8 @@ static const struct MPOpts mp_default_opts = {
     .chapter_seek_threshold = 5.0,
     .hr_seek = 2,
     .hr_seek_framedrop = true,
-    .seek_keyframes = true,
+    // Exact jumps are cheap elsewhere; the TV's decoder needs up to 4 s for one.
+    .seek_keyframes = HAVE_TIZEN_ESPLUS,
     .sync_max_video_change = 1,
     .sync_max_audio_change = 0.125,
     .sync_max_factor = 5,

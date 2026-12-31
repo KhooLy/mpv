@@ -44,7 +44,6 @@
 #include "dec_sub.h"
 #include "ass_mp.h"
 #include "packer.h"
-#include "nv_engine.h"
 #include "sd.h"
 #ifdef __linux__
 #include <sys/resource.h>
@@ -86,7 +85,6 @@
 #define MAX_PENDING 32768
 #define PENDING_URGENT_MS 100
 // More than frames are made ahead, or the last ones have to be made again.
-#define FIRST_FRAMES 6          // that have to be there when playback starts
 #define PENDING_DUE_MS 2800
 // Lines that start up to this much later are taken along.
 #define PENDING_BATCH_MS 250
@@ -109,20 +107,18 @@ struct async_cfg {
     bool converted;
     double render_scale;
     unsigned gen;
-    bool split;         // Nuvio split: the workers render the soft pass too
-    bool nv_on;         // Nuvio engine (sub/nv_engine.c)
-    unsigned nv_gen;    // styles/fonts configured anew
-    unsigned nv_events; // the track's events flushed
+    unsigned style;     // styles or fonts configured anew
+    unsigned events;    // the track's events flushed
 };
 
 #ifdef ASS_PLACEMENTS_API
-// Where a frame has its lines that must not overlap, for each renderer of a split.
+// Where a frame has its lines that must not overlap.
 struct placements {
     double pts;
     unsigned gen;
     bool valid, dep;
-    int num[2];
-    ASS_Placement *list[2];
+    int num;
+    ASS_Placement *list;
 };
 #endif
 
@@ -130,12 +126,6 @@ struct sub_worker {
     struct sd *sd;
     mp_thread thread;
     ASS_Renderer *renderer;
-    ASS_Renderer *renderer_b;   // Nuvio split: the soft pass
-    bool split_on;
-#ifdef HAVE_NV_ENGINE
-    struct nv_engine *nv;
-    struct nv_frame nv_frame;
-#endif
     struct mp_sub_packer *packer;
     struct sub_bitmap_copy_cache *cache;
     struct async_cfg cfg;
@@ -245,55 +235,10 @@ struct sd_ass_priv {
     struct sub_bitmaps *hold;
     bool hold_valid;
     double hold_pts;
-#ifdef ASS_NV_SPLIT
-    // Nuvio "Optimized" subtitles (MPV_NV_ASS_SPLIT=0 turns it off): the sharp
-    // pass on ass_renderer at the OSD size, the soft pass (blurred borders,
-    // glows, drawings) on ass_renderer_b at half size, drawn 2x. Off: one
-    // renderer, as stock.
-    struct ass_renderer *ass_renderer_b;
-    bool nv_split;
-    bool nv_split_off; // BGRA output asked: back to one pass on ass_renderer
-#endif
-#ifdef HAVE_NV_ENGINE
-    // Nuvio's engine (sub/nv_engine.c): the snapshot of the lines on screen
-    // and the moving-sign cache, shared with the render-ahead workers.
-    // MPV_NV_ENGINE=0 turns it off; MPV_NV_PHASES: sub-pixel steps of a
-    // moving sign (8 = libass's own, exact); MPV_NV_SIGN_CACHE_MB.
-    bool nv_engine_on;
-    int nv_phases;
-    struct nv_rigid_cache *nv_cache;
-    struct nv_engine *nv_main;
-    struct nv_frame nv_frame;
-    bool nv_last;
-    int64_t nv_stat_time;
-#endif
-    unsigned nv_gen, nv_events;
+    unsigned style, events; // as in async_cfg
 };
 
-#ifdef ASS_NV_SPLIT
-#define NV_SPLIT_K 2
-#endif
 
-#ifdef HAVE_NV_ENGINE
-// sdim: the OSD size the renderers were configured with (render scale in).
-static struct nv_layout nv_layout_for(int phases, const struct mp_osd_res *sdim,
-                                      bool split, double par, int storage_w,
-                                      int storage_h, unsigned gen, unsigned events)
-{
-    uint64_t k = UINT64_C(1469598103934665603);
-    uint64_t parts[] = {(uint64_t)llrint(par * 1e6), storage_w, storage_h, gen};
-    for (int i = 0; i < MP_ARRAY_SIZE(parts); i++)
-        k = (k ^ parts[i]) * UINT64_C(1099511628211);
-    return (struct nv_layout){
-        .w = sdim->w, .h = sdim->h,
-        .ml = sdim->ml, .mt = sdim->mt, .mr = sdim->mr, .mb = sdim->mb,
-        .k = split ? NV_SPLIT_K : 1,
-        .phases = phases,
-        .key = k,
-        .events_gen = events,
-    };
-}
-#endif
 
 struct seen_packet {
     int64_t sig;
@@ -512,8 +457,7 @@ static void upscale_parts(struct sub_bitmaps *bm, double s)
         return;
     for (int n = 0; n < bm->num_parts; n++) {
         struct sub_bitmap *b = &bm->parts[n];
-        // dw/dh, not w/h: the Nuvio split's soft parts are already drawn
-        // NV_SPLIT_K times their bitmap size.
+        // dw/dh, not w/h: small signs are drawn enlarged already.
         // Rounded the same way on both sides, so the blocks of a sparse image
         // still meet: no gap, and no line that is drawn twice.
         int x0 = lrint(b->x / s);
@@ -559,7 +503,7 @@ static void adapt_render_scale(struct sd *sd)
         ctx->scale_changed = now;
         ctx->sync_ema *= r * r;
         ctx->async_ema *= r * r;
-        MP_INFO(sd, "subtitle render scale %.2f (cost %.1f ms, frame %.1f ms, %.2f s ahead)\n",
+        MP_MSG(sd, MSGL_TV, "subtitle render scale %.2f (cost %.1f ms, frame %.1f ms, %.2f s ahead)\n",
                 ctx->render_scale, cost * 1000, ctx->step * 1000, ahead);
     }
     mp_mutex_unlock(&ctx->mu);
@@ -574,12 +518,6 @@ static void enable_output(struct sd *sd, bool enable)
         workers_stop(sd);
         ass_renderer_done(ctx->ass_renderer);
         ctx->ass_renderer = NULL;
-#ifdef ASS_NV_SPLIT
-        if (ctx->ass_renderer_b) {
-            ass_renderer_done(ctx->ass_renderer_b);
-            ctx->ass_renderer_b = NULL;
-        }
-#endif
     } else {
         ctx->ass_renderer = ass_renderer_init(ctx->ass_library);
         set_frame_threads(ctx->ass_renderer, sd, true);
@@ -589,28 +527,6 @@ static void enable_output(struct sd *sd, bool enable)
 
         mp_ass_configure_fonts(ctx->ass_renderer, sd->opts->sub_style,
                                sd->global, sd->log);
-#ifdef ASS_NV_SPLIT
-        if (ctx->nv_split) {
-            ctx->ass_renderer_b = ass_renderer_init(ctx->ass_library);
-            if (ctx->ass_renderer_b) {
-                mp_ass_configure_fonts(ctx->ass_renderer_b, sd->opts->sub_style,
-                                       sd->global, sd->log);
-                ass_nv_set_split(ctx->ass_renderer, 1, 0);
-                ass_nv_set_split(ctx->ass_renderer_b, 2, 1);
-                ctx->nv_split_off = false;
-#ifdef ASS_NV_API_OUTLINE_LOD
-                // Nuvio's own engine, fixed since its logs 5-6: outlines
-                // simplified to 1/8 px (rough fonts were rasterized from
-                // ~2000 sub-pixel points per glyph every animated frame).
-                // Optimized only: Full stays libass as mpvNova runs it.
-                ass_nv_set_outline_lod(ctx->ass_renderer, 8);
-                ass_nv_set_outline_lod(ctx->ass_renderer_b, 8);
-#endif
-                MP_INFO(sd, "libass split render: sharp pass 100%%, soft pass %d%%, "
-                        "outlines 1/8 px\n", 100 / NV_SPLIT_K);
-            }
-        }
-#endif
     }
 }
 
@@ -655,39 +571,8 @@ static void assobjects_init(struct sd *sd)
     ass_configure_prune(ctx->ass_track, sd->opts->ass_prune_delay * 1000.0);
 #endif
 
-#ifdef ASS_NV_SPLIT
-    // On by default, with mpvNova's edge mode 1, as in the Nuvio Tizen app;
-    // MPV_NV_ASS_SPLIT=0 and LIBASS_EXPERIMENTAL_EDGES=0 turn them off.
-    const char *split = getenv("MPV_NV_ASS_SPLIT");
-    ctx->nv_split = !split || strcmp(split, "0");
-    setenv("LIBASS_EXPERIMENTAL_EDGES", "1", 0);
-#endif
-#ifdef HAVE_NV_ENGINE
-    const char *eng = getenv("MPV_NV_ENGINE");
-    const char *phases = getenv("MPV_NV_PHASES");
-    const char *cache_mb = getenv("MPV_NV_SIGN_CACHE_MB");
-    ctx->nv_engine_on = !eng || strcmp(eng, "0");
-    ctx->nv_phases = phases ? MPCLAMP(atoi(phases), 1, 8) : 8;
-    int sign_mb = cache_mb ? MPCLAMP(atoi(cache_mb), 8, 512) : 64;
-    if (ctx->nv_engine_on)
-        ctx->nv_cache = nv_rigid_cache_create((size_t)sign_mb << 20);
-    ctx->nv_engine_on = !!ctx->nv_cache;
-    MP_INFO(sd, "Nuvio subtitle engine: %s (moving signs in 1/%d px steps, "
-            "sign cache %d MB)\n", ctx->nv_engine_on ? "on" : "off",
-            ctx->nv_phases, sign_mb);
-#endif
     enable_output(sd, true);
     ass_set_cache_limits(ctx->ass_renderer, sd->opts->sub_glyph_limit, sd->opts->sub_bitmap_max_size);
-#ifdef ASS_NV_SPLIT
-    if (ctx->ass_renderer_b) {
-        // Optimized: Nuvio's own engine's bitmap caches, 96 MB sharp + 64 MB
-        // soft, unless set by hand (libass's default is larger, per renderer:
-        // a busy sign scene took mpv from 500 to 620 MB on a 1.7 GB TV).
-        int mb = sd->opts->sub_bitmap_max_size;
-        ass_set_cache_limits(ctx->ass_renderer, sd->opts->sub_glyph_limit, mb ? mb : 96);
-        ass_set_cache_limits(ctx->ass_renderer_b, sd->opts->sub_glyph_limit, mb ? mb : 64);
-    }
-#endif
 }
 
 static void assobjects_destroy(struct sd *sd)
@@ -695,13 +580,6 @@ static void assobjects_destroy(struct sd *sd)
     struct sd_ass_priv *ctx = sd->priv;
 
     workers_stop(sd);
-#ifdef HAVE_NV_ENGINE
-    nv_frame_free(&ctx->nv_frame);
-    nv_engine_destroy(ctx->nv_main);
-    ctx->nv_main = NULL;
-    nv_rigid_cache_destroy(ctx->nv_cache);
-    ctx->nv_cache = NULL;
-#endif
     ass_free_track(ctx->ass_track);
     ass_free_track(ctx->shadow_track);
     enable_output(sd, false);
@@ -1098,25 +976,17 @@ static float get_libass_scale_height(struct mp_osd_res *dim, bool use_margins)
         return MPMIN(dim->h, dim->w / vidw * vidh);
 }
 
-// k: frame size of `priv` relative to `dim` (1, or 1/NV_SPLIT_K for the Nuvio
-// soft pass). Only the main renderer changes the track itself.
+// Only the main renderer changes the track itself.
 static void configure_ass(struct sd *sd, struct mp_osd_res *dim,
-                          bool converted, ASS_Track *track, ASS_Renderer *priv,
-                          double k)
+                          bool converted, ASS_Track *track, ASS_Renderer *priv)
 {
     struct mp_subtitle_opts *opts = sd->opts;
     struct mp_subtitle_shared_opts *shared_opts = sd->shared_opts;
     struct sd_ass_priv *ctx = sd->priv;
     bool main = priv == ctx->ass_renderer;
 
-    if (k == 1) {
-        ass_set_frame_size(priv, dim->w, dim->h);
-        ass_set_margins(priv, dim->mt, dim->mb, dim->ml, dim->mr);
-    } else {
-        ass_set_frame_size(priv, lrint(dim->w * k), lrint(dim->h * k));
-        ass_set_margins(priv, lrint(dim->mt * k), lrint(dim->mb * k),
-                        lrint(dim->ml * k), lrint(dim->mr * k));
-    }
+    ass_set_frame_size(priv, dim->w, dim->h);
+    ass_set_margins(priv, dim->mt, dim->mb, dim->ml, dim->mr);
 
     bool set_use_margins = false;
     float set_sub_pos = 0.0f;
@@ -1191,7 +1061,7 @@ static void configure_ass(struct sd *sd, struct mp_osd_res *dim,
     }
     ass_set_font_scale(priv, set_font_scale);
     ass_set_hinting(priv, set_hinting);
-    ass_set_line_spacing(priv, set_line_spacing * k);
+    ass_set_line_spacing(priv, set_line_spacing);
 #if LIBASS_VERSION >= 0x01600010
     if (main && converted) {
         ass_track_set_feature(track, ASS_FEATURE_WRAP_UNICODE, 1);
@@ -1409,8 +1279,8 @@ static bool same_cfg(const struct async_cfg *a, const struct async_cfg *b)
 {
     return a->format == b->format && osd_res_equals(a->dim, b->dim) && a->scale == b->scale &&
            a->converted == b->converted && a->storage_w == b->storage_w &&
-           a->storage_h == b->storage_h && a->split == b->split && a->nv_on == b->nv_on &&
-           a->nv_gen == b->nv_gen && a->nv_events == b->nv_events;
+           a->storage_h == b->storage_h &&
+           a->style == b->style && a->events == b->events;
 }
 
 static void queue_clear(struct sd_ass_priv *ctx)
@@ -1446,32 +1316,15 @@ static double late_window(struct sd *sd)
 static void worker_configure(struct sd *sd, struct sub_worker *w,
                              const struct async_cfg *cfg, ASS_Track *track)
 {
-    bool split = cfg->split && w->renderer_b;
-#ifdef ASS_NV_SPLIT
-    if (split != w->split_on) {
-        ass_nv_set_split(w->renderer, split ? 1 : 0, 0);
-        w->split_on = split;
-        w->cfg_valid = false;
-    }
-#endif
     if (!w->cfg_valid || w->cfg.gen != cfg->gen ||
         !osd_res_equals(w->cfg.dim, cfg->dim) ||
         w->cfg.render_scale != cfg->render_scale)
     {
         struct mp_osd_res dim = scale_dim(cfg->dim, cfg->render_scale);
-        configure_ass(sd, &dim, cfg->converted, track, w->renderer, 1);
-#ifdef ASS_NV_SPLIT
-        if (split)
-            configure_ass(sd, &dim, cfg->converted, track, w->renderer_b,
-                          1.0 / NV_SPLIT_K);
-#endif
+        configure_ass(sd, &dim, cfg->converted, track, w->renderer);
     }
     ass_set_pixel_aspect(w->renderer, cfg->scale);
     ass_set_storage_size(w->renderer, cfg->storage_w, cfg->storage_h);
-    if (split) {
-        ass_set_pixel_aspect(w->renderer_b, cfg->scale);
-        ass_set_storage_size(w->renderer_b, cfg->storage_w, cfg->storage_h);
-    }
     w->cfg = *cfg;
     w->cfg_valid = true;
 }
@@ -1500,12 +1353,10 @@ static void copy_places(struct placements *to, const struct placements *from)
 {
     struct placements old = *to;
     *to = *from;
-    for (int i = 0; i < 2; i++) {
-        to->list[i] = old.list[i];
-        MP_TARRAY_GROW(NULL, to->list[i], from->num[i]);
-        if (from->num[i])
-            memcpy(to->list[i], from->list[i], from->num[i] * sizeof(ASS_Placement));
-    }
+    to->list = old.list;
+    MP_TARRAY_GROW(NULL, to->list, from->num);
+    if (from->num)
+        memcpy(to->list, from->list, from->num * sizeof(ASS_Placement));
 }
 
 // The frame before this one, as far as it is made. ctx->mu is held.
@@ -1526,7 +1377,7 @@ static struct placements *places_before(struct sd_ass_priv *ctx, double pts, uns
 // made, and gives their places to the renderers. Returns false if nobody wants the
 // frame any more; *given: whether there were any.
 static bool take_turn(struct sd_ass_priv *ctx, struct sub_worker *w, double pts,
-                      unsigned gen, unsigned epoch, ASS_Renderer *rb, bool *given)
+                      unsigned gen, unsigned epoch, bool *given)
 {
     *given = false;
     mp_mutex_lock(&ctx->mu);
@@ -1544,32 +1395,25 @@ static bool take_turn(struct sd_ass_priv *ctx, struct sub_worker *w, double pts,
     struct placements *p = places_before(ctx, pts, gen);
     if (wanted && p) {
         copy_places(&w->places, p);
-        *given = p->num[0] || p->num[1];
+        *given = p->num;
     }
     mp_mutex_unlock(&ctx->mu);
-    if (*given) {
-        ass_set_placements(w->renderer, w->places.list[0], w->places.num[0]);
-        if (rb)
-            ass_set_placements(rb, w->places.list[1], w->places.num[1]);
-    }
+    if (*given)
+        ass_set_placements(w->renderer, w->places.list, w->places.num);
     return wanted;
 }
 
-static void read_places(struct sub_worker *w, double pts, unsigned gen, bool dep,
-                        ASS_Renderer *rb)
+static void read_places(struct sub_worker *w, double pts, unsigned gen, bool dep)
 {
     struct placements *p = &w->places;
     p->pts = pts;
     p->gen = gen;
     p->dep = dep;
     p->valid = true;
-    for (int i = 0; i < 2; i++) {
-        ASS_Renderer *r = i ? rb : w->renderer;
-        p->num[i] = r ? ass_get_placements(r, NULL, 0) : 0;
-        MP_TARRAY_GROW(NULL, p->list[i], p->num[i]);
-        if (p->num[i])
-            ass_get_placements(r, p->list[i], p->num[i]);
-    }
+    p->num = ass_get_placements(w->renderer, NULL, 0);
+    MP_TARRAY_GROW(NULL, p->list, p->num);
+    if (p->num)
+        ass_get_placements(w->renderer, p->list, p->num);
 }
 
 // ctx->mu is held.
@@ -1608,33 +1452,6 @@ static MP_THREAD_VOID worker_main(void *arg)
                          bitmaps > 0 ? MPMAX(bitmaps / 4, 16) : 16);
 #if HAVE_ASS_RENDER_AHEAD
     ass_set_stateless(w->renderer, 1);
-#endif
-#ifdef ASS_NV_SPLIT
-    // The Optimized split here too: a soft-pass renderer of its own (set up
-    // as the main one in enable_output). The main thread made ass_renderer_b
-    // before the workers started and keeps it until they stop.
-    if (ctx->ass_renderer_b && !ctx->nv_split_off) {
-        w->renderer_b = ass_renderer_init(ctx->ass_library);
-        if (w->renderer_b) {
-            mp_ass_configure_fonts(w->renderer_b, sd->opts->sub_style, sd->global, sd->log);
-            ass_set_cache_limits(w->renderer_b, sd->opts->sub_glyph_limit,
-                                 bitmaps > 0 ? MPMAX(bitmaps / 4, 16) : 24);
-#if HAVE_ASS_RENDER_AHEAD
-            ass_set_stateless(w->renderer_b, 1);
-#endif
-            ass_nv_set_split(w->renderer, 1, 0);
-            ass_nv_set_split(w->renderer_b, 2, 1);
-            w->split_on = true;
-#ifdef ASS_NV_API_OUTLINE_LOD
-            ass_nv_set_outline_lod(w->renderer, 8);
-            ass_nv_set_outline_lod(w->renderer_b, 8);
-#endif
-        }
-    }
-#endif
-#ifdef HAVE_NV_ENGINE
-    if (ctx->nv_cache)
-        w->nv = nv_engine_create(ctx->ass_library, ctx->nv_cache);
 #endif
     w->packer = mp_sub_packer_alloc(NULL);
 
@@ -1700,12 +1517,6 @@ static MP_THREAD_VOID worker_main(void *arg)
             covered |= fabs(ctx->queue[n].pts - ctx->sched) < ctx->step / 2;
         if (covered || ctx->sched - base > NEEDED_WORKERS_SEC)
             wanted = MPMIN(wanted, needed);
-#if HAVE_TIZEN_ESPLUS
-        // The decoder needs the cores as well, and drawing one of them.
-        if (ctx->sched - base > NEEDED_WORKERS_SEC &&
-            (atomic_load(&esplus_fix) & ESPLUS_FIX_FEW_SUBS) && esplus_sound_only())
-            wanted = MPMIN(wanted, 2);
-#endif
         // After a start one alone, a little faster than they are shown, once some are ready.
         // Then up to twice as fast: the lead comes back bit by bit, not at once.
         double runs = esplus_runs_for(ESPLUS_FIX_CALM_SUBS);
@@ -1728,7 +1539,7 @@ static MP_THREAD_VOID worker_main(void *arg)
         if (ready)
             continue;
         if (calm && !ctx->calm_next)
-            MP_INFO(sd, "calm start: threads in no hurry\n");
+            MP_MSG(sd, MSGL_TV, "calm start: threads in no hurry\n");
         if (calm)
             ctx->calm_next = now + (int64_t)(ctx->step * (runs < 2 ? 0.8e9 : 0.5e9));
 
@@ -1748,12 +1559,6 @@ static MP_THREAD_VOID worker_main(void *arg)
 #endif
         mp_mutex_unlock(&ctx->mu);
 
-#if HAVE_TIZEN_ESPLUS
-        // Only while it draws. Behind the decoder's threads on the other cores it kept the
-        // lock for up to 60 ms, and the picture on its way to the screen waited for that.
-        bool aside = atomic_load(&esplus_core_free) && esplus_sound_only() &&
-                     esplus_leave_core(0, true);
-#endif
         if (!yields) {
             yields = worker_yield();
             bool store = yields;
@@ -1764,7 +1569,7 @@ static MP_THREAD_VOID worker_main(void *arg)
 #endif
             mp_sub_packer_set_store(w->packer, store);
             if (yields)
-                MP_INFO(sd, "render-ahead: this thread lets everything else go first\n");
+                MP_MSG(sd, MSGL_TV, "render-ahead: this thread lets everything else go first\n");
         }
         int64_t t0 = mp_time_ns();
         struct rusage before = {0}, after = {0};
@@ -1772,96 +1577,52 @@ static MP_THREAD_VOID worker_main(void *arg)
         worker_configure(sd, w, &cfg, track);
         int changed;
         long long ts = find_timestamp(sd, pts + 5e-5);
-        ASS_Renderer *rb = w->split_on ? w->renderer_b : NULL;
         struct sub_bitmaps *bm = NULL;
-        bool dep = true, done = false;
-#ifdef HAVE_NV_ENGINE
-        if (w->nv && cfg.nv_on) {
+        bool dep = true;
 #ifdef ASS_NV_API_FLAT_UNWRITTEN
-            ass_nv_set_flat_unwritten(w->renderer, 0);      // copies whole images
+        // Signs are flat almost everywhere: the renderer need not write what the
+        // packer takes from the map.
+        mp_sub_packer_set_sparse(w->packer, true);
+        bool uses_map = mp_sub_packer_uses_map(w->packer, cfg.format);
+#ifdef ASS_NV_SMALL
+        ass_nv_set_flat_unwritten(w->renderer, uses_map ? ASS_NV_SMALL : 0);
+#else
+        ass_nv_set_flat_unwritten(w->renderer, uses_map);
 #endif
-            struct mp_osd_res sdim = scale_dim(cfg.dim, cfg.render_scale);
-            struct nv_layout lay = nv_layout_for(ctx->nv_phases, &sdim, !!rb, cfg.scale,
-                                                 cfg.storage_w, cfg.storage_h,
-                                                 cfg.nv_gen, cfg.nv_events);
-            if (nv_engine_render(w->nv, track, ts, w->renderer, rb, &lay, &w->nv_frame)) {
+#endif
+#ifdef ASS_PLACEMENTS_API
+        bool ordered = true, given = false;
+#if HAVE_TIZEN_ESPLUS
+        ordered = atomic_load(&esplus_fix) & ESPLUS_FIX_ORDER;
+#endif
+        in_order &= ordered;
+        if (in_order)
+            take_turn(ctx, w, pts, cfg.gen, epoch, &given);
+#endif
+        ASS_Image *imgs = ass_render_frame(w->renderer, track, ts, &changed);
 #if HAVE_ASS_RENDER_AHEAD
-                dep = ass_frame_history_dependent(w->renderer) ||
-                      (rb && ass_frame_history_dependent(rb));
+        dep = ass_frame_history_dependent(w->renderer);
 #endif
-                if (!dep) {
-                    struct sub_bitmaps res = {0};
-                    mp_sub_packer_pack_nv(w->packer, w->nv_frame.parts,
-                                          w->nv_frame.num_parts, true, !converted, &res);
-                    bm = sub_bitmaps_copy(&w->cache, &res);
-                    upscale_parts(bm, cfg.render_scale);
-                }
-                nv_frame_release(&w->nv_frame);
-                done = true;
-            }
+#ifdef ASS_PLACEMENTS_API
+        if (ordered) {
+            bool was_dep = dep;
+            if (dep && !in_order &&
+                take_turn(ctx, w, pts, cfg.gen, epoch, &given) && given)
+                imgs = ass_render_frame(w->renderer, track, ts, &changed);
+            read_places(w, pts, cfg.gen, was_dep);
+            dep = false;
         }
 #endif
-        if (!done) {
-#ifdef ASS_NV_API_FLAT_UNWRITTEN
-            // Signs are flat almost everywhere: the renderer need not write what the
-            // packer takes from the map.
+        if (!dep) {
+            struct sub_bitmaps res = {0};
             mp_sub_packer_set_sparse(w->packer, true);
-            bool uses_map = !rb && mp_sub_packer_uses_map(w->packer, cfg.format);
-#ifdef ASS_NV_SMALL
-            ass_nv_set_flat_unwritten(w->renderer, uses_map ? ASS_NV_SMALL : 0);
-#else
-            ass_nv_set_flat_unwritten(w->renderer, uses_map);
-#endif
-#endif
-#ifdef ASS_PLACEMENTS_API
-            bool ordered = true, given = false;
-#if HAVE_TIZEN_ESPLUS
-            ordered = atomic_load(&esplus_fix) & ESPLUS_FIX_ORDER;
-#endif
-            in_order &= ordered;
-            if (in_order)
-                take_turn(ctx, w, pts, cfg.gen, epoch, rb, &given);
-#endif
-            ASS_Image *imgs = ass_render_frame(w->renderer, track, ts, &changed);
-            ASS_Image *imgs_b = rb ? ass_render_frame(rb, track, ts, &changed) : NULL;
-#if HAVE_ASS_RENDER_AHEAD
-            dep = ass_frame_history_dependent(w->renderer) ||
-                  (rb && ass_frame_history_dependent(rb));
-#endif
-#ifdef ASS_PLACEMENTS_API
-            if (ordered) {
-                bool was_dep = dep;
-                if (dep && !in_order &&
-                    take_turn(ctx, w, pts, cfg.gen, epoch, rb, &given) && given)
-                {
-                    imgs = ass_render_frame(w->renderer, track, ts, &changed);
-                    imgs_b = rb ? ass_render_frame(rb, track, ts, &changed) : NULL;
-                }
-                read_places(w, pts, cfg.gen, was_dep, rb);
-                dep = false;
-            }
-#endif
-            if (!dep) {
-                struct sub_bitmaps res = {0};
-                mp_sub_packer_set_sparse(w->packer, true);
-#ifdef ASS_NV_SPLIT
-                if (rb)
-                    mp_sub_packer_pack_ass_split(w->packer, imgs, imgs_b, NV_SPLIT_K,
-                                                 true, !converted, &res);
-                else
-#endif
-                mp_sub_packer_pack_ass(w->packer, &imgs, 1, 2, !converted, cfg.format, &res);
-                bm = sub_bitmaps_copy(&w->cache, &res);
-                upscale_parts(bm, cfg.render_scale);
-            }
+            mp_sub_packer_pack_ass(w->packer, &imgs, 1, 2, !converted, cfg.format, &res);
+            bm = sub_bitmaps_copy(&w->cache, &res);
+            upscale_parts(bm, cfg.render_scale);
         }
         double took = (mp_time_ns() - t0) / 1e9;
         getrusage(RUSAGE_THREAD, &after);
 
-#if HAVE_TIZEN_ESPLUS
-        if (aside)
-            esplus_leave_core(0, false);
-#endif
         mp_mutex_lock(&ctx->mu);
         ctx->busy--;
         w->is_making = false;
@@ -1895,17 +1656,10 @@ static MP_THREAD_VOID worker_main(void *arg)
     mp_mutex_unlock(&ctx->mu);
 
 #ifdef ASS_PLACEMENTS_API
-    talloc_free(w->places.list[0]);
-    talloc_free(w->places.list[1]);
+    talloc_free(w->places.list);
 #endif
     talloc_free(w->cache);
     talloc_free(w->packer);
-#ifdef HAVE_NV_ENGINE
-    nv_frame_free(&w->nv_frame);
-    nv_engine_destroy(w->nv);
-#endif
-    if (w->renderer_b)
-        ass_renderer_done(w->renderer_b);
     ass_renderer_done(w->renderer);
     MP_THREAD_RETURN();
 }
@@ -1933,8 +1687,7 @@ static void workers_stop(struct sd *sd)
     still_drop(ctx);
 #ifdef ASS_PLACEMENTS_API
     for (int n = 0; n < MP_ARRAY_SIZE(ctx->places); n++) {
-        TA_FREEP(&ctx->places[n].list[0]);
-        TA_FREEP(&ctx->places[n].list[1]);
+        TA_FREEP(&ctx->places[n].list);
     }
 #endif
     ctx->async_ema = 0;
@@ -1954,18 +1707,6 @@ static void workers_start(struct sd *sd)
         cpus = sysconf(_SC_NPROCESSORS_ONLN);
 #endif
         want = MPMIN(3, cpus - 1);
-#ifdef HAVE_NV_ENGINE
-        // Nuvio's engine: one render-ahead thread. Each thread has its own
-        // libass renderers and caches; with three, every frame met a cold
-        // cache (libass 22 ms per frame on the S95C, the 4 cores at 90-97%,
-        // 85 video frames dropped in a busy scene), where one thread renders
-        // the frames in order on warm caches, as Nuvio's own renderer does.
-        // MPV_NV_WORKERS=1..3 overrides it (tests).
-        if (ctx->nv_engine_on) {
-            const char *nw = getenv("MPV_NV_WORKERS");
-            want = nw && atoi(nw) > 0 ? atoi(nw) : 1;
-        }
-#endif
     }
     want = MPMIN(want, MAX_WORKERS);
     if (want <= 0)
@@ -2180,18 +1921,6 @@ static bool prepare_first(struct sd *sd, double pts)
         mp_cond_broadcast(&ctx->cv);
         for (int n = 0; n < ctx->num_queue; n++)
             ready |= fabs(ctx->queue[n].pts - pts) < ctx->step / 2;
-#if HAVE_TIZEN_ESPLUS
-        // Where mpv decodes the video itself, every core is busy at a start, and the first
-        // frames of each thread take ten times as long: nothing it needs is there yet. With
-        // 86 new letters in each frame, playback started and fell behind at once.
-        int have = 0;
-        for (int n = 0; n < ctx->num_queue; n++) {
-            double after = (ctx->queue[n].pts - pts) / ctx->step;
-            have += after > -0.5 && after < FIRST_FRAMES - 0.5;
-        }
-        if ((atomic_load(&esplus_fix) & ESPLUS_FIX_HEAVY) && esplus_sound_only())
-            ready &= have >= FIRST_FRAMES;
-#endif
     }
     mp_mutex_unlock(&ctx->mu);
     return ready;
@@ -2344,7 +2073,7 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
             ctx->stat_late++;
         } else if (fabs(e->pts - pts) >= ctx->step / 2) {
             ctx->stat_near++;
-            MP_INFO(sd, "subtitles of another picture: %.3f got those of %.3f, %d ready, step %.3f ms\n",
+            MP_MSG(sd, MSGL_TV, "subtitles of another picture: %.3f got those of %.3f, %d ready, step %.3f ms\n",
                     pts, e->pts, ctx->num_queue, ctx->step * 1000);
             char near[200] = "";
             for (int n = 0; n < ctx->num_queue; n++) {
@@ -2358,7 +2087,7 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
                     snprintf(near + len, sizeof(near) - len, " | thread %d makes %.3f since %.0f ms", n,
                              ctx->workers[n].making, (mp_time_ns() - ctx->workers[n].making_since) / 1e6);
             }
-            MP_INFO(sd, "ready near it:%s | next %.3f\n", near, ctx->sched);
+            MP_MSG(sd, MSGL_TV, "ready near it:%s | next %.3f\n", near, ctx->sched);
         } else {
             ctx->stat_exact++;
         }
@@ -2379,7 +2108,7 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
     return res;
 }
 
-// Every 2 s (and the Nuvio engine every 10 s), also on frames the render-ahead
+// Every 2 s, also on frames the render-ahead
 // workers drew, so the counts cover all frames.
 static void log_stats(struct sd *sd, double rs)
 {
@@ -2388,7 +2117,7 @@ static void log_stats(struct sd *sd, double rs)
     int64_t now = mp_time_ns();
     if (now - ctx->stat_time > 2000000000LL) {
         if (ctx->stat_time)
-            MP_INFO(sd, "subtitle stats: %d on time, %d late, %d held, %d drawn now, %ld LOST "
+            MP_MSG(sd, MSGL_TV, "subtitle stats: %d on time, %d late, %d held, %d drawn now, %ld LOST "
                     "(slowest %.0f ms) | sync %.1f ms, async %.1f ms, %d threads, scale %.2f, up to %.1f MB ahead | %ld frames made, each %.1f + %.1f ms of processor, %ld new pages a frame, %ld in all from swap or disk | %d of another picture | %d without the lock\n",
                     ctx->stat_exact, ctx->stat_late, ctx->stat_held, ctx->stat_misses, ctx->stat_lost,
                     ctx->stat_sync_max * 1000, ctx->sync_ema * 1000,
@@ -2407,22 +2136,6 @@ static void log_stats(struct sd *sd, double rs)
         ctx->stat_sync_max = 0;
         ctx->stat_time = now;
     }
-#ifdef HAVE_NV_ENGINE
-    if (ctx->nv_cache && now - ctx->nv_stat_time > 10000000000LL) {
-        struct nv_stats st;
-        nv_rigid_cache_take_stats(ctx->nv_cache, &st);
-        if (ctx->nv_stat_time && st.frames)
-            MP_INFO(sd, "nv engine 10s: %ld frames | lines %.1f/frame, libass got %.1f | "
-                       "signs from cache %ld, stored %ld, refused %ld | libass %.1f ms/frame, "
-                       "engine %.1f ms/frame | sign cache %.1f MB (peak %.1f) in %d\n",
-                       st.frames, (double)st.lines / st.frames,
-                       (double)st.snapshot / st.frames, st.sign_hits, st.sign_stored,
-                       st.sign_refused, st.libass_ms / st.frames, st.total_ms / st.frames,
-                       st.cache_bytes / 1048576.0, st.cache_peak / 1048576.0,
-                       st.cache_entries);
-        ctx->nv_stat_time = now;
-    }
-#endif
 }
 #if HAVE_ASS_GPU
 static void fill_scene(struct sd_ass_priv *ctx, ASS_Scene *scene, int changed,
@@ -2486,7 +2199,7 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
     drain_events(sd, pts);
     int64_t drained = mp_time_ns() - drain_from;
     if (drained > MP_TIME_MS_TO_NS(8))
-        MP_INFO(sd, "subtitles: adding %d lines took %.0f ms\n", waiting, drained / 1e6);
+        MP_MSG(sd, MSGL_TV, "subtitles: adding %d lines took %.0f ms\n", waiting, drained / 1e6);
 
     double scale = dim.display_par;
     if (!converted && (!shared_opts->ass_style_override[sd->order] ||
@@ -2499,22 +2212,6 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
         if (isnormal(par))
             scale *= par;
     }
-    bool nv_split = false;
-#ifdef ASS_NV_SPLIT
-    ASS_Renderer *renderer_b = ctx->nv_split_off ? NULL : ctx->ass_renderer_b;
-    if (renderer_b && format == SUBBITMAP_BGRA) {
-        // The split needs scaled parts, which only the libass format has.
-        ass_nv_set_split(renderer, 0, 0);
-        ctx->nv_split_off = true;
-        renderer_b = NULL;
-        MP_INFO(sd, "libass split render off: BGRA subtitle output\n");
-    }
-    nv_split = renderer_b && !no_ass;
-#endif
-    bool nv_on = false;
-#ifdef HAVE_NV_ENGINE
-    nv_on = ctx->nv_engine_on && !converted && !no_ass && format != SUBBITMAP_BGRA;
-#endif
     if (sd->opts->ass_adaptive_scale && !no_ass)
         adapt_render_scale(sd);
     else
@@ -2527,18 +2224,13 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
         struct mp_osd_res sdim = scale_dim(dim, rs);
         // Only the scale: that touches this thread's renderer, not the track.
         bool only_scale = ctx->ass_configured && osd_res_equals(old_osd, ctx->osd) &&
-                          !converted && !nv_on;
+                          !converted;
         if (!only_scale)
             async_pause(sd);
-        configure_ass(sd, &sdim, converted, track, renderer, 1);
-#ifdef ASS_NV_SPLIT
-        if (renderer_b)
-            configure_ass(sd, &sdim, converted, track, renderer_b,
-                          1.0 / NV_SPLIT_K);
-#endif
+        configure_ass(sd, &sdim, converted, track, renderer);
         if (!only_scale) {
             async_resume(sd);
-            ctx->nv_gen++;
+            ctx->style++;
         }
         ctx->ass_configured = true;
         ctx->applied_scale = rs;
@@ -2552,12 +2244,6 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
         storage_h = ctx->video_params.h;
     }
     ass_set_storage_size(renderer, storage_w, storage_h);
-#ifdef ASS_NV_SPLIT
-    if (renderer_b) {
-        ass_set_pixel_aspect(renderer_b, scale);
-        ass_set_storage_size(renderer_b, storage_w, storage_h);
-    }
-#endif
 
     bool gpu = format == SUBBITMAP_ASS_GPU && !ctx->has_pictures && rs >= 1.0;
     if (format == SUBBITMAP_ASS_GPU)
@@ -2565,7 +2251,6 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
     if (gpu)
         workers_stop(sd);
 
-    // The render-ahead workers run the Nuvio split and engine too.
     bool async_ok = !gpu && !no_ass && !ctx->has_pictures && opts->ass_prune_delay < 0 && opts->ass_render_threads != 0 &&
                     (ctx->num_workers || opts->ass_render_threads > 0 ||
                      !converted || ctx->sync_ema > ASYNC_ENABLE_SEC);
@@ -2575,15 +2260,14 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
         struct async_cfg cfg = {
             .dim = dim, .format = format, .scale = scale,
             .storage_w = storage_w, .storage_h = storage_h, .converted = converted,
-            .render_scale = rs, .split = nv_split, .nv_on = nv_on,
-            .nv_gen = ctx->nv_gen, .nv_events = ctx->nv_events,
+            .render_scale = rs, .style = ctx->style, .events = ctx->events,
         };
         bool hit;
         int64_t look_from = mp_time_ns();
         struct sub_bitmaps *r = async_lookup(sd, &cfg, pts, find_timestamp(sd, pts), &hit);
         int64_t looked = mp_time_ns() - look_from;
         if (looked > MP_TIME_MS_TO_NS(8))
-            MP_INFO(sd, "subtitles: taking a finished frame took %.0f ms, %d were ready\n",
+            MP_MSG(sd, MSGL_TV, "subtitles: taking a finished frame took %.0f ms, %d were ready\n",
                     looked / 1e6, ctx->num_queue);
         ctx->stat_hits += hit;
         if (hit) {
@@ -2606,46 +2290,8 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
 #if HAVE_ASS_GPU
     ass_set_scenes(renderer, gpu);
 #endif
-#ifdef HAVE_NV_ENGINE
-    if (nv_on) {
-        if (!ctx->nv_main)
-            ctx->nv_main = nv_engine_create(ctx->ass_library, ctx->nv_cache);
-        struct mp_osd_res sdim = scale_dim(dim, rs);
-        struct nv_layout lay = nv_layout_for(ctx->nv_phases, &sdim, nv_split, scale,
-                                             storage_w, storage_h, ctx->nv_gen,
-                                             ctx->nv_events);
-        if (ctx->nv_main && nv_engine_render(ctx->nv_main, track, ts, renderer,
-                                             nv_split ? renderer_b : NULL, &lay,
-                                             &ctx->nv_frame))
-        {
-            mp_sub_packer_pack_nv(ctx->packer, ctx->nv_frame.parts, ctx->nv_frame.num_parts,
-                                  ctx->nv_frame.changed || !ctx->nv_last, !converted, res);
-            nv_frame_release(&ctx->nv_frame);
-            ctx->nv_last = true;
-            goto rendered;
-        }
-    }
-    // the packer's cached picture came from the other path
-    changed = ctx->nv_last;
-    ctx->nv_last = false;
-    {
-    int changed_plain;
-    ASS_Image *imgs = ass_render_frame(renderer, track, ts, &changed_plain);
-    changed |= changed_plain;
-#else
-    {
     ASS_Image *imgs = ass_render_frame(renderer, track, ts, &changed);
-#endif
     mp_sub_packer_set_sparse(ctx->packer, true);
-#ifdef ASS_NV_SPLIT
-    if (renderer_b) {
-        int changed_b;
-        ASS_Image *imgs_b = ass_render_frame(renderer_b, track, ts, &changed_b);
-        mp_sub_packer_pack_ass_split(ctx->packer, imgs, imgs_b, NV_SPLIT_K,
-                                     changed || changed_b, !converted, res);
-    } else
-#endif
-    {
 #if HAVE_ASS_PICTURES
     ASS_Picture *pictures = ass_get_pictures(renderer);
 #if HAVE_ASS_GPU
@@ -2673,11 +2319,6 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
     ctx->had_pictures = pictures;
 #else
     mp_sub_packer_pack_ass(ctx->packer, &imgs, 1, changed, !converted, format, res);
-#endif
-    }
-    }
-#ifdef HAVE_NV_ENGINE
-rendered:;
 #endif
     double took = (mp_time_ns() - t0) / 1e9;
     ctx->stat_sync_max = MPMAX(ctx->stat_sync_max, took);
@@ -2928,7 +2569,7 @@ static void reset_inner(struct sd *sd)
     ctx->packed_pts = MP_NOPTS_VALUE;
     if (sd->opts->sub_clear_on_seek || ctx->clear_once) {
         ass_flush_events(ctx->ass_track);
-        ctx->nv_events++;
+        ctx->events++;
         ctx->num_seen_packets = 0;
         if (ctx->seen_table_size)
             memset(ctx->seen_table, 0, ctx->seen_table_size * sizeof(int));
@@ -3039,7 +2680,7 @@ static int control(struct sd *sd, enum sd_ctrl cmd, void *arg)
         // everything ahead anew for that, at once, stopped the picture.
         if (sd->only_moved && ctx->num_workers && ctx->ass_configured) {
             mp_mutex_lock(&ctx->mu);
-            bool gently = ctx->cfg_valid && !ctx->cfg.converted && !ctx->cfg.nv_on;
+            bool gently = ctx->cfg_valid && !ctx->cfg.converted;
             if (gently) {
                 ctx->cfg.gen++;
                 ctx->sched = MPMIN(ctx->sched, ctx->req_pts + MOVED_SEC);

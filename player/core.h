@@ -363,7 +363,6 @@ typedef struct MPContext {
     bool restart_complete;
     // When the decoder started building its lead after a seek (Fluxa).
     double restart_lead_since;
-    int restart_lead_first;     // decoded frames there were then
     double drawn_since;         // when the start began to wait for the first picture
     int restart_lead_check;     // pictures until the log says how many are left
     int play_dir;

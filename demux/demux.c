@@ -48,7 +48,6 @@
 #include "timeline.h"
 #include "stheader.h"
 #include "cue.h"
-#include "video/out/tizen_esplus.h"
 #include "video/out/tizen_steps.h"
 
 // Demuxer list
@@ -2692,7 +2691,7 @@ static bool read_packet(struct demux_internal *in)
     // While the video runs and enough is loaded: three times what it needs, no more. A few
     // ms at a time. With the video on the CPU as well: three cores decoded large pictures, and
     // loading at full speed took the one that was left for the GPU's driver.
-    bool cpu = (atomic_load(&esplus_fix) & ESPLUS_FIX_CPU_READ) && esplus_sound_only();
+    bool cpu = esplus_calm_cpu_read();
     if (pkt && !read_more && ready > CALM_READY_SEC && !isinf(ready) &&
         (cpu || esplus_runs_for(ESPLUS_FIX_CALM_READ) >= 0))
     {
@@ -2764,7 +2763,7 @@ static uint64_t back_limit(struct demux_internal *in, uint64_t back, uint64_t ma
 
         if (in->spare_time - in->log_time > MP_TIME_S_TO_NS(10)) {
             in->log_time = in->spare_time;
-            MP_INFO(in, "loaded: %.0f MB behind and in other places, %.0f MB ahead | this "
+            MP_MSG(in, MSGL_TV, "loaded: %.0f MB behind and in other places, %.0f MB ahead | this "
                     "place %.0f s, %.1f Mbit/s | TV %.0f MB from its eighth\n",
                     back / 1048576.0, (in->total_bytes - back) / 1048576.0, secs,
                     in->back_rate * 8 / 1e6, in->spare / 1048576.0);

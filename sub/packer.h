@@ -45,20 +45,6 @@ void mp_sub_packer_set_store(struct mp_sub_packer *p, bool on);
 bool mp_sub_packer_uses_map(struct mp_sub_packer *p, int format);
 int mp_sub_packer_take_lost(struct mp_sub_packer *p);
 
-#ifdef ASS_NV_SPLIT
-// Nuvio split render (libass-nv ass_nv_set_split): `sharp` was rendered at the
-// OSD size, `soft` at 1/k of it. The soft images are drawn k times larger and
-// both lists are merged by ass_nv_image_key (libass's own stacking order).
-void mp_sub_packer_pack_ass_split(struct mp_sub_packer *p, ASS_Image *sharp,
-                                  ASS_Image *soft, int k, bool changed,
-                                  bool video_color_space, struct sub_bitmaps *out);
-
-// Nuvio engine (sub/nv_engine.h): its parts, already merged in stacking order.
-struct nv_part;
-void mp_sub_packer_pack_nv(struct mp_sub_packer *p, const struct nv_part *parts,
-                           int num_parts, bool changed, bool video_color_space,
-                           struct sub_bitmaps *out);
-#endif
 
 #if HAVE_ASS_PICTURES
 void mp_sub_packer_pack_pictures(struct mp_sub_packer *p, ASS_Picture *pictures,
