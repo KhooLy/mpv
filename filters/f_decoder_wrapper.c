@@ -1398,6 +1398,29 @@ static void calm_refill(struct priv *p, size_t bytes)
         !esplus_sound_only())
         return;
     int fix = atomic_load(&esplus_fix);
+    // All the slowing down below was made while the TV ran every thread of the app as a
+    // real-time one: the decoder then really kept the GPU's driver from its cores. As an
+    // ordinary thread it does not, and what it gets done early covers the heavy parts.
+    if (fix & ESPLUS_FIX_FREE_RUN) {
+        if (p->core_left)
+            leave_a_core(p, false);
+        if (p->refill_num > 60)
+            return;
+        int64_t at = mp_time_ns();
+        if (!p->refill_num) {
+            update_queue_config(p); // the option may have changed
+            p->refill_log.from = p->refill_log.at = at;
+            p->refill_log.self = p->refill_log.tv = 0;
+            p->refill_log.ready[0] = p->refill_log.cores[0] = p->refill_log.all[0] = 0;
+        }
+        p->refill_num++;
+        if (p->refill_num <= 5)
+            p->refill_bytes += bytes;
+        if (p->refill_num == 5 && (fix & ESPLUS_FIX_HEAVY) && p->refill_bytes > 5 * ESPLUS_HEAVY_BYTES)
+            atomic_store(&p->jump_lead, ESPLUS_HEAVY_LEAD);
+        log_refill(p, at, mp_async_queue_get_frames(p->queue));
+        return;
+    }
     // Large and small ones take turns: go by the last few, not by each. They can also begin
     // later (small ones after the jump, then 600 to 900 kB each 2 s after the start), so this
     // looks at all of them, not only at those after a jump.

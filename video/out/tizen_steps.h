@@ -31,7 +31,8 @@ struct mp_log;
 #define ESPLUS_FIX_FIRST_SUBS 65536 // the TV's first picture after a start gets the subtitles of the one it shows
 #define ESPLUS_FIX_HEAVY 131072 // large pictures after a jump on the CPU: more of them ready, then decoded slower
 #define ESPLUS_FIX_HEAD 262144 // after a jump on the CPU the first picture stands until three more are drawn
-#define ESPLUS_FIX_REST 524288 // test: with large pictures nothing is decoded for 0.3 s after a start
+#define ESPLUS_FIX_REST 0 // was a test: with large pictures nothing decoded for 0.3 s after a start
+#define ESPLUS_FIX_FREE_RUN 524288 // after a jump the decoder is not slowed down in any way
 #define ESPLUS_FIX_FIRST_IN_LINE 1048576 // with the video on the CPU: drawing and the GPU's driver get a core first
 #define ESPLUS_FIX_FEW_SUBS 2097152 // with the video on the CPU: two subtitle threads at most once some frames are ready
 #define ESPLUS_FIX_LATE_FETCH 4194304 // for tests: H.264 on the CPU fetches its reference pictures as FFmpeg does, not early
@@ -42,8 +43,8 @@ struct mp_log;
 #define ESPLUS_FIX_EARLY_BUFFERS 134217728 // the decoder's buffers are all made before playback starts
 #define ESPLUS_FIX_EASE 1073741824 // after a jump to large pictures: no sudden change of the decoder's pace
 #define ESPLUS_FIX_KEEP_FREED 268435456 // freed memory stays with us while a video plays
-#define ESPLUS_FIX_DEFAULT (ESPLUS_FIX_EASE | ESPLUS_FIX_KEEP_FREED | ESPLUS_FIX_EARLY_BUFFERS | ESPLUS_FIX_KEEP_CORE | ESPLUS_FIX_CPU_READ | ESPLUS_FIX_SPREAD | ESPLUS_FIX_CORE | ESPLUS_FIX_HEAD | ESPLUS_FIX_HEAVY | ESPLUS_FIX_FIRST_SUBS | ESPLUS_FIX_IMPORTS | ESPLUS_FIX_STORE | ESPLUS_FIX_DIRECT | \
-                            ESPLUS_FIX_PACE | ESPLUS_FIX_JUMP_SUBS | \
+#define ESPLUS_FIX_DEFAULT (ESPLUS_FIX_FREE_RUN | ESPLUS_FIX_KEEP_FREED | ESPLUS_FIX_EARLY_BUFFERS | ESPLUS_FIX_CPU_READ | ESPLUS_FIX_HEAD | ESPLUS_FIX_FIRST_SUBS | ESPLUS_FIX_IMPORTS | ESPLUS_FIX_STORE | ESPLUS_FIX_DIRECT | \
+                            ESPLUS_FIX_JUMP_SUBS | \
                             ESPLUS_FIX_QUEUE | ESPLUS_FIX_ORDER | ESPLUS_FIX_AHEAD | \
                             ESPLUS_FIX_MAKE | ESPLUS_FIX_CALM_SUBS | ESPLUS_FIX_CALM_READ | \
                             ESPLUS_FIX_FIRST)

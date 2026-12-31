@@ -666,7 +666,14 @@ static bool check_for_forced_eof(struct MPContext *mpctx)
 static struct {
     bool wait, snap;
     double since, at, tv;
+    double settled; // until then a slow start of the clock is let be
+    double lean;    // how far the pictures stay ahead of the clock because of it
 } start_clock;
+
+// The clock often runs up to 28 ms slow in its first half second. Followed, it cost one
+// uneven picture; that far apart, picture and sound still seem together.
+#define SETTLING_TIME 1.5
+#define MAX_LEAN 0.035
 
 static bool sound_clock_runs(struct MPContext *mpctx)
 {
@@ -761,12 +768,30 @@ static void update_avsync_before_frame(struct MPContext *mpctx)
         mpctx->last_time = mpctx->time_frame_at;
 #if HAVE_TIZEN_ESPLUS
         first_frame |= start_clock.snap;
+        if (start_clock.snap && mpctx->next_frames[0]->imgfmt != IMGFMT_ESPLUS)
+            start_clock.settled = mp_time_sec() + SETTLING_TIME;
+        buffered_audio -= start_clock.lean;
 #endif
 
         double predicted = mpctx->delay / mpctx->video_speed +
                            mpctx->time_frame;
         double difference = buffered_audio - predicted;
         MP_STATS(mpctx, "value %f audio-diff", difference);
+#if HAVE_TIZEN_ESPLUS
+        if (start_clock.settled && !first_frame) {
+            double lean = start_clock.lean + difference;
+            if (fabs(lean) <= MAX_LEAN) {
+                start_clock.lean = lean;
+                buffered_audio = predicted;
+                difference = 0;
+            }
+            if (mp_time_sec() > start_clock.settled) {
+                start_clock.settled = 0;
+                MP_INFO(mpctx, "sound clock moved %.0f ms while it started, left so\n",
+                        start_clock.lean * 1e3);
+            }
+        }
+#endif
 
         if (opts->autosync && !first_frame) {
             /* Smooth reported playback position from AO by averaging
