@@ -52,6 +52,9 @@
 #include "options/m_option.h"
 #include "options/options.h"
 #include "misc/bstr.h"
+#include "osdep/threads.h"
+#include "osdep/timer.h"
+#include "video/out/tizen_memory.h"
 #include "stream/stream.h"
 #include "video/csputils.h"
 #include "video/mp_image.h"
@@ -178,6 +181,7 @@ typedef struct mkv_index {
     int tnum;
     int64_t timecode, duration;
     uint64_t filepos; // position of the cluster which contains the packet
+    int64_t relpos;   // of the block, after the cluster's header; -1: not known
 } mkv_index_t;
 
 struct block_info {
@@ -240,6 +244,13 @@ typedef struct mkv_demuxer {
     // Packets to return.
     struct demux_packet **packets;
     int num_packets;
+
+    // Where the time of a jump goes, until its first video packet is there.
+    struct {
+        int64_t asked, sought, first;   // mp_time_ns; 0: no jump
+        int64_t from;                   // file position it starts reading at
+        int64_t start_tc;               // of the first video block read
+    } jump;
 
     bool probably_webm_dash_init;
 
@@ -1064,6 +1075,7 @@ static void cue_index_add(demuxer_t *demuxer, int track_id, uint64_t filepos,
         .filepos = filepos,
         .timecode = timecode,
         .duration = duration,
+        .relpos = -1,
     };
 
     mkv_d->num_indexes++;
@@ -1088,6 +1100,54 @@ static void add_block_position(demuxer_t *demuxer, struct mkv_track *track,
     }
     cue_index_add(demuxer, track->tnum, filepos, timecode, duration);
     track->last_index_entry = mkv_d->num_indexes - 1;
+}
+
+// Where the video can be entered, for the player to pick a jump's target. A copy: the
+// index itself belongs to the demuxer's thread.
+static struct {
+    mp_static_mutex lock;
+    char *filename;
+    double *times;
+    int num;
+} keyframes = {.lock = MP_STATIC_MUTEX_INITIALIZER};
+
+static void publish_keyframes(struct demuxer *demuxer)
+{
+    mkv_demuxer_t *mkv_d = demuxer->priv;
+    int tnum = -1;
+    for (int n = 0; n < mkv_d->num_tracks && tnum < 0; n++) {
+        if (mkv_d->tracks[n]->type == MATROSKA_TRACK_VIDEO)
+            tnum = mkv_d->tracks[n]->tnum;
+    }
+    mp_mutex_lock(&keyframes.lock);
+    talloc_free(keyframes.filename);
+    keyframes.filename = talloc_strdup(NULL, demuxer->filename);
+    keyframes.times = NULL;
+    keyframes.num = 0;
+    for (size_t n = 0; n < mkv_d->num_indexes; n++) {
+        if (mkv_d->indexes[n].tnum == tnum) {
+            MP_TARRAY_APPEND(keyframes.filename, keyframes.times, keyframes.num,
+                             mkv_d->indexes[n].timecode * mkv_d->tc_scale / 1e9);
+        }
+    }
+    mp_mutex_unlock(&keyframes.lock);
+}
+
+bool demux_mkv_keyframes(const char *filename, double pts, double *before, double *after)
+{
+    *before = *after = MP_NOPTS_VALUE;
+    mp_mutex_lock(&keyframes.lock);
+    if (filename && keyframes.filename && !strcmp(filename, keyframes.filename)) {
+        for (int n = 0; n < keyframes.num; n++) {
+            double t = keyframes.times[n];
+            if (t <= pts && (*before == MP_NOPTS_VALUE || t > *before))
+                *before = t;
+            if (t > pts && (*after == MP_NOPTS_VALUE || t < *after))
+                *after = t;
+        }
+    }
+    mp_mutex_unlock(&keyframes.lock);
+    return *before != MP_NOPTS_VALUE;
 }
 
 static int demux_mkv_read_cues(demuxer_t *demuxer)
@@ -1132,6 +1192,9 @@ static int demux_mkv_read_cues(demuxer_t *demuxer)
             uint64_t pos = mkv_d->segment_start + trackpos->cue_cluster_position;
             cue_index_add(demuxer, trackpos->cue_track, pos,
                           time, trackpos->cue_duration);
+            if (trackpos->n_cue_relative_position &&
+                trackpos->cue_relative_position < INT32_MAX)
+                mkv_d->indexes[mkv_d->num_indexes - 1].relpos = trackpos->cue_relative_position;
             mkv_d->index_has_durations |= trackpos->n_cue_duration > 0;
             MP_TRACE(demuxer, "|+ found cue point for track %"PRIu64": "
                      "timecode %"PRIu64", filepos: %"PRIu64" "
@@ -1143,6 +1206,7 @@ static int demux_mkv_read_cues(demuxer_t *demuxer)
 
     // Do not attempt to create index on the fly.
     mkv_d->index_complete = true;
+    publish_keyframes(demuxer);
 
 done:
     if (!mkv_d->index_complete)
@@ -2295,6 +2359,8 @@ static int demux_mkv_open_sub(demuxer_t *demuxer, mkv_track_t *track, int idx)
                     component_tag, data_component_id);
     }
 
+    if (subtitle_type && (!strcmp(subtitle_type, "ass") || !strcmp(subtitle_type, "subrip")))
+        demux_keep_passed(sh);
     demux_add_sh_stream(demuxer, sh);
 
     if (!subtitle_type)
@@ -3130,6 +3196,41 @@ exit:
     return res;
 }
 
+// The seek call holds the connection, the request and the reply to it.
+static void log_jump(demuxer_t *demuxer, struct block_info *block)
+{
+    mkv_demuxer_t *mkv_d = demuxer->priv;
+    int64_t now = mp_time_ns(), size = 0;
+    for (int n = 0; n < block->num_laces; n++)
+        size += block->laces[n]->size;
+    MP_MSG(demuxer, MSGL_TV, "jump: data for %.3f after %.0f ms: seek call %.0f, first block %.0f, "
+            "then %.2f MB with %.1f s of video before it, and %.2f MB for the keyframe, %.0f\n",
+            block->timecode / 1e9, (now - mkv_d->jump.asked) / 1e6,
+            (mkv_d->jump.sought - mkv_d->jump.asked) / 1e6,
+            (mkv_d->jump.first - mkv_d->jump.sought) / 1e6,
+            MPMAX(0, block->filepos - mkv_d->jump.from) / 1e6,
+            (block->timecode - mkv_d->jump.start_tc) / 1e9, size / 1e6,
+            (now - mkv_d->jump.first) / 1e6);
+    mkv_d->jump.asked = 0;
+}
+
+// A line of subtitles, on or off. Signs and songs are left out: they are long, many, and
+// nobody says them.
+static void keep_line(demuxer_t *demuxer, struct block_info *block)
+{
+    mkv_track_t *track = block->track;
+    if (track->type != MATROSKA_TRACK_SUBTITLE || !track->stream || !track->stream->passed ||
+        block->num_laces != 1 || !block->duration || block->laces[0]->size > 1000)
+        return;
+    bstr raw = {block->laces[0]->data, block->laces[0]->size};
+    bstr text = demux_mkv_decode(demuxer, track, raw, 1);
+    if (!text.len || text.len > 1000 || bstr_find0(text, "\\pos(") >= 0 ||
+        bstr_find0(text, "\\move(") >= 0 || bstr_find0(text, "\\p1") >= 0 || bstr_find0(text, "\\k") >= 0)
+        return;
+    double start = block->timecode / 1e9;
+    demux_add_passed(track->stream, start, start + block->duration / 1e9, text);
+}
+
 static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
 {
     mkv_demuxer_t *mkv_d = (mkv_demuxer_t *) demuxer->priv;
@@ -3141,12 +3242,18 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
     struct sh_stream *stream = track->stream;
     bool use_this_block = tc >= mkv_d->skip_to_timecode;
 
+    if (mkv_d->jump.asked && !mkv_d->jump.first && track->type == MATROSKA_TRACK_VIDEO) {
+        mkv_d->jump.first = mp_time_ns();
+        mkv_d->jump.start_tc = tc;
+    }
+
     // Keep BL blocks flowing to feed the Dolby Vision splitter when its
     // virtual EL is selected, even if the BL itself isn't selected.
     struct sh_stream *split_el = track->dovi_split
                                     ? mp_dovi_split_el_stream(track->dovi_split)
                                     : NULL;
     bool need_for_split = split_el && demux_stream_is_selected(split_el);
+    keep_line(demuxer, block_info);
     if (!demux_stream_is_selected(stream) && !need_for_split)
         return 0;
 
@@ -3257,6 +3364,8 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
         }
 
         if (stream->type == STREAM_VIDEO) {
+            if (mkv_d->jump.asked)
+                log_jump(demuxer, block_info);
             mkv_d->v_skip_to_keyframe = 0;
             mkv_d->skip_to_timecode = INT64_MIN;
             mkv_d->subtitle_preroll = 0;
@@ -3531,6 +3640,147 @@ static int create_index_until(struct demuxer *demuxer, int64_t timecode)
     return 0;
 }
 
+static bool is_selected_sub(struct mkv_demuxer *mkv_d, int tnum)
+{
+    for (int n = 0; n < mkv_d->num_tracks; n++) {
+        if (mkv_d->tracks[n]->tnum == tnum)
+            return mkv_d->tracks[n]->type == MATROSKA_TRACK_SUBTITLE &&
+                   demux_stream_is_selected(mkv_d->tracks[n]->stream);
+    }
+    return false;
+}
+
+static int by_position(const void *a, const void *b)
+{
+    const struct mkv_index *x = a, *y = b;
+    uint64_t px = x->filepos + x->relpos, py = y->filepos + y->relpos;
+    return px < py ? -1 : px > py;
+}
+
+// Reads the one block of an index entry, and nothing else.
+static bool read_indexed_line(struct demuxer *demuxer, const struct mkv_index *cur)
+{
+    struct mkv_demuxer *mkv_d = demuxer->priv;
+    stream_t *s = demuxer->stream;
+
+    // The cluster's header is its ID and a size of 1 to 8 bytes. How many is not in the
+    // index, so find the group: a block of this track must be the first thing in it.
+    uint64_t pos = cur->filepos + 4 + 1 + cur->relpos;
+    uint8_t buf[40];
+    if (!stream_seek(s, pos) || stream_read_peek(s, buf, sizeof(buf)) != sizeof(buf))
+        return false;
+    int at = -1;
+    for (int n = 0; n < 8 && at < 0; n++) {
+        const uint8_t *p = buf + n;
+        if (p[0] != MATROSKA_ID_BLOCKGROUP || !p[1])
+            continue;
+        p += 1 + (8 - mp_log2(p[1]));       // the group's size
+        if (p[0] != MATROSKA_ID_BLOCK || !p[1])
+            continue;
+        p += 1 + (8 - mp_log2(p[1]));       // the block's size
+        if (cur->tnum < 0x7F ? p[0] == (0x80 | cur->tnum) :
+            cur->tnum < 0x3FFF && p[0] == (0x40 | cur->tnum >> 8) && p[1] == (cur->tnum & 0xFF))
+            at = n;
+    }
+    if (at < 0 || !stream_seek(s, pos + at) || ebml_read_id(s) != MATROSKA_ID_BLOCKGROUP)
+        return false;
+
+    struct block_info block = {0};
+    uint64_t len = ebml_read_length(s);
+    if (len > 10000000)
+        return false;
+    // The index says when it is and how long: both must be what it has.
+    bool ok = read_block_group(demuxer, stream_tell(s) + len, &block) == 1 &&
+              block.track && block.track->tnum == cur->tnum && block.duration_known &&
+              block.duration == cur->duration * mkv_d->tc_scale;
+    if (ok) {
+        block.timecode = cur->timecode * mkv_d->tc_scale;
+        ok = handle_block(demuxer, &block) == 1;
+    }
+    free_block(&block);
+    return ok;
+}
+
+// The lines on screen at the video's entry point that start before it. Reading the file
+// from the first of them on meant up to 10 s of video, and the jump waited for it. The
+// index knows where each line is: read just these, however long ago they started.
+static bool read_lines_on_screen(struct demuxer *demuxer, const struct mkv_index *index)
+{
+    struct mkv_demuxer *mkv_d = demuxer->priv;
+    const int gap = 100000;
+    int64_t start = mp_time_ns();
+    struct mkv_index *lines = NULL;
+    int num = 0, places = 0;
+    bool ok = true;
+
+    for (size_t i = 0; i < mkv_d->num_indexes; i++) {
+        struct mkv_index *cur = &mkv_d->indexes[i];
+        if (cur->timecode <= index->timecode && cur->filepos < index->filepos &&
+            cur->timecode + cur->duration > index->timecode &&
+            is_selected_sub(mkv_d, cur->tnum))
+        {
+            MP_TARRAY_APPEND(NULL, lines, num, *cur);
+            ok &= cur->relpos >= 0;
+        }
+    }
+    if (!num)
+        return true;
+    if (ok) {
+        qsort(lines, num, sizeof(lines[0]), by_position);
+        for (int n = 0; n < num; n++) {
+            places += !n || lines[n].filepos + lines[n].relpos >
+                            lines[n - 1].filepos + lines[n - 1].relpos + gap;
+        }
+        // On the network each place is a request of its own. Read on from the first line
+        // instead where that is quicker, unless reading on would leave lines out.
+        struct stream_cost cost = {0};
+        double back = index->filepos - lines[0].filepos;
+        double secs = (index->timecode - lines[0].timecode) * mkv_d->tc_scale / 1e9;
+        bool known = stream_control(demuxer->stream, STREAM_CTRL_GET_COST, &cost) == 1;
+        bool worth = known ? places * cost.request < back / cost.speed :
+                     !demuxer->is_network || back > places * 1000000.0;
+        ok = num < NUM_SUB_PREROLL_PACKETS &&
+             (worth || secs > mkv_d->opts->subtitle_preroll_secs_index);
+        MP_MSG(demuxer, MSGL_TV, "jump: %d lines on screen in %d places, the first %.1f MB and %.1f s "
+                "before the video: %s (a request takes %.0f ms, reading %.1f MB/s)\n", num, places,
+                back / 1e6, secs, ok ? "reading just these" : "reading on from there",
+                cost.request * 1e3, cost.speed / 1e6);
+    }
+    if (!ok) {
+        talloc_free(lines);
+        return false;
+    }
+
+    for (int n = 0, end = 0; ok && n < num; n++) {
+        if (n == end) {
+            for (end = n + 1; end < num; end++) {
+                if (lines[end].filepos + lines[end].relpos >
+                    lines[end - 1].filepos + lines[end - 1].relpos + gap)
+                    break;
+            }
+            int64_t size = lines[end - 1].filepos + lines[end - 1].relpos -
+                           (lines[n].filepos + lines[n].relpos) + 32768;
+            stream_control(demuxer->stream, STREAM_CTRL_SET_REQUEST_SIZE, &size);
+        }
+        ok = read_indexed_line(demuxer, &lines[n]);
+    }
+    stream_control(demuxer->stream, STREAM_CTRL_SET_REQUEST_SIZE, &(int64_t){0});
+
+    if (ok) {
+        MP_MSG(demuxer, MSGL_TV, "jump: %d lines on screen read from %d places in %.0f ms\n",
+                num, places, (mp_time_ns() - start) / 1e6);
+    } else {
+        MP_WARN(demuxer, "jump: the lines on screen are not where the index says, "
+                "reading the file from there\n");
+        for (int n = 0; n < mkv_d->num_packets; n++)
+            talloc_free(mkv_d->packets[n]);
+        mkv_d->num_packets = 0;
+        mkv_d->subtitle_preroll = NUM_SUB_PREROLL_PACKETS;
+    }
+    talloc_free(lines);
+    return ok;
+}
+
 static struct mkv_index *seek_with_cues(struct demuxer *demuxer, int seek_id,
                                         int64_t target_timecode, int flags)
 {
@@ -3587,17 +3837,20 @@ static struct mkv_index *seek_with_cues(struct demuxer *demuxer, int seek_id,
                     }
                 }
             }
-            if (mkv_d->index_has_durations) {
+            if (mkv_d->index_has_durations && read_lines_on_screen(demuxer, index)) {
+                prev_target = seek_pos;
+            } else if (mkv_d->index_has_durations) {
                 // Find the earliest cluster that is not before prev_target,
                 // but contains subtitle packets overlapping with the cluster
-                // at seek_pos.
+                // at seek_pos. Only of the tracks that are shown: all video from
+                // there on is read first.
                 uint64_t target = seek_pos;
                 for (size_t i = 0; i < mkv_d->num_indexes; i++) {
                     struct mkv_index *cur = &mkv_d->indexes[i];
                     if (cur->timecode <= index->timecode &&
                         cur->timecode + cur->duration > index->timecode &&
                         cur->filepos >= prev_target &&
-                        cur->filepos < target)
+                        cur->filepos < target && is_selected_sub(mkv_d, cur->tnum))
                     {
                         target = cur->filepos;
                     }
@@ -3620,6 +3873,7 @@ static void demux_mkv_seek(demuxer_t *demuxer, double seek_pts, int flags)
     uint64_t v_tnum = -1;
     uint64_t a_tnum = -1;
     bool st_active[STREAM_TYPE_COUNT] = {0};
+    int64_t asked = mp_time_ns();
     mkv_seek_reset(demuxer);
     for (int i = 0; i < mkv_d->num_tracks; i++) {
         mkv_track_t *track = mkv_d->tracks[i];
@@ -3699,6 +3953,13 @@ static void demux_mkv_seek(demuxer_t *demuxer, double seek_pts, int flags)
     mkv_d->v_skip_to_keyframe = st_active[STREAM_VIDEO];
     mkv_d->a_skip_to_keyframe = st_active[STREAM_AUDIO];
     mkv_d->a_skip_preroll = mkv_d->a_skip_to_keyframe;
+
+    memset(&mkv_d->jump, 0, sizeof(mkv_d->jump));
+    if (st_active[STREAM_VIDEO]) {
+        mkv_d->jump.asked = asked;
+        mkv_d->jump.sought = mp_time_ns();
+        mkv_d->jump.from = stream_tell(demuxer->stream);
+    }
 }
 
 static void probe_last_timestamp(struct demuxer *demuxer, int64_t start_pos)

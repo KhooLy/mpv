@@ -77,6 +77,9 @@ enum stream_ctrl {
     STREAM_CTRL_AVSEEK,
     STREAM_CTRL_HAS_AVSEEK,
     STREAM_CTRL_GET_METADATA,
+    STREAM_CTRL_SET_REQUEST_SIZE,    // int64_t*, network: ask for this much at a time,
+                                     // 0 = back to normal
+    STREAM_CTRL_GET_COST,            // struct stream_cost*, network: only once measured
 
     // Optical discs (internal interface between streams and demux_disc)
     STREAM_CTRL_GET_TIME_LENGTH,
@@ -269,6 +272,11 @@ struct stream_seek_req {
     double target;      // in: absolute playback time
     int flags;          // in: SEEK_* flags (demux.h)
     double skip_until;  // out: drop audio until this time (MP_NOPTS_VALUE otherwise)
+};
+
+struct stream_cost {
+    double request;     // seconds from a request to its reply
+    double speed;       // bytes per second after a jump
 };
 
 // for STREAM_CTRL_AVSEEK

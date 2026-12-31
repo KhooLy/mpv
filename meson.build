@@ -123,6 +123,7 @@ sources = files(
     'demux/demux_lavf.c',
     'demux/demux_mf.c',
     'demux/demux_mkv.c',
+    'demux/film_rate.c',
     'demux/demux_mkv_timeline.c',
     'demux/demux_mpv.c',
     'demux/demux_null.c',
@@ -1501,6 +1502,7 @@ if features['tizen-esplus']
                      'video/decode/vd_mfc.c',
                      'video/out/hwdec/hwdec_esplus.c',
                      'video/out/tizen_esplus.c',
+                     'video/out/tizen_memory.c',
                      'video/out/tizen_dlog_tap.c')
 endif
 

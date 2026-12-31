@@ -68,6 +68,7 @@ struct demux_opts {
     bool disk_cache;
     int64_t max_bytes;
     int64_t max_bytes_bw;
+    double spare_secs_bw;
     bool donate_fw;
     bool hold_subs;
     double min_secs;
@@ -226,6 +227,9 @@ struct demuxer_params {
     bool demuxer_failed;
 };
 
+// The keyframes around a time (MP_NOPTS_VALUE: none), once the file's index was read.
+bool demux_mkv_keyframes(const char *filename, double pts, double *before, double *after);
+
 typedef struct demuxer {
     const demuxer_desc_t *desc; ///< Demuxer description structure
     const char *filetype; // format name when not identified by demuxer (libavformat)
@@ -312,6 +316,7 @@ int demux_read_packet_async_until(struct sh_stream *sh, double min_pts,
 bool demux_stream_is_selected(struct sh_stream *stream);
 bool demux_stream_eof_is_lazy(struct sh_stream *stream);
 bool demux_stream_has_packets(struct sh_stream *stream);
+double demux_stream_film_rate(struct sh_stream *stream, int *num, bool *measured);
 void demux_set_stream_wakeup_cb(struct sh_stream *sh,
                                 void (*cb)(void *ctx), void *ctx);
 struct demux_packet *demux_read_any_packet(struct demuxer *demuxer,
@@ -321,6 +326,15 @@ struct sh_stream *demux_get_stream(struct demuxer *demuxer, int index);
 int demux_get_num_stream(struct demuxer *demuxer);
 
 struct sh_stream *demux_alloc_sh_stream(enum stream_type type);
+
+struct passed_line {
+    double start, end;
+    char *text;     // as in the file
+};
+// What a subtitle track says, also one that is not selected, for who asks later. Any thread.
+void demux_keep_passed(struct sh_stream *sh);   // before the stream is added
+void demux_add_passed(struct sh_stream *sh, double start, double end, bstr text);
+int demux_get_passed(struct sh_stream *sh, void *ta_parent, struct passed_line **lines);
 void demux_add_sh_stream(struct demuxer *demuxer, struct sh_stream *sh);
 
 struct mp_cancel;

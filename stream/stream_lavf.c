@@ -38,6 +38,7 @@
 #endif
 
 #include "misc/bstr.h"
+#include "osdep/timer.h"
 #include "mpv_talloc.h"
 
 #define OPT_BASE_STRUCT struct stream_lavf_opts
@@ -54,9 +55,21 @@ const struct m_sub_options stream_lavf_conf = {
     .size = sizeof(struct stream_lavf_opts),
 };
 
+#define SPARSE_REQUEST_SIZE 262144
+
 static const char *const http_like[] =
     {"http", "https", "mmsh", "mmshttp", "httproxy", NULL};
 
+struct priv {
+    AVIOContext *avio;
+    int64_t connections;    // how many of them were logged
+    // Speed at the start of each reading, where nothing else holds it back.
+    int64_t bytes, read_ns;
+    double speed;
+};
+
+#define SPEED_MIN_BYTES (256 * 1024)
+#define SPEED_MAX_BYTES (4 * 1024 * 1024)
 #if defined(__linux__) && !HAVE_ANDROID
 static const char *system_ca_bundle(void)
 {
@@ -83,14 +96,23 @@ static struct mp_tags *read_icy(stream_t *stream);
 
 static int fill_buffer(stream_t *s, void *buffer, int max_len)
 {
-    AVIOContext *avio = s->priv;
+    struct priv *p = s->priv;
+    AVIOContext *avio = p->avio;
+    int64_t start = mp_time_ns();
     int r = avio_read_partial(avio, buffer, max_len);
+    if (r > 0 && p->bytes < SPEED_MAX_BYTES) {
+        p->bytes += r;
+        p->read_ns += mp_time_ns() - start;
+        if (p->bytes >= SPEED_MIN_BYTES)
+            p->speed = p->bytes / MPMAX(p->read_ns / 1e9, 1e-6);
+    }
     return (r <= 0) ? -1 : r;
 }
 
 static int write_buffer(stream_t *s, void *buffer, int len)
 {
-    AVIOContext *avio = s->priv;
+    struct priv *p = s->priv;
+    AVIOContext *avio = p->avio;
     avio_write(avio, buffer, len);
     avio_flush(avio);
     if (avio->error)
@@ -98,24 +120,45 @@ static int write_buffer(stream_t *s, void *buffer, int len)
     return len;
 }
 
+// Which cipher a server took, and whether the processor's AES instructions do the work:
+// in software it takes several times as long. Only our FFmpeg tells.
+static void log_connection(stream_t *s)
+{
+    struct priv *p = s->priv;
+    int64_t num = 0;
+    uint8_t *info = NULL;
+    if (av_opt_get_int(p->avio, "connections", AV_OPT_SEARCH_CHILDREN, &num) < 0 ||
+        num == p->connections)
+        return;
+    p->connections = num;
+    if (av_opt_get(p->avio, "connection_info", AV_OPT_SEARCH_CHILDREN, &info) >= 0)
+        MP_INFO(s, "connection %d: %s\n", (int)num, info[0] ? (char *)info : "no TLS");
+    av_free(info);
+}
+
 static int seek(stream_t *s, int64_t newpos)
 {
-    AVIOContext *avio = s->priv;
+    struct priv *p = s->priv;
+    AVIOContext *avio = p->avio;
     if (avio_seek(avio, newpos, SEEK_SET) < 0) {
         return 0;
     }
+    log_connection(s);
+    p->bytes = p->read_ns = 0;
     return 1;
 }
 
 static int64_t get_size(stream_t *s)
 {
-    AVIOContext *avio = s->priv;
+    struct priv *p = s->priv;
+    AVIOContext *avio = p->avio;
     return avio_size(avio);
 }
 
 static void close_f(stream_t *stream)
 {
-    AVIOContext *avio = stream->priv;
+    struct priv *p = stream->priv;
+    AVIOContext *avio = p->avio;
     /* NOTE: As of 2011 write streams must be manually flushed before close.
      * Currently write_buffer() always flushes them after writing.
      * avio_close() could return an error, but we have no way to return that
@@ -123,11 +166,13 @@ static void close_f(stream_t *stream)
      */
     if (avio)
         avio_close(avio);
+    talloc_free(p);
 }
 
 static int control(stream_t *s, int cmd, void *arg)
 {
-    AVIOContext *avio = s->priv;
+    struct priv *p = s->priv;
+    AVIOContext *avio = p->avio;
     switch(cmd) {
     case STREAM_CTRL_AVSEEK: {
         struct stream_avseek *c = arg;
@@ -161,6 +206,23 @@ static int control(stream_t *s, int cmd, void *arg)
                 return 1;
         }
         break;
+    }
+    case STREAM_CTRL_SET_REQUEST_SIZE: {
+        // Once such a piece is read, the same connection can ask for another place.
+        int64_t size = *(int64_t *)arg;
+        if (!size && s->sparse_reads)
+            size = SPARSE_REQUEST_SIZE;
+        if (av_opt_set_int(avio, "request_size", size, AV_OPT_SEARCH_CHILDREN) < 0)
+            break;
+        return 1;
+    }
+    case STREAM_CTRL_GET_COST: {
+        struct stream_cost *cost = arg;
+        int64_t us = 0;
+        if (!p->speed || av_opt_get_int(avio, "reply_time", AV_OPT_SEARCH_CHILDREN, &us) < 0 || !us)
+            break;
+        *cost = (struct stream_cost){.request = us / 1e6, .speed = p->speed};
+        return 1;
     }
     case STREAM_CTRL_GET_METADATA: {
         *(struct mp_tags **)arg = read_icy(s);
@@ -272,6 +334,17 @@ void mp_setup_av_network_options(AVDictionary **dict, const char *target_fmt,
         av_dict_set(dict, "headers", cust_headers, 0);
     av_dict_set(dict, "icy", "1", 0);
     av_dict_set(dict, "reconnect", "1", 0);
+    // Addons answer with a redirect. Asking them again for every jump took 1 to 2 s.
+    av_dict_set(dict, "keep_redirect", "1", 0);
+    // The old connection of a jump goes on sending until the new one answers, and takes
+    // the line from it.
+    av_dict_set(dict, "close_first", "1", 0);
+    // Each connection read the whole list of trusted certificates and checked the server's.
+    av_dict_set(dict, "keep_ca", "1", 0);
+    av_dict_set(dict, "reuse_session", "1", 0);
+    // The end of the TLS handshake and the request are small packets of their own. Without
+    // this the request waited for the server to confirm the one before.
+    av_dict_set(dict, "tcp_nodelay", "1", 0);
     av_dict_set(dict, "reconnect_delay_max", "7", 0);
     av_dict_set(dict, "reconnect_on_network_error", "1", 0);
     av_dict_set(dict, "reconnect_on_http_error", "5xx,429,408", 0);
@@ -465,7 +538,7 @@ static int open_f(stream_t *stream)
 
     av_dict_set(&dict, "multiple_requests", "1", 0);
     if (stream->sparse_reads)
-        av_dict_set(&dict, "request_size", "262144", 0);
+        av_dict_set_int(&dict, "request_size", SPARSE_REQUEST_SIZE, 0);
 
     mp_setup_av_network_options(&dict, NULL, stream->global, stream->log);
     if (is_local_host(filename)) {
@@ -515,7 +588,10 @@ static int open_f(stream_t *stream)
         }
     }
 
-    stream->priv = avio;
+    struct priv *p = talloc_zero(NULL, struct priv);
+    p->avio = avio;
+    stream->priv = p;
+    log_connection(stream);
     stream->seekable = avio->seekable & AVIO_SEEKABLE_NORMAL;
     stream->seek = stream->seekable ? seek : NULL;
     stream->fill_buffer = fill_buffer;
@@ -537,7 +613,8 @@ out:
 
 static struct mp_tags *read_icy(stream_t *s)
 {
-    AVIOContext *avio = s->priv;
+    struct priv *p = s->priv;
+    AVIOContext *avio = p->avio;
 
     if (!avio->av_class)
         return NULL;

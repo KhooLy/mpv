@@ -57,6 +57,9 @@ struct sh_stream {
 
     struct mp_codec_params *codec;
 
+    // Subtitles, selected or not: the last lines the demuxer went past, or NULL.
+    struct passed_lines *passed;
+
     char *title;
     char *lang;                 // language code
     bool default_track;         // container default track flag
