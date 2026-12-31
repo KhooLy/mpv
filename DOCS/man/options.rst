@@ -2254,9 +2254,10 @@ Audio
     AC3 but not multichannel PCM. Audio that is already passed through is not
     affected. ``auto`` enables it when the output accepts AC3 but reports at
     most 2 PCM channels (see ``--audio-spdif=auto`` for how this is detected),
-    or, on Android, reports no DTS support. The latter
-    usually means a TV forwarding audio over ARC, which downmixes multichannel
-    PCM to stereo even when its EDID claims more channels. ``eac3`` encodes to E-AC3 instead, for
+    or, on Android, is connected over HDMI ARC, or accepts no DTS or TrueHD and
+    is not connected over eARC. The latter usually means a TV forwarding audio
+    over ARC, which downmixes multichannel PCM to stereo even when its EDID
+    claims more channels. ``eac3`` encodes to E-AC3 instead, for
     outputs that take E-AC3 but not AC3 or multichannel PCM. If the output
     rejects the encoded audio, PCM is used instead. Requires FFmpeg's
     ``ac3`` or ``eac3`` encoder Like

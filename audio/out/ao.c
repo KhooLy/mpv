@@ -405,7 +405,8 @@ static bool query_caps(struct mpv_global *global, struct ao_caps *caps)
         .dtshd = jni.dtshd,
         .truehd = jni.truehd,
         .spatial = jni.spatial,
-        .pcm_downmixed = jni.ac3 && !jni.dts && !jni.dtshd,
+        .pcm_downmixed = jni.arc || (jni.ac3 && !jni.dts && !jni.dtshd &&
+                                     !jni.truehd && !jni.earc),
         .max_channels = jni.max_channels,
     };
     return true;

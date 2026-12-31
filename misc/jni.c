@@ -698,9 +698,11 @@ enum {
     GET_DEVICES_OUTPUTS = 2,
     DEV_BLUETOOTH_SCO = 7,
     DEV_BLUETOOTH_A2DP = 8,
+    DEV_HDMI_ARC = 10,
     DEV_HEARING_AID = 23,
     DEV_BLE_HEADSET = 26,
     DEV_BLE_SPEAKER = 27,
+    DEV_HDMI_EARC = 29,
     DEV_BLE_BROADCAST = 30,
     MASK_STEREO = 0xc,
     MASK_5_1 = 0xfc,
@@ -841,7 +843,8 @@ static bool is_bluetooth(jint type)
     return false;
 }
 
-static bool bluetooth_output(JNIEnv *env, jobject attrs)
+static bool scan_outputs(JNIEnv *env, jobject attrs,
+                         struct mp_jni_audio_caps *caps)
 {
     jobject ctx = get_app_context(env);
     jclass ctx_class = (*env)->FindClass(env, "android/content/Context");
@@ -879,14 +882,17 @@ static bool bluetooth_output(JNIEnv *env, jobject attrs)
     if (mp_jni_exception_check(env, 0, NULL) < 0 || !devices)
         return false;
 
-    bool found = false;
+    bool bluetooth = false;
     jsize n = (*env)->GetArrayLength(env, devices);
-    for (jsize i = 0; i < n && !found; i++) {
+    for (jsize i = 0; i < n; i++) {
         jobject dev = (*env)->GetObjectArrayElement(env, devices, i);
-        found = dev && is_bluetooth((*env)->CallIntMethod(env, dev, get_type));
+        jint type = dev ? (*env)->CallIntMethod(env, dev, get_type) : 0;
+        bluetooth |= is_bluetooth(type);
+        caps->arc |= type == DEV_HDMI_ARC;
+        caps->earc |= type == DEV_HDMI_EARC;
         (*env)->DeleteLocalRef(env, dev);
     }
-    return mp_jni_exception_check(env, 0, NULL) >= 0 && found;
+    return mp_jni_exception_check(env, 0, NULL) >= 0 && bluetooth;
 }
 
 static bool spatializer_active(JNIEnv *env, struct direct_probe *d)
@@ -938,7 +944,7 @@ void mp_jni_audio_caps(struct mp_log *log, struct mp_jni_audio_caps *caps)
     struct direct_probe d = {0};
     bool can_probe = android_get_device_api_level() >= 29 && init_direct_probe(env, &d);
     mp_jni_exception_check(env, 0, NULL);
-    bool bluetooth = bluetooth_output(env, can_probe ? d.attrs : NULL);
+    bool bluetooth = scan_outputs(env, can_probe ? d.attrs : NULL, caps);
     mp_jni_exception_check(env, 0, NULL);
     if (!bluetooth)
         hdmi_plug_intent(env, caps);
