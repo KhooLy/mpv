@@ -123,6 +123,7 @@ sources = files(
     'demux/demux_lavf.c',
     'demux/demux_mf.c',
     'demux/demux_mkv.c',
+    'demux/film_rate.c',
     'demux/demux_mkv_timeline.c',
     'demux/demux_mpv.c',
     'demux/demux_null.c',

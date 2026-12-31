@@ -118,6 +118,10 @@ test('timer', timer)
 format = executable('format', files('format.c'), include_directories: incdir, link_with: test_utils)
 test('format', format)
 
+film_rate = executable('film-rate', files('film_rate.c', '../demux/film_rate.c'),
+                       include_directories: incdir, link_with: test_utils)
+test('film-rate', film_rate)
+
 language = executable('language', files('language.c'), include_directories: incdir, link_with: test_utils)
 test('language', language)
 

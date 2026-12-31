@@ -1830,7 +1830,8 @@ void run_playloop(struct MPContext *mpctx)
     } while (0)
 
     TRACED("sound", fill_audio_out_buffers(mpctx));
-    TRACED("video", write_video(mpctx));
+    if (update_film_rate(mpctx))
+        TRACED("video", write_video(mpctx));
 
     handle_lazy_streams(mpctx);
 

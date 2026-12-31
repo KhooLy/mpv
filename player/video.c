@@ -373,6 +373,47 @@ void mp_force_video_refresh(struct MPContext *mpctx)
     }
 }
 
+// What a file says about its picture rate can be rounded or wrong. A display that is set
+// to it then keeps a picture too long again and again, so ask the pictures' times. The
+// first ones are there before a picture is shown; a slow source is not waited for.
+// Returns whether the video output may go on. Its setup can block the player until the
+// host has drawn, and the host needs the rate before that: so it is told first.
+bool update_film_rate(struct MPContext *mpctx)
+{
+    struct vo_chain *vo_c = mpctx->vo_chain;
+    if (!vo_c || vo_c->film_rate || vo_c->is_coverart || !vo_c->track ||
+        !vo_c->track->stream || !vo_c->track->dec)
+        return true;
+
+    int num;
+    bool measured;
+    double told = vo_c->track->stream->codec->fps;
+    double rate = demux_stream_film_rate(vo_c->track->stream, &num, &measured);
+    if (!num)
+        return true;
+    double now = mp_time_sec();
+    if (!vo_c->film_rate_since)
+        vo_c->film_rate_since = now;
+    // 48 tell 23.976 from 24.
+    if (num < 48 && now - vo_c->film_rate_since < 0.15) {
+        mp_set_timeout(mpctx, 0.01);
+        return false;
+    }
+
+    vo_c->film_rate = rate > 0 ? rate : -1;
+    MP_INFO(mpctx, "Picture rate: %.3f, the file says %.3f (%s, %d pictures)\n", rate, told,
+            measured ? "measured" : "not measured", num);
+    if (rate > 0 && !mp_decoder_wrapper_is_fps_forced(vo_c->track->dec) && rate != told) {
+        mp_decoder_wrapper_set_container_fps(vo_c->track->dec, rate);
+        vo_c->filter->container_fps = rate;
+        mp_notify_property(mpctx, "container-fps");
+        mp_notify_property(mpctx, "display-mode-hint");
+    }
+    mp_notify_property(mpctx, "film-fps");
+    mp_wakeup_core(mpctx);
+    return false;
+}
+
 static void check_framedrop(struct MPContext *mpctx, struct vo_chain *vo_c)
 {
     struct MPOpts *opts = mpctx->opts;

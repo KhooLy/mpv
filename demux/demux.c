@@ -44,6 +44,7 @@
 
 #include "stream/stream.h"
 #include "demux.h"
+#include "film_rate.h"
 #include "packet_pool.h"
 #include "timeline.h"
 #include "stheader.h"
@@ -4858,6 +4859,23 @@ bool demux_stream_has_packets(struct sh_stream *stream)
     bool r = !!stream->ds->reader_head;
     mp_mutex_unlock(&stream->ds->in->lock);
     return r;
+}
+
+// Pictures a second by the times of the packets read so far, or what the file says if
+// they do not decide. *num is set to the number of packets, at most the 240 looked at.
+double demux_stream_film_rate(struct sh_stream *stream, int *num, bool *measured)
+{
+    double times[240];
+    *num = 0;
+    mp_mutex_lock(&stream->ds->in->lock);
+    struct demux_queue *queue = stream->ds->queue;
+    struct demux_packet *dp = queue ? queue->head : NULL;
+    for (; dp && *num < MP_ARRAY_SIZE(times); dp = dp->next) {
+        if (dp->pts != MP_NOPTS_VALUE)
+            times[(*num)++] = dp->pts;
+    }
+    mp_mutex_unlock(&stream->ds->in->lock);
+    return mp_film_rate(times, *num, stream->codec->fps, measured);
 }
 
 void demux_set_stream_wakeup_cb(struct sh_stream *sh,

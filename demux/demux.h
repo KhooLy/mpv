@@ -316,6 +316,7 @@ int demux_read_packet_async_until(struct sh_stream *sh, double min_pts,
 bool demux_stream_is_selected(struct sh_stream *stream);
 bool demux_stream_eof_is_lazy(struct sh_stream *stream);
 bool demux_stream_has_packets(struct sh_stream *stream);
+double demux_stream_film_rate(struct sh_stream *stream, int *num, bool *measured);
 void demux_set_stream_wakeup_cb(struct sh_stream *sh,
                                 void (*cb)(void *ctx), void *ctx);
 struct demux_packet *demux_read_any_packet(struct demuxer *demuxer,

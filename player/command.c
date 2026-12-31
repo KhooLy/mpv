@@ -3876,6 +3876,17 @@ static int mp_property_fps(void *ctx, struct m_property *prop,
     return m_property_float_ro(action, arg, fps);
 }
 
+/// Video fps by the times of its pictures (RO), once decided
+static int mp_property_film_fps(void *ctx, struct m_property *prop,
+                                int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    double fps = mpctx->vo_chain ? mpctx->vo_chain->film_rate : 0;
+    if (fps <= 0)
+        return M_PROPERTY_UNAVAILABLE;
+    return m_property_double_ro(action, arg, fps);
+}
+
 static int mp_property_display_mode_hint(void *ctx, struct m_property *prop,
                                          int action, void *arg)
 {
@@ -5454,6 +5465,7 @@ static const struct m_property mp_properties_base[] = {
     {"current-vo", mp_property_vo},
     {"current-gpu-context", mp_property_gpu_context},
     {"container-fps", mp_property_fps},
+    {"film-fps", mp_property_film_fps},
     {"display-mode-hint", mp_property_display_mode_hint},
     {"estimated-vf-fps", mp_property_vf_fps},
     {"video-aspect-override", mp_property_video_aspect_override},

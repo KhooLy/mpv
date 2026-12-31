@@ -57,6 +57,9 @@ bool mp_decoder_wrapper_queue_full(struct mp_decoder_wrapper *d);
 // Decoded pictures to have ready before playback starts after a jump (decoder on the CPU).
 
 double mp_decoder_wrapper_get_container_fps(struct mp_decoder_wrapper *d);
+// What was measured is better than what the file says; not if the user forces a rate.
+void mp_decoder_wrapper_set_container_fps(struct mp_decoder_wrapper *d, double fps);
+bool mp_decoder_wrapper_is_fps_forced(struct mp_decoder_wrapper *d);
 
 bool mp_audio_output_pcm_only(struct mpv_global *global);
 bool mp_audio_spdif_is_auto(struct mpv_global *global);

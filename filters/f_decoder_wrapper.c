@@ -826,6 +826,20 @@ double mp_decoder_wrapper_get_container_fps(struct mp_decoder_wrapper *d)
     return res;
 }
 
+void mp_decoder_wrapper_set_container_fps(struct mp_decoder_wrapper *d, double fps)
+{
+    struct priv *p = d->f->priv;
+    thread_lock(p);
+    p->fps = fps;
+    thread_unlock(p);
+}
+
+bool mp_decoder_wrapper_is_fps_forced(struct mp_decoder_wrapper *d)
+{
+    struct priv *p = d->f->priv;
+    return p->opts->fps_override > 0;
+}
+
 void mp_decoder_wrapper_set_spdif_flag(struct mp_decoder_wrapper *d, bool spdif)
 {
     struct priv *p = d->f->priv;
