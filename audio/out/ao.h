@@ -73,6 +73,7 @@ struct ao_caps {
     bool ac3, eac3, dts, dtshd, truehd;
     bool spatial;
     bool pcm_downmixed;
+    bool pcm_stereo_only;
     int max_channels;
 };
 

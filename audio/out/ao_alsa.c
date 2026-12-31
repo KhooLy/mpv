@@ -1209,6 +1209,7 @@ static bool get_caps(struct ao *ao, struct ao_caps *caps)
     bool by_index, found = false;
     char card[32], ctl_name[32];
     int dev;
+    caps->pcm_stereo_only = ao->init_flags & AO_INIT_SAFE_MULTICHANNEL_ONLY;
     if (!ao->device || !split_hdmi_device(ao->device, &by_index, card, &dev))
         return false;
 

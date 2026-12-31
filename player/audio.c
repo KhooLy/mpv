@@ -182,7 +182,10 @@ static bool update_output_caps(struct MPContext *mpctx)
     update_processing(mpctx);
     return old.ac3 != ao_c->caps.ac3 || old.eac3 != ao_c->caps.eac3 ||
            old.dts != ao_c->caps.dts || old.dtshd != ao_c->caps.dtshd ||
-           old.truehd != ao_c->caps.truehd;
+           old.truehd != ao_c->caps.truehd ||
+           old.max_channels != ao_c->caps.max_channels ||
+           old.pcm_downmixed != ao_c->caps.pcm_downmixed ||
+           old.pcm_stereo_only != ao_c->caps.pcm_stereo_only;
 }
 
 static int recreate_audio_filters(struct MPContext *mpctx)

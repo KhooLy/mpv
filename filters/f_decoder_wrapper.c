@@ -467,7 +467,13 @@ static char *auto_spdif_codecs(struct priv *p)
         list = talloc_strdup_append(list, "ac3,");
     if (caps.eac3)
         list = talloc_strdup_append(list, "eac3,");
-    if (caps.dts || caps.dtshd)
+    bool pcm_surround = caps.max_channels > 2 && !caps.pcm_downmixed &&
+                        !caps.pcm_stereo_only;
+    bool core_only = caps.dts && !caps.dtshd;
+    bool pcm_is_better = core_only && p->codec->codec &&
+                         strcmp(p->codec->codec, "dts") == 0 &&
+                         (pcm_surround || p->codec->channels.num <= 2);
+    if ((caps.dts || caps.dtshd) && !pcm_is_better)
         list = talloc_strdup_append(list, caps.dtshd ? "dts-hd," : "dts,");
     if (caps.truehd)
         list = talloc_strdup_append(list, "truehd,");

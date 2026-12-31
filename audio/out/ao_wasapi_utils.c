@@ -1083,6 +1083,8 @@ bool wasapi_get_caps(struct ao *ao, struct ao_caps *caps)
     caps->eac3 = probe_exclusive(ao, client, AF_FORMAT_S_EAC3, 192000, 2, &in_use);
     caps->dtshd = probe_exclusive(ao, client, AF_FORMAT_S_DTSHD, 192000, 8, &in_use);
     caps->truehd = probe_exclusive(ao, client, AF_FORMAT_S_TRUEHD, 192000, 8, &in_use);
+    caps->pcm_stereo_only = (ao->init_flags & AO_INIT_EXCLUSIVE) &&
+                            (ao->init_flags & AO_INIT_SAFE_MULTICHANNEL_ONLY);
     if (ao->init_flags & AO_INIT_EXCLUSIVE) {
         if (probe_exclusive(ao, client, AF_FORMAT_S16, 48000, 8, &in_use)) {
             caps->max_channels = 8;

@@ -2196,7 +2196,9 @@ Audio
     DSD128, and so on).
 
     ``auto`` selects the codecs the current audio output accepts. If DTS-HD is
-    not supported but DTS is, the DTS core is sent. This is the default on
+    not supported but DTS is, DTS is decoded to PCM when the output takes
+    surround PCM or the track is stereo, and the DTS core is sent otherwise.
+    This is the default on
     Android, Linux, Windows and macOS. On Android it is based on the HDMI audio
     plug state and ``AudioTrack`` direct playback queries. With ``--ao=pipewire`` and ``--ao=pulse`` it uses
     the codecs enabled for the sink, and with ``--ao=alsa`` the capabilities

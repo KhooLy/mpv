@@ -428,6 +428,9 @@ static bool query_caps(struct mpv_global *global, struct ao_caps *caps)
             continue;
         ao->device = talloc_strdup(ao, candidate_device(&c, c.list[n].name));
         ao->init_flags = opts->audio_exclusive ? AO_INIT_EXCLUSIVE : 0;
+        if (!opts->audio_output_channels.set ||
+            opts->audio_output_channels.auto_safe)
+            ao->init_flags |= AO_INIT_SAFE_MULTICHANNEL_ONLY;
         bool can_query = ao->driver->get_caps;
         *caps = (struct ao_caps){.max_channels = 2};
         ok = can_query && ao->driver->get_caps(ao, caps);
