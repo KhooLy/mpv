@@ -4177,7 +4177,7 @@ static int mp_property_sub_lines(void *ctx, struct m_property *prop,
 
 static bool signs_only(const char *title, bool forced)
 {
-    return forced || (title && (strcasestr(title, "sign") || strcasestr(title, "song")));
+    return forced || (title && (av_stristr(title, "sign") || av_stristr(title, "song")));
 }
 
 static char *ass_time(void *ctx, double t)
