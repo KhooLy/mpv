@@ -4051,6 +4051,8 @@ static double esplus_sub_pts(struct gl_video *p, struct vo_frame *frame)
         double dur = MP_TIME_NS_TO_S(frame->duration);
         return pts + lrint(p->esplus_lead_ms / 1e3 / dur) * dur;
     }
+    if (!p->esplus_lead_on && p->hwdec_overlay->driver->overlay_pts)
+        return p->hwdec_overlay->driver->overlay_pts(p->hwdec_overlay, pts);
     return pts;
 }
 #endif
