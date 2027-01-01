@@ -713,6 +713,7 @@ static struct {
     unsigned long (*add_probe)(void *pad, int mask, void *cb, void *ud, void *destroy);
     int in[TRACE_PTS];
     unsigned num_in, num_out, skipped;
+    unsigned late_before;
     int last;
     int64_t last_at;
     int gap[4];     // ms between the last pictures that came out
@@ -754,6 +755,7 @@ static int on_decoder_buffer(void *pad, void *info, void *ud)
     }
     double played = (now - trace.start) / 1e9;
     unsigned in = trace.num_in, out = trace.num_out, skipped = trace.skipped;
+    unsigned dropped = tizen_dlog_tap_late_pictures() - trace.late_before;
     int gap[4];
     memcpy(gap, trace.gap, sizeof(gap));
     bool tell = ud && now - trace.since > MP_TIME_S_TO_NS(10);
@@ -765,8 +767,8 @@ static int on_decoder_buffer(void *pad, void *info, void *ud)
                 "pictures: %d, before it %d %d %d | %u in, %u out\n", lost, played,
                 gap[0], gap[1], gap[2], gap[3], in, out);
     if (tell && trace.log) {
-        mp_info(trace.log, "TV decoder: %.0f s, %u in, %u out, %u skipped\n",
-                played, in, out, skipped);
+        mp_info(trace.log, "TV decoder: %.0f s, %u in, %u out, %u skipped, "
+                "%u dropped by the screen sink\n", played, in, out, skipped, dropped);
     }
     return 1;
 }
@@ -777,6 +779,7 @@ static void trace_element(void *element, const char *type)
         return;
     mp_mutex_lock(&trace.lock);
     trace.num_in = trace.num_out = trace.skipped = 0;
+    trace.late_before = tizen_dlog_tap_late_pictures();
     trace.last_at = 0;
     mp_mutex_unlock(&trace.lock);
     static const char *const names[] = {"sink", "src"};

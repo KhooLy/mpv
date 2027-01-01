@@ -23,6 +23,7 @@ static mp_static_mutex tap_lock = MP_STATIC_MUTEX_INITIALIZER;
 static atomic_int budget;
 static atomic_llong window;
 static atomic_int dropped;
+static atomic_uint late_pictures;
 
 static const char *const modules[] = {
     "esplusplayer", "plusplayer-core", "espplayer-core", "trackrenderer", "libmixer",
@@ -61,6 +62,9 @@ static int tap_print(int log_id, int prio, const char *tag, const char *fmt, ...
 
     if (real_print)
         real_print(log_id, prio, tag, "%s", msg);
+
+    if (strstr(msg, "/ qos ]") && strstr(msg, "videosink"))
+        atomic_fetch_add(&late_pictures, 1);
 
     if (!wanted(msg))
         return 0;
@@ -220,6 +224,11 @@ static int visit(struct dl_phdr_info *info, size_t size, void *data)
         mp_info(tap_log, "dlog tap: %s: %d slot(s)\n", info->dlpi_name, patched);
     *total += patched;
     return 0;
+}
+
+unsigned tizen_dlog_tap_late_pictures(void)
+{
+    return atomic_load(&late_pictures);
 }
 
 void tizen_dlog_tap_attach(struct mp_log *log)
