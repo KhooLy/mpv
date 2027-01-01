@@ -1329,9 +1329,24 @@ static void worker_configure(struct sd *sd, struct sub_worker *w,
     w->cfg_valid = true;
 }
 
-static double thread_sec(struct timeval t)
+struct thread_usage {
+    double user, sys;
+    long faults, major;
+};
+
+static struct thread_usage thread_usage(void)
 {
-    return t.tv_sec + t.tv_usec / 1e6;
+    struct thread_usage u = {0};
+#ifdef __linux__
+    struct rusage r;
+    if (!getrusage(RUSAGE_THREAD, &r)) {
+        u.user = r.ru_utime.tv_sec + r.ru_utime.tv_usec / 1e6;
+        u.sys = r.ru_stime.tv_sec + r.ru_stime.tv_usec / 1e6;
+        u.faults = r.ru_minflt;
+        u.major = r.ru_majflt;
+    }
+#endif
+    return u;
 }
 
 #ifdef ASS_PLACEMENTS_API
@@ -1552,8 +1567,7 @@ static MP_THREAD_VOID worker_main(void *arg)
         mp_sub_packer_set_store(w->packer, false);
 #endif
         int64_t t0 = mp_time_ns();
-        struct rusage before = {0}, after = {0};
-        getrusage(RUSAGE_THREAD, &before);
+        struct thread_usage before = thread_usage();
         worker_configure(sd, w, &cfg, track);
         int changed;
         long long ts = find_timestamp(sd, pts + 5e-5);
@@ -1595,15 +1609,15 @@ static MP_THREAD_VOID worker_main(void *arg)
             upscale_parts(bm, cfg.render_scale);
         }
         double took = (mp_time_ns() - t0) / 1e9;
-        getrusage(RUSAGE_THREAD, &after);
+        struct thread_usage after = thread_usage();
 
         mp_mutex_lock(&ctx->mu);
         ctx->busy--;
         w->is_making = false;
-        ctx->stat_user += thread_sec(after.ru_utime) - thread_sec(before.ru_utime);
-        ctx->stat_sys += thread_sec(after.ru_stime) - thread_sec(before.ru_stime);
-        ctx->stat_faults += after.ru_minflt - before.ru_minflt;
-        ctx->stat_major += after.ru_majflt - before.ru_majflt;
+        ctx->stat_user += after.user - before.user;
+        ctx->stat_sys += after.sys - before.sys;
+        ctx->stat_faults += after.faults - before.faults;
+        ctx->stat_major += after.major - before.major;
         ctx->stat_frames++;
         ctx->stat_lost += mp_sub_packer_take_lost(w->packer);
         if (ctx->epoch == epoch && !ctx->paused) {
@@ -2044,19 +2058,19 @@ static struct sub_bitmaps *async_lookup(struct sd *sd, const struct async_cfg *c
             ctx->stat_near++;
             MP_MSG(sd, MSGL_TV, "subtitles of another picture: %.3f got those of %.3f, %d ready, step %.3f ms\n",
                     pts, e->pts, ctx->num_queue, ctx->step * 1000);
-            char near[200] = "";
+            char nearby[200] = "";
             for (int n = 0; n < ctx->num_queue; n++) {
-                size_t len = strlen(near);
+                size_t len = strlen(nearby);
                 if (fabs(ctx->queue[n].pts - pts) < 0.2)
-                    snprintf(near + len, sizeof(near) - len, " %.3f", ctx->queue[n].pts);
+                    snprintf(nearby + len, sizeof(nearby) - len, " %.3f", ctx->queue[n].pts);
             }
             for (int n = 0; n < ctx->num_workers; n++) {
-                size_t len = strlen(near);
+                size_t len = strlen(nearby);
                 if (ctx->workers[n].is_making)
-                    snprintf(near + len, sizeof(near) - len, " | thread %d makes %.3f since %.0f ms", n,
+                    snprintf(nearby + len, sizeof(nearby) - len, " | thread %d makes %.3f since %.0f ms", n,
                              ctx->workers[n].making, (mp_time_ns() - ctx->workers[n].making_since) / 1e6);
             }
-            MP_MSG(sd, MSGL_TV, "ready near it:%s | next %.3f\n", near, ctx->sched);
+            MP_MSG(sd, MSGL_TV, "ready near it:%s | next %.3f\n", nearby, ctx->sched);
         } else {
             ctx->stat_exact++;
         }
